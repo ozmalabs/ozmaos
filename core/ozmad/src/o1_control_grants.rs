@@ -11,7 +11,7 @@ use crate::broker::BrokerFault;
 use crate::capability_control_authority::{O1ControlGrantVerifier, ResolvedCapabilityDispatch};
 use crate::capability_control_protocol::{CapabilityControlOperation, CapabilityControlRequest};
 use crate::capability_dispatch::{QualifiedRef, SdkServiceDispatchLease};
-use crate::controller_peer_policy::ControllerPeerContext;
+use crate::controller_peer_policy::{ControllerPeerContext, VerifiedControllerPeerContext};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
@@ -339,7 +339,7 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
     #[allow(dead_code)] // Called only by a future root-owned issuance service.
     pub(crate) fn issue_for_control_intent(
         &mut self,
-        controller: &ControllerPeerContext,
+        controller: &VerifiedControllerPeerContext,
         dispatch: &ResolvedCapabilityDispatch,
         request_id: &str,
         ttl_ms: u64,
@@ -352,7 +352,7 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
         let claims = claims_for_intent(
             &self.issuer,
             &self.provider,
-            controller,
+            controller.controller(),
             dispatch,
             request_id,
         )?;
@@ -855,7 +855,7 @@ mod tests {
         }
     }
 
-    fn controller(operation: CapabilityControlOperation) -> ControllerPeerContext {
+    fn controller(operation: CapabilityControlOperation) -> VerifiedControllerPeerContext {
         let record = resolved().record;
         let request = request(
             operation,
@@ -864,11 +864,13 @@ mod tests {
         );
         ControllerPeerPolicy::test_policy()
             .authorize_dispatch(
-                crate::broker::PeerCredentials {
-                    pid: 44,
-                    uid: 41001,
-                    gid: 41001,
-                },
+                crate::broker::test_authenticated_peer_credentials(
+                    crate::broker::PeerCredentials {
+                        pid: 44,
+                        uid: 41001,
+                        gid: 41001,
+                    },
+                ),
                 &request,
                 &record,
             )
@@ -953,7 +955,7 @@ mod tests {
                 "request-1",
                 &token_text,
                 &resolved(),
-                &controller(CapabilityControlOperation::Start),
+                controller(CapabilityControlOperation::Start).controller(),
             ),
             Ok(())
         );
@@ -966,7 +968,7 @@ mod tests {
                 "request-1",
                 &token_text,
                 &resolved(),
-                &controller(CapabilityControlOperation::Start),
+                controller(CapabilityControlOperation::Start).controller(),
             ),
             Ok(())
         );
@@ -984,7 +986,7 @@ mod tests {
         let token = issue(&mut registry, "request-1");
         let token_text = token.expose_for_delivery().to_owned();
         let good_peer = controller(CapabilityControlOperation::Start);
-        let mut wrong_peer = good_peer.clone();
+        let mut wrong_peer = good_peer.controller().clone();
         wrong_peer.peer_uid += 1;
         assert_eq!(
             verify(
@@ -1004,7 +1006,7 @@ mod tests {
                 "request-1",
                 &token_text,
                 &wrong_dispatch,
-                &good_peer,
+                good_peer.controller(),
             ),
             Err(BrokerFault::Denied)
         );
@@ -1015,7 +1017,7 @@ mod tests {
                 "request-1",
                 &token_text,
                 &resolved(),
-                &good_peer,
+                good_peer.controller(),
             ),
             Err(BrokerFault::Denied)
         );
@@ -1068,7 +1070,7 @@ mod tests {
                 "request-1",
                 &token_text,
                 &resolved(),
-                &controller(CapabilityControlOperation::Start),
+                controller(CapabilityControlOperation::Start).controller(),
             ),
             Err(BrokerFault::Denied)
         );
@@ -1084,7 +1086,7 @@ mod tests {
                 "request-1",
                 &token_text,
                 &resolved(),
-                &controller(CapabilityControlOperation::Start),
+                controller(CapabilityControlOperation::Start).controller(),
             ),
             Err(BrokerFault::Denied)
         );
@@ -1117,7 +1119,7 @@ mod tests {
                 "request-1",
                 token.expose_for_delivery(),
                 &resolved(),
-                &controller(CapabilityControlOperation::Start),
+                controller(CapabilityControlOperation::Start).controller(),
             ),
             Err(BrokerFault::Unavailable)
         );

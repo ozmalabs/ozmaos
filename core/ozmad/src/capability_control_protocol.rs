@@ -7,7 +7,9 @@
 //! authority must be resolved from trusted state. A4 `provider_grant` is a
 //! separate credential for capability effects at domain providers.
 
-use crate::broker::{self, BrokerFault, PeerCredentials, StrictJson};
+#[cfg(test)]
+use crate::broker::PeerCredentials;
+use crate::broker::{self, AuthenticatedPeerCredentials, BrokerFault, StrictJson};
 use crate::capability_dispatch::QualifiedRef;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -292,10 +294,10 @@ impl CapabilityControlResponse {
 pub trait CapabilityControlAuthorizer {
     type Context;
 
-    fn preflight(&mut self, peer: PeerCredentials) -> Result<(), BrokerFault>;
+    fn preflight(&mut self, peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault>;
     fn authorize(
         &mut self,
-        peer: PeerCredentials,
+        peer: AuthenticatedPeerCredentials,
         request: &CapabilityControlRequest,
     ) -> Result<Self::Context, BrokerFault>;
 }
@@ -328,7 +330,7 @@ pub struct CapabilityControlRequestOwner {
 }
 
 struct PendingCapabilityControlRequest {
-    peer: PeerCredentials,
+    peer: AuthenticatedPeerCredentials,
     request: CapabilityControlRequest,
     deadline: Instant,
     reply: SyncSender<CapabilityControlResponse>,
@@ -390,7 +392,7 @@ impl CapabilityControlRequestSender {
     /// accepted socket. Full queues fail immediately and cannot cause effects.
     pub fn try_submit(
         &self,
-        peer: PeerCredentials,
+        peer: AuthenticatedPeerCredentials,
         request: CapabilityControlRequest,
         deadline: Instant,
     ) -> Result<CapabilityControlReply, CapabilityControlQueueError> {
@@ -498,7 +500,7 @@ where
             "timeout must be positive",
         ));
     }
-    let peer = broker::peer_credentials(stream.as_raw_fd())?;
+    let peer = broker::authenticated_peer_credentials(stream.as_raw_fd())?;
     authorizer
         .preflight(peer)
         .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "O1 peer rejected"))?;
@@ -548,7 +550,7 @@ pub fn serve_one_forwarded_with_timeout(
             "timeout must be positive",
         ));
     }
-    let peer = broker::peer_credentials(stream.as_raw_fd())?;
+    let peer = broker::authenticated_peer_credentials(stream.as_raw_fd())?;
     let request: CapabilityControlRequest =
         broker::read_json_frame_until(stream, deadline, MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4)?;
     let request_id = request.request_id.clone();
@@ -619,11 +621,11 @@ mod tests {
     impl CapabilityControlAuthorizer for RuntimeOwnerAuthorizer {
         type Context = PeerCredentials;
 
-        fn preflight(&mut self, peer: PeerCredentials) -> Result<(), BrokerFault> {
+        fn preflight(&mut self, peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault> {
             if let Some(calls) = &self.preflight_calls {
                 calls.set(calls.get() + 1);
             }
-            if peer.uid == self.allowed_uid {
+            if peer.credentials().uid == self.allowed_uid {
                 Ok(())
             } else {
                 Err(BrokerFault::Denied)
@@ -632,10 +634,10 @@ mod tests {
 
         fn authorize(
             &mut self,
-            peer: PeerCredentials,
+            peer: AuthenticatedPeerCredentials,
             _: &CapabilityControlRequest,
         ) -> Result<Self::Context, BrokerFault> {
-            Ok(peer)
+            Ok(peer.credentials())
         }
     }
 
@@ -654,6 +656,10 @@ mod tests {
 
     fn peer(pid: u32, uid: u32) -> PeerCredentials {
         PeerCredentials { pid, uid, gid: uid }
+    }
+
+    fn authenticated_peer(pid: u32, uid: u32) -> AuthenticatedPeerCredentials {
+        crate::broker::test_authenticated_peer_credentials(peer(pid, uid))
     }
 
     fn future_deadline() -> Instant {
@@ -675,13 +681,25 @@ mod tests {
     fn bounded_forwarder_preserves_peer_and_serializes_owner_effects() {
         let (sender, mut owner) = bounded_runtime_forwarder(2).unwrap();
         let first = sender
-            .try_submit(peer(11, 7), request_with_id("first"), future_deadline())
+            .try_submit(
+                authenticated_peer(11, 7),
+                request_with_id("first"),
+                future_deadline(),
+            )
             .unwrap();
         let second = sender
-            .try_submit(peer(12, 7), request_with_id("second"), future_deadline())
+            .try_submit(
+                authenticated_peer(12, 7),
+                request_with_id("second"),
+                future_deadline(),
+            )
             .unwrap();
         assert!(matches!(
-            sender.try_submit(peer(13, 7), request_with_id("overflow"), future_deadline()),
+            sender.try_submit(
+                authenticated_peer(13, 7),
+                request_with_id("overflow"),
+                future_deadline()
+            ),
             Err(CapabilityControlQueueError::Full)
         ));
 
@@ -721,7 +739,11 @@ mod tests {
     fn bounded_forwarder_fails_closed_on_denial_and_disconnected_owner() {
         let (sender, mut owner) = bounded_runtime_forwarder(1).unwrap();
         let denied = sender
-            .try_submit(peer(11, 99), request_with_id("denied"), future_deadline())
+            .try_submit(
+                authenticated_peer(11, 99),
+                request_with_id("denied"),
+                future_deadline(),
+            )
             .unwrap();
         let order = Rc::new(RefCell::new(Vec::new()));
         let mut authorizer = RuntimeOwnerAuthorizer {
@@ -741,7 +763,11 @@ mod tests {
         let (sender, owner) = bounded_runtime_forwarder(1).unwrap();
         drop(owner);
         assert!(matches!(
-            sender.try_submit(peer(11, 7), request_with_id("no-owner"), future_deadline()),
+            sender.try_submit(
+                authenticated_peer(11, 7),
+                request_with_id("no-owner"),
+                future_deadline()
+            ),
             Err(CapabilityControlQueueError::Disconnected)
         ));
     }
@@ -751,7 +777,7 @@ mod tests {
         let (sender, mut owner) = bounded_runtime_forwarder(1).unwrap();
         let reply = sender
             .try_submit(
-                peer(11, 7),
+                authenticated_peer(11, 7),
                 request_with_id("client-gone"),
                 future_deadline(),
             )
@@ -776,7 +802,7 @@ mod tests {
         let (sender, mut owner) = bounded_runtime_forwarder(1).unwrap();
         let reply = sender
             .try_submit(
-                peer(11, 7),
+                authenticated_peer(11, 7),
                 request_with_id("expired"),
                 Instant::now() + Duration::from_millis(10),
             )
@@ -996,8 +1022,8 @@ mod tests {
         impl CapabilityControlAuthorizer for Authorizer {
             type Context = u32;
 
-            fn preflight(&mut self, peer: PeerCredentials) -> Result<(), BrokerFault> {
-                if peer.uid == unsafe { libc::geteuid() } {
+            fn preflight(&mut self, peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault> {
+                if peer.credentials().uid == unsafe { libc::geteuid() } {
                     Ok(())
                 } else {
                     Err(BrokerFault::Denied)
@@ -1006,10 +1032,10 @@ mod tests {
 
             fn authorize(
                 &mut self,
-                peer: PeerCredentials,
+                peer: AuthenticatedPeerCredentials,
                 _: &CapabilityControlRequest,
             ) -> Result<Self::Context, BrokerFault> {
-                Ok(peer.uid)
+                Ok(peer.credentials().uid)
             }
         }
 

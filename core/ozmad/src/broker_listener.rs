@@ -584,8 +584,11 @@ mod tests {
     impl crate::capability_control_protocol::CapabilityControlAuthorizer for AllowO1CurrentUid {
         type Context = PeerCredentials;
 
-        fn preflight(&mut self, peer: PeerCredentials) -> Result<(), BrokerFault> {
-            if peer.uid == unsafe { libc::geteuid() } {
+        fn preflight(
+            &mut self,
+            peer: crate::broker::AuthenticatedPeerCredentials,
+        ) -> Result<(), BrokerFault> {
+            if peer.credentials().uid == unsafe { libc::geteuid() } {
                 Ok(())
             } else {
                 Err(BrokerFault::Denied)
@@ -594,11 +597,11 @@ mod tests {
 
         fn authorize(
             &mut self,
-            peer: PeerCredentials,
+            peer: crate::broker::AuthenticatedPeerCredentials,
             _: &crate::capability_control_protocol::CapabilityControlRequest,
         ) -> Result<Self::Context, BrokerFault> {
             self.preflight(peer)?;
-            Ok(peer)
+            Ok(peer.credentials())
         }
     }
 
@@ -965,7 +968,7 @@ mod tests {
         };
         let o1_reply = forwarder
             .try_submit(
-                peer,
+                crate::broker::test_authenticated_peer_credentials(peer),
                 CapabilityControlRequest {
                     context: crate::capability_control_protocol::CapabilityControlContext {
                         ozmad_control_authorization: crate::capability_control_protocol::OzmadControlAuthorizationContext::test_context(),

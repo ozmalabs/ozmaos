@@ -5,7 +5,7 @@
 //! leases, provider grants, generation, or artifact authority. Callers must
 //! perform those lookups from trusted records before effects.
 
-use crate::broker::{BrokerFault, PeerCredentials};
+use crate::broker::{AuthenticatedPeerCredentials, BrokerFault, PeerCredentials};
 use crate::capability_control_protocol::{
     CapabilityControlAuthorizer, CapabilityControlOperation, CapabilityControlRequest,
 };
@@ -60,6 +60,19 @@ pub struct ControllerPeerContext {
     pub peer_gid: u32,
     pub operation: CapabilityControlOperation,
     pub dispatch_id: String,
+}
+
+/// Context suitable for minting an O1 grant. This can only be created by
+/// `ControllerPeerPolicy::authorize_dispatch`, after peer policy and the
+/// persisted dispatch identity have both been checked. It intentionally has
+/// no deserialization or public constructor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedControllerPeerContext(ControllerPeerContext);
+
+impl VerifiedControllerPeerContext {
+    pub(crate) fn controller(&self) -> &ControllerPeerContext {
+        &self.0
+    }
 }
 
 impl ControllerPeerPolicy {
@@ -179,12 +192,12 @@ impl ControllerPeerPolicy {
     /// Bind the authenticated local controller to the exact persisted
     /// dispatch selected by the request. This still does not establish that
     /// lifecycle state is current or that a provider grant is valid.
-    pub fn authorize_dispatch(
+    pub(crate) fn authorize_dispatch(
         &mut self,
-        peer: PeerCredentials,
+        peer: AuthenticatedPeerCredentials,
         request: &CapabilityControlRequest,
         record: &CapabilityDispatchRecord,
-    ) -> Result<ControllerPeerContext, BrokerFault> {
+    ) -> Result<VerifiedControllerPeerContext, BrokerFault> {
         let context = self.authorize(peer, request)?;
         record.validate().map_err(|_| BrokerFault::Denied)?;
         if context.controller_id != record.controller_id
@@ -192,23 +205,26 @@ impl ControllerPeerPolicy {
         {
             return Err(BrokerFault::Denied);
         }
-        Ok(context)
+        Ok(VerifiedControllerPeerContext(context))
     }
 }
 
 impl CapabilityControlAuthorizer for ControllerPeerPolicy {
     type Context = ControllerPeerContext;
 
-    fn preflight(&mut self, peer: PeerCredentials) -> Result<(), BrokerFault> {
-        self.binding(peer).map(|_| ()).ok_or(BrokerFault::Denied)
+    fn preflight(&mut self, peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault> {
+        self.binding(peer.credentials())
+            .map(|_| ())
+            .ok_or(BrokerFault::Denied)
     }
 
     fn authorize(
         &mut self,
-        peer: PeerCredentials,
+        peer: AuthenticatedPeerCredentials,
         request: &CapabilityControlRequest,
     ) -> Result<Self::Context, BrokerFault> {
         request.validate()?;
+        let peer = peer.credentials();
         let binding = self.binding(peer).ok_or(BrokerFault::Denied)?;
         if !binding.operations.contains(&request.operation) {
             return Err(BrokerFault::Denied);
@@ -252,12 +268,16 @@ mod tests {
         .unwrap()
     }
 
-    fn peer() -> PeerCredentials {
+    fn raw_peer() -> PeerCredentials {
         PeerCredentials {
             pid: 100,
             uid: 41001,
             gid: 41001,
         }
+    }
+
+    fn peer() -> AuthenticatedPeerCredentials {
+        crate::broker::test_authenticated_peer_credentials(raw_peer())
     }
 
     fn request(operation: CapabilityControlOperation) -> CapabilityControlRequest {
@@ -319,6 +339,7 @@ mod tests {
                     &dispatch("controller-east")
                 )
                 .unwrap()
+                .controller()
                 .controller_id,
             "controller-east"
         );
@@ -335,7 +356,12 @@ mod tests {
             Err(BrokerFault::Denied)
         );
         assert_eq!(
-            policy.preflight(PeerCredentials { uid: 7, ..peer() }),
+            policy.preflight(crate::broker::test_authenticated_peer_credentials(
+                PeerCredentials {
+                    uid: 7,
+                    ..raw_peer()
+                },
+            )),
             Err(BrokerFault::Denied)
         );
     }

@@ -6,7 +6,9 @@
 //! `O1ControlGrantVerifier` backed by Ozmad-owned trusted authority state.
 //! A4 provider grants are intentionally not accepted here.
 
-use crate::broker::{BrokerFault, PeerCredentials, StrictJson};
+#[cfg(test)]
+use crate::broker::PeerCredentials;
+use crate::broker::{AuthenticatedPeerCredentials, BrokerFault, StrictJson};
 use crate::capability_control_protocol::{
     CapabilityControlAuthorizer, CapabilityControlHandler, CapabilityControlOperation,
     CapabilityControlRequest,
@@ -121,13 +123,13 @@ where
 {
     type Context = AuthorizedCapabilityControl;
 
-    fn preflight(&mut self, peer: PeerCredentials) -> Result<(), BrokerFault> {
+    fn preflight(&mut self, peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault> {
         self.peer_policy.preflight(peer)
     }
 
     fn authorize(
         &mut self,
-        peer: PeerCredentials,
+        peer: AuthenticatedPeerCredentials,
         request: &CapabilityControlRequest,
     ) -> Result<Self::Context, BrokerFault> {
         request.validate()?;
@@ -158,13 +160,13 @@ where
         self.grant_verifier.verify(
             &self.authorization_provider,
             token,
-            &controller,
+            controller.controller(),
             &resolved,
             request,
         )?;
 
         Ok(AuthorizedCapabilityControl {
-            controller,
+            controller: controller.controller().clone(),
             dispatch: resolved,
             authorization_provider: self.authorization_provider.clone(),
         })
@@ -466,11 +468,22 @@ mod tests {
         }
     }
 
+    fn authenticated_peer() -> AuthenticatedPeerCredentials {
+        crate::broker::test_authenticated_peer_credentials(peer())
+    }
+
+    fn authenticated_uid(uid: u32) -> AuthenticatedPeerCredentials {
+        crate::broker::test_authenticated_peer_credentials(PeerCredentials { uid, ..peer() })
+    }
+
     #[test]
     fn composition_requires_peer_dispatch_and_ozmad_control_grant() {
         let mut authorizer = authorizer(false);
         let context = authorizer
-            .authorize(peer(), &request(CapabilityControlOperation::Start))
+            .authorize(
+                authenticated_peer(),
+                &request(CapabilityControlOperation::Start),
+            )
             .unwrap();
         assert_eq!(context.controller.controller_id, "controller-east");
         assert_eq!(context.dispatch.record.dispatch_id, "dispatch-1");
@@ -488,13 +501,19 @@ mod tests {
     fn recovery_state_denies_start_before_control_grant_verification() {
         let mut authorizer = authorizer(true);
         assert_eq!(
-            authorizer.authorize(peer(), &request(CapabilityControlOperation::Start)),
+            authorizer.authorize(
+                authenticated_peer(),
+                &request(CapabilityControlOperation::Start)
+            ),
             Err(BrokerFault::Unavailable)
         );
         assert_eq!(authorizer.grant_verifier.calls, 0);
 
         assert!(authorizer
-            .authorize(peer(), &request(CapabilityControlOperation::Reconcile))
+            .authorize(
+                authenticated_peer(),
+                &request(CapabilityControlOperation::Reconcile)
+            )
             .is_ok());
         assert_eq!(authorizer.grant_verifier.calls, 1);
     }
@@ -505,12 +524,12 @@ mod tests {
         let mut wrong_target = request(CapabilityControlOperation::Start);
         wrong_target.payload.dispatch_id = "dispatch-other".into();
         assert_eq!(
-            authorizer.authorize(peer(), &wrong_target),
+            authorizer.authorize(authenticated_peer(), &wrong_target),
             Err(BrokerFault::Denied)
         );
         assert_eq!(
             authorizer.authorize(
-                PeerCredentials { uid: 4, ..peer() },
+                authenticated_uid(4),
                 &request(CapabilityControlOperation::Start)
             ),
             Err(BrokerFault::Denied)
@@ -617,7 +636,7 @@ mod tests {
 
     fn authorized_control(request: &CapabilityControlRequest) -> AuthorizedCapabilityControl {
         let mut authorizer = authorizer(false);
-        authorizer.authorize(peer(), request).unwrap()
+        authorizer.authorize(authenticated_peer(), request).unwrap()
     }
 
     #[test]

@@ -20,6 +20,17 @@ pub use ozmaos_broker_contracts::{
     AuthorizedRequestContext, BrokerFault, BrokerRequest, Operation, PeerCredentials,
     RequestAuthorizer, RequestHandler, StrictJson,
 };
+
+/// Kernel peer credentials captured from an accepted Unix socket. Unlike
+/// `PeerCredentials`, this value cannot be constructed from request data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthenticatedPeerCredentials(PeerCredentials);
+
+impl AuthenticatedPeerCredentials {
+    pub(crate) fn credentials(self) -> PeerCredentials {
+        self.0
+    }
+}
 pub const PROTOCOL_VERSION: u16 = ozmaos_broker_contracts::PROTOCOL_VERSION;
 pub const MAX_FRAME_BYTES: usize = ozmaos_broker_contracts::MAX_FRAME_BYTES;
 
@@ -119,6 +130,20 @@ where
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn peer_credentials(fd: std::os::fd::RawFd) -> io::Result<PeerCredentials> {
     ozmaos_unix_peer_credentials::peer_credentials(fd)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn authenticated_peer_credentials(
+    fd: std::os::fd::RawFd,
+) -> io::Result<AuthenticatedPeerCredentials> {
+    peer_credentials(fd).map(AuthenticatedPeerCredentials)
+}
+
+#[cfg(test)]
+pub(crate) fn test_authenticated_peer_credentials(
+    peer: PeerCredentials,
+) -> AuthenticatedPeerCredentials {
+    AuthenticatedPeerCredentials(peer)
 }
 
 fn read_request(stream: &mut impl Read) -> io::Result<BrokerRequest> {
