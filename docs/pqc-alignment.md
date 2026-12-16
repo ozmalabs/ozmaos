@@ -153,3 +153,32 @@ behavior.
 Do not describe the whole OS as PQC-aligned until runtime trust paths, fixtures,
 interoperability vectors, and the required release/update profiles enforce the
 new policy.
+
+## Protected rollback platform gate
+
+`platform_update_authority.rs` defines a production contract, not a platform
+adapter. `ProtectedRollbackFloor::compare_and_advance` must serialize with
+`BootMetadataTransactions` across process restart and power loss, and must
+reconcile unknown outcomes by readback. The current selector's protected-floor
+read plus ESP `loader.conf` / UEFI `LoaderEntryOneShot` writes are separate
+operations. A TPM NV counter alone cannot satisfy the trait: a crash between
+metadata publication and counter advance can leave a selectable below-floor
+entry, while reversing the order can leave no selectable generation.
+
+Environment audit (2026-12-17): QEMU and `swtpm` 0.7.3 are available, as are
+TPM2 runtime shared libraries and `/dev/tpm0`/`/dev/tpmrm0`. The TPM device
+nodes are not accessible to the current user; TSS2 development headers,
+pkg-config metadata and `tpm2-tools` are absent. No QEMU workflow currently
+attaches a TPM. Emulator-backed tests could validate command handling and
+transaction recovery, but cannot establish protected anti-rollback or hardware
+qualification.
+
+**Implementation prerequisite:** select and document an early boot policy
+selector that reads the protected TPM state before it chooses or executes any
+UKI. Define the TPM hierarchy/NV index attributes and provisioning/ownership,
+how the signed generation identity is bound to the protected state, and a
+crash-consistent transaction/recovery protocol spanning protected state and
+boot metadata. systemd-boot's existing one-shot selection is not itself a
+protected transaction. Until that contract and hardware-access runner exist,
+keep the unavailable adapter fail-closed; do not count an ESP file, UEFI
+variable, environment setting, or swtpm counter as a production floor.
