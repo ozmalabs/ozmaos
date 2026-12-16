@@ -1719,7 +1719,16 @@ fn validate_settings_database_path(
         {
             return Err(PrivateSettingsBackendError::Denied);
         }
-        validate_windows_object_security(candidate, &service_sid, metadata.is_dir())?;
+        if let Err(error) =
+            validate_windows_object_security(candidate, &service_sid, metadata.is_dir())
+        {
+            eprintln!(
+                "settings-path diagnostic: ACL rejected candidate={} directory={} error={error:?}",
+                candidate.display(),
+                metadata.is_dir()
+            );
+            return Err(error);
+        }
     }
     Ok(())
 }
