@@ -7047,3 +7047,63 @@ Actual route withdrawal, successor lease reservation/grant composition, and
 provider effect-bound SDK epoch enforcement remain unwired and are still
 required for end-to-end A4.4 closure. No production hand-off or joined P2
 acceptance is claimed.
+
+### O1 production owner and membership-source audit (2026-12-17)
+
+No lifecycle effect handler was enabled after auditing main at `582f636`.
+`main.rs` does not open `NodeIdentityStore`, `RootPinnedMeshRuntime`, a signed
+membership credential, a revocation journal, a `DurableResourceGraphLeaseModel`
+or `LocalLeaseCoordinator`. The seed path only creates a transient
+`EnrollmentState` and logs that the node is unenrolled. The configured
+`LocalAdmissionController` and `admission-v1.json` serve app workload quota;
+they are not the membership-checked resource-lease admission used by
+`CapabilityLifecycleHandler`.
+
+`RootPinnedMeshRuntime::load` can verify a root-configured membership key,
+credential, current revocation snapshot and rollback anchor against a
+`NodeIdentityStore`, then move that trust into `MeshLocalAdmission`. Its config
+and policy are explicitly opt-in development composition; main does not load
+it and there is no production membership or revocation feed. Main has no
+selected persistent node-identity record or mesh-runtime config/journal paths;
+the current host has no `/etc/ozma` tree. No accepted signed membership
+credential, revocation snapshot/anchor, or production policy source was
+available to prove this input chain complete. The missing entry points are
+`NodeIdentityStore::open_or_create`, `RootPinnedMeshRuntime::load`, and
+`RootPinnedMeshRuntime::into_mesh_service`. Do not synthesize a credential or
+treat the provisioning seed as membership.
+
+The `ResourceObservationIngestor` is also not constructed by main. No current
+`ResourceBudgetObservation` is committed to the `DurableResourceGraphLeaseModel`
+that `LocalLeaseCoordinator` would use for O1 reservation/fencing. The ordinary
+`load_runtime_admission` observations are stored in a different
+`LocalAdmissionController` journal. There is no safe way to derive a resource
+lease from that app quota record.
+
+The broker already serializes O1 and broker requests on one owner thread and
+`RuntimeHandler::with_workload_store` can borrow its existing workload store.
+However, `run_local_runtime_listener` currently gives O1 a separate
+`RuntimeO1Handler` with no effects. Its `o1-dispatches.json` resolver is not
+the `CapabilityWorkerControl` dispatch owner, which main does not open. The
+O1 receipt journal is connected only to the no-effect denial handler. Main
+selects a `Box<dyn WorkloadBackend>` for the ordinary app route, but constructs
+neither the `LocalLeaseBackend`/`LocalLeaseCoordinator` required by the
+capability lifecycle handler nor a shared owner adapter over the runtime's
+workload store. `CapabilityWorkerControl::open` uses its own dispatch store,
+while `load_runtime_owner` opens `o1-dispatches.json`; they cannot both become
+independent writers to one journal. The crate-private
+`O1ControlGrantRegistry::issue_for_control_intent` has no authenticated
+production issuer/resolver owner. Main also does not start the capability
+worker listener. These are owner-composition gaps; opening duplicate
+dispatch/workload stores or minting a trusted context from O1 request fields
+would be unsafe.
+
+The existing `CapabilityWorkerControl` and `CapabilityLifecycleHandler`
+provide Prepare/Start/Observe/Stop/Revoke primitives; resource leases and
+fence acknowledgements support fail-closed stop/revoke. The merged A4.4
+candidate records SDK lease epochs and a durable handoff barrier, but route
+withdrawal, successor reservation/grant, and effect-bound SDK epoch checks
+remain absent. Worker reconnect ownership is still QEMU-gated. Therefore the
+next safe step is to establish a production membership/revocation authority
+source and a single O1 owner that shares the runtime's existing workload and
+dispatch authorities; until then O1 effects and joined P2 remain blocked and
+deny-by-default.
