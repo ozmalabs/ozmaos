@@ -5872,6 +5872,20 @@ generation/epoch anti-reuse guard are volatile across Supervisor restart.
 Restart therefore fails closed without same-owner worker adoption. Durable
 hot-swap reservation and transfer remain open.
 
+**A4.4 hand-off candidate (2026-12-17).** `core/ozmad/src/capability_lease_handoff.rs`
+adds a versioned, single-writer durable barrier for `overlap: forbid`: persist
+route-withdrawal intent, record withdrawal, persist a newer OS fencing intent,
+accept only an exact old resource-lease acknowledgement with effects drained,
+then grant the named successor only at a strictly newer SDK lease epoch. The
+SDK lease epoch and `ResourceLease.fencing_token` are separate fields and
+checks. Reopen tests cut after each durable phase; reconciliation cross-checks
+the hand-off journal against the old dispatch lifecycle and resource-lease
+journal. This is a candidate state machine, not yet composed with route
+withdrawal, `CapabilityWorkerControl`, successor reservation, or the O1
+effect path. The successor SDK epoch is recorded by the hand-off journal; the
+dispatch/worker lease record does not yet carry it. Therefore effect-wide
+epoch enforcement and production hand-off remain open.
+
 Hosted run `49708538876` on `c520950` passed the joined 3B settings/fallback
 slice, provisional 2K source-report linkage, module-loader QEMU exercise,
 kernel-enabled image payload, QUIC-to-UKI report linkage, and the complete
