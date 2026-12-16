@@ -5913,3 +5913,36 @@ manifest projection, resolve or mint provider grants, send the records in a
 worker `register` frame, or enforce each grant through a kind-specific provider
 adapter. Resource fencing enforcement and hot-swap epoch transfer remain open.
 No compatibility path was added for the unpublished contract.
+
+### A4.4 exclusive lease hot-swap handoff audit (2026-12-16)
+
+The SDK ABI 1.1 `overlap: forbid` flow requires a transaction across old and
+new worker generations: withdraw the old generation from routing, drain it,
+fence and release its leases, grant the same manifest resources to the
+successor at strictly newer epochs, then deliver `register`, health-check and
+serve. A failed successor must return through a new generation and newer
+epochs; restoring the old lease or epoch is unsafe.
+
+Ozmad has safe per-lease primitives: `LocalLeaseCoordinator::begin_fence`
+persists the required token, the matching dispatch journal records fence
+intent and acknowledgement, the backend fences and drains, and
+`confirm_fence` releases capacity only after the exact newer drained
+acknowledgement. Dispatch launch issuance also persists generation, OS lease
+ID and OS epoch before minting the one-use handle. These records protect one
+dispatch's stop/revoke path; they do not form a transaction linking the old
+and successor dispatches.
+
+Do not claim A4.4 hot-swap support from those primitives. The dispatch record
+does not yet persist the trusted manifest resource kind/use/overlap policy,
+the OS journals do not bind an SDK lease epoch and grant to the same
+resource-specific handoff, and the worker controller has no lease-free
+successor hello/drain/route-withdrawal protocol. The synthetic
+`exclusive_volume_model` is not a runtime handoff. The next implementation
+needs durable handoff intent keyed by stable capability/instance and exact
+resource-set digest, old/new dispatch and generations, old lease IDs/epochs,
+then phases for route withdrawal, drain, fence intent/ack, release, successor
+grant at newer epochs, register delivery, and serve. Every uncertain phase
+must keep routes unavailable and both generations unable to write until
+current lease authority is reconciled. Cross-journal recovery must query the
+lease and dispatch journals and advance only from matching receipts; it
+cannot infer success from a phase marker alone.
