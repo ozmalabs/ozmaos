@@ -445,7 +445,7 @@ impl NativeProcessBackend {
     /// current resource lease. The journal is committed before the candidate
     /// leaves the held state, so a crash reopens as Uncertain and is checked
     /// again rather than spawning a replacement.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(feature = "qemu-smoke")]
     pub(crate) fn activate_recovery_adoption(
         &mut self,
         id: &WorkloadId,
