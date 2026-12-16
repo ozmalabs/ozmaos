@@ -5296,14 +5296,30 @@ is no production resolver that parses the candidate ABI 1.1 identity and
 produces a handler context. The receipt wrapper is correctly downstream of
 authorization and cannot fill that gap; its opaque scope bytes are caller
 supplied. `main` still leaves `mesh_workloads` unset and has no O1 listener.
-No small production implementation is safe until the SDK candidate grant
-envelope and issuer verification/key provisioning are jointly settled. Next
-bounded slice: freeze the candidate typed provider-grant envelope and issuer
-trust interface, then implement verifier tests for missing, forged, misbound,
-expired, and wrong-effect grants before composing the resolver into the
-existing single mutable runtime owner. This is greenfield ABI work: old wire
-forms remain rejected, with no compatibility fallback. No source change is
-claimed by this audit.
+SDK candidate `89695df` now defines the unpublished ABI 1.1
+`context.provider_grant` envelope and its opaque provider-minted token shape.
+Historical pins remain evidence only; there is no compatibility fallback.
+That resolves the wire-shape question. The new provider-local journal
+prototype persists token hashes, provider-derived claims, revocation revision,
+and effect admission/results with process-reopen recovery and a supplied boot
+epoch; it does not qualify host power-loss durability. Trusted
+controller-to-provider issuance and peer mapping, deployment-owned time and
+freshness source, and production composition remain open.
+
+The production sequence is now concrete: (1) complete durable grant journal
+conformance and provider freshness/issuance policy; (2) define a root-owned
+mapping from authenticated kernel peers to stable controller identities and
+allowed operations; (3) resolve dispatch, principal/session, SDK lease,
+resource lease, generation, artifact and provider policy only from trusted
+records; (4) scope O1 receipts from that authenticated context; (5) use the
+dedicated O1 transport only to forward peer-bound requests to the existing
+runtime owner loop, which executes them against its single mutable backend;
+and (6) run the shared lifecycle through Kiro's adapter with interrupted
+reply, restart/reconcile, revoke/admit race, worker adoption and cleanup
+evidence. Do not run an effectful `run_capability_control` handler alongside
+the broker runtime as a second state owner. Production installation stays
+fail-closed until trusted composition and joined evidence exist. This is
+greenfield ABI work: old wire forms remain rejected.
 
 **A44 provider-grant cryptographic boundary review:** SDK candidate
 `controller-migration/a44-contract` at `89695df` defines `provider_grant` as a
@@ -5317,17 +5333,16 @@ for the grant token: the token is provider-local online authorization state,
 distinct from controller-capability manifest signatures, portable-app
 publisher signatures, and controller request receipts. The candidate does
 not yet define the authenticated issuance protocol and peer identity mapping,
-token hash/KDF and comparison rules, trusted RNG/entropy and collision
-handling, provider key/bootstrap/rotation lifecycle, canonical encoding of
-the bound claims and effect digest, or the wire/API by which the provider
-checks freshness and serialized revocation. Its vectors validate envelope
-shape/audience selection and replay rules, not an issued token against a real
-provider verifier or crash-durable admission store. Freeze those provider
-interfaces and add issuance, wrong-controller, wrong-claim, expiry, revoked,
-stale-revision, concurrent-revoke/admit, and crash/retry vectors before
-production verifier work. Keep bearer tokens out of logs and bind issuer and
-provider audience to independently authenticated identities. No legacy
-fallback is part of this candidate.
+provider key/bootstrap/rotation lifecycle, wire/API for current freshness and
+serialized revocation, or a shared canonical encoding of bound claims and
+effect digests. The OzmaOS prototype selects domain-separated SHA-256 token
+hashes and AWS-LC randomness as local implementation choices, and tests
+process-reopen receipt recovery; these are not yet cross-consumer profiles or
+host power-loss qualification. Add authenticated issuance, wrong-controller,
+wrong-claim, expiry, revoked, stale-revision, concurrent-revoke/admit, and
+crash/retry evidence before production verifier work. Keep bearer tokens out
+of logs and bind issuer and provider audience to independently authenticated
+identities. No legacy fallback is part of this candidate.
 
 ### A6 portable-app publisher vector increment (2026-12-16)
 
@@ -5470,11 +5485,22 @@ It mints `pg1_` bearer tokens with AWS-LC randomness, stores only
 domain-separated SHA-256 token hashes, binds them to provider-issued trusted
 claims and exact operation/object pairs, caps expiry by request deadline and
 configured lifetime, checks policy revision and revocation, and serializes
-effect Pending admission with revocation in one owner. Focused provider-grant
-tests pass 3/3 and `cargo clippy -p ozmad --lib -- -D warnings` passes.
+effect Pending admission with revocation in one owner. A checksummed atomic
+JSON journal now persists grants and Pending/Completed effect receipts; Unix
+single-writer locking rejects unsafe files and hard links. Tests cover reopen,
+exact replay/conflict, revoke-after-admission completion, boot-epoch change,
+checksum-valid receipt misbinding, corruption, writer exclusion, and post-rename
+sync uncertainty. Focused tests pass 8/8; formatting and library Clippy with
+warnings denied pass. The full `scripts/check.sh` also passes, including
+workspace/SQLite tests, workspace and SQLite Clippy, release and musl builds,
+and all feature-gated guest-helper builds.
 
-This is not production authorization: the registry is in-memory, expected
-claims must come from trusted internal code, and authenticated controller
-allowlisting/issuance transport, durable crash recovery, cached authority
-freshness, completion/reconciliation integration, and production O1
-composition remain open. No A6 signing domain is used for the bearer token.
+This is not production authorization: expected claims must come from trusted
+internal code, and authenticated controller allowlisting/issuance transport,
+provider freshness integration, downstream pending-effect reconciliation,
+trusted boot-epoch provisioning, deployment-owned path/power-loss
+qualification, and production O1 composition remain open. The journal fails
+closed on a changed caller-supplied boot epoch by revoking every outstanding
+grant; its checksum does not protect against a malicious writer who can
+rewrite both state and checksum. No A6 signing domain is used for the bearer
+token.

@@ -3,23 +3,44 @@
 //! A grant is an opaque random token. This module never treats it as a signed
 //! claim and never persists the token itself. Trusted issuance code supplies
 //! the binding claims; capability supplied claims are not accepted here.
-//! `ProviderGrantRegistry` is a serialized in-memory reference implementation
-//! only. Production use requires a durable store whose admission/revocation
-//! transaction has the same ordering guarantees.
-//! It also does not implement controller-peer authentication/allowlisting,
-//! grant issuance transport, durable crash recovery, the 30-second cached
-//! authority freshness policy, or production O1 composition. Expected claims
-//! are a trusted internal input; this module cannot authenticate their source.
+//! The durable journal persists only token hashes and provider-derived claims.
+//! Its parent must be a dedicated private directory owned by the provider
+//! service identity; deployment must set that identity and directory ownership.
+//! Pending rows survive process restart, but this module does not implement
+//! downstream reconciliation or automatically rerun them. It does not
+//! implement controller-peer authentication/allowlisting, grant issuance
+//! transport, the 30-second cached authority freshness policy, or production
+//! O1 composition. Expected claims are trusted internal inputs; this module
+//! cannot authenticate their source. The journal checksum detects accidental
+//! corruption, not a malicious writer that can also rewrite the checksum.
+//! Callers supply a stable boot/monotonic epoch. A changed epoch revokes all
+//! outstanding grants because monotonic timestamps cannot span reboot epochs.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use zeroize::Zeroize;
 
 const TOKEN_PREFIX: &str = "pg1_";
 const TOKEN_BYTES: usize = 32;
 const HASH_DOMAIN: &[u8] = b"ozmaos.provider-grant.token-hash.v1\0";
+const JOURNAL_DOMAIN: &[u8] = b"ozmaos.provider-grant-journal.v1\0";
+const JOURNAL_VERSION: u32 = 1;
+const MAX_GRANTS: usize = 16_384;
+const MAX_EFFECTS: usize = 65_536;
+const MAX_JOURNAL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_EFFECT_RESULT_BYTES: usize = 64 * 1024;
+static JOURNAL_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +125,34 @@ pub enum GrantError {
     Conflict,
     Pending,
     Unknown,
+    Storage,
+}
+
+#[derive(Debug)]
+pub enum ProviderGrantJournalError {
+    Io(io::Error),
+    Unsafe,
+    Corrupt,
+    Full,
+}
+
+impl fmt::Display for ProviderGrantJournalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "provider grant journal I/O: {error}"),
+            Self::Unsafe => f.write_str("provider grant journal path is unsafe"),
+            Self::Corrupt => f.write_str("provider grant journal is corrupt"),
+            Self::Full => f.write_str("provider grant journal is full"),
+        }
+    }
+}
+
+impl std::error::Error for ProviderGrantJournalError {}
+
+impl From<io::Error> for ProviderGrantJournalError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
 }
 
 /// Secret bearer token. Debug output and serialization are intentionally not
@@ -129,12 +178,15 @@ impl Drop for ProviderGrantToken {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum EffectState {
     Pending,
+    Completed { response: Vec<u8> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EffectKey {
     controller: String,
     target_capability: String,
@@ -143,18 +195,48 @@ struct EffectKey {
     effect_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EffectRecord {
     digest: [u8; 32],
     target: EffectTarget,
+    grant_hash: [u8; 32],
+    grant_revision: u64,
     state: EffectState,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GrantRecord {
     token_hash: [u8; 32],
     claims: ProviderGrantClaims,
     revoked_at_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderGrantSnapshot {
+    format_version: u32,
+    provider: QualifiedId,
+    authorization_revision: u64,
+    monotonic_epoch: String,
+    grants: Vec<GrantRecord>,
+    effects: Vec<(EffectKey, EffectRecord)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderGrantEnvelope {
+    format_version: u32,
+    checksum: String,
+    snapshot: ProviderGrantSnapshot,
+}
+
+struct LoadedSnapshot {
+    grants: BTreeMap<[u8; 32], GrantRecord>,
+    effects: BTreeMap<EffectKey, EffectRecord>,
+    authorization_revision: u64,
+    monotonic_epoch: String,
 }
 
 /// Single-owner reference registry. Mutable access serializes issuance,
@@ -166,6 +248,13 @@ pub struct ProviderGrantRegistry {
     grants: BTreeMap<[u8; 32], GrantRecord>,
     effects: BTreeMap<EffectKey, EffectRecord>,
     authorization_revision: u64,
+    monotonic_epoch: String,
+    path: Option<PathBuf>,
+    #[cfg(unix)]
+    _lock: Option<File>,
+    poisoned: Cell<bool>,
+    #[cfg(test)]
+    fail_after_rename_once: Cell<bool>,
 }
 
 impl ProviderGrantRegistry {
@@ -175,7 +264,94 @@ impl ProviderGrantRegistry {
             grants: BTreeMap::new(),
             effects: BTreeMap::new(),
             authorization_revision,
+            monotonic_epoch: "volatile".into(),
+            path: None,
+            #[cfg(unix)]
+            _lock: None,
+            poisoned: Cell::new(false),
+            #[cfg(test)]
+            fail_after_rename_once: Cell::new(false),
         }
+    }
+
+    /// Open or create a private provider-grant journal. On Unix, opening the
+    /// same path twice fails while the first writer remains alive. Reopened
+    /// Pending effects are retained for explicit reconciliation, never rerun.
+    pub fn open(
+        path: impl AsRef<Path>,
+        provider: QualifiedId,
+        initial_revision: u64,
+        monotonic_epoch: impl Into<String>,
+    ) -> Result<Self, ProviderGrantJournalError> {
+        let path = path.as_ref().to_path_buf();
+        let monotonic_epoch = monotonic_epoch.into();
+        if !valid_id(&monotonic_epoch) {
+            return Err(ProviderGrantJournalError::Corrupt);
+        }
+        validate_parent(&path)?;
+        #[cfg(unix)]
+        let lock = open_lock(&path)?;
+        let loaded = match open_file(&path) {
+            Ok(file) => {
+                validate_file(&file)?;
+                let metadata = file.metadata()?;
+                if metadata.len() > MAX_JOURNAL_BYTES {
+                    return Err(ProviderGrantJournalError::Corrupt);
+                }
+                let mut bytes = Vec::with_capacity(metadata.len() as usize);
+                file.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+                    return Err(ProviderGrantJournalError::Corrupt);
+                }
+                let envelope: ProviderGrantEnvelope = serde_json::from_slice(&bytes)
+                    .map_err(|_| ProviderGrantJournalError::Corrupt)?;
+                validate_snapshot(envelope, &provider)?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => LoadedSnapshot {
+                grants: BTreeMap::new(),
+                effects: BTreeMap::new(),
+                authorization_revision: initial_revision,
+                monotonic_epoch: monotonic_epoch.clone(),
+            },
+            Err(error) => return Err(error.into()),
+        };
+        let mut registry = Self {
+            provider,
+            grants: loaded.grants,
+            effects: loaded.effects,
+            authorization_revision: loaded.authorization_revision,
+            monotonic_epoch: loaded.monotonic_epoch.clone(),
+            path: Some(path),
+            #[cfg(unix)]
+            _lock: Some(lock),
+            poisoned: Cell::new(false),
+            #[cfg(test)]
+            fail_after_rename_once: Cell::new(false),
+        };
+        if loaded.monotonic_epoch != monotonic_epoch {
+            // Monotonic ticks cannot be compared across boot epochs. Revoke all
+            // outstanding grants and persist that fence before accepting use.
+            let revision = registry
+                .authorization_revision
+                .checked_add(1)
+                .ok_or(ProviderGrantJournalError::Corrupt)?;
+            let mut revoked = registry.grants.clone();
+            for record in revoked.values_mut() {
+                if record.revoked_at_revision.is_none() {
+                    record.revoked_at_revision = Some(revision);
+                }
+            }
+            let effects = registry.effects.clone();
+            registry
+                .persist(&revoked, &effects, revision, &monotonic_epoch)
+                .map_err(|_| {
+                    ProviderGrantJournalError::Io(io::Error::other("persist epoch revocation"))
+                })?;
+            registry.grants = revoked;
+            registry.authorization_revision = revision;
+            registry.monotonic_epoch = monotonic_epoch;
+        }
+        Ok(registry)
     }
 
     pub fn issue(
@@ -184,6 +360,7 @@ impl ProviderGrantRegistry {
         current_revision: u64,
         now_ms: u64,
     ) -> Result<ProviderGrantToken, GrantError> {
+        self.ensure_healthy()?;
         validate_claims(&claims, current_revision, now_ms)?;
         if claims.provider != self.provider {
             return Err(GrantError::Denied);
@@ -193,9 +370,9 @@ impl ProviderGrantRegistry {
         }
         let mut raw = [0u8; TOKEN_BYTES];
         fill_os_random(&mut raw).map_err(|_| GrantError::Unknown)?;
-        let token = format!("{TOKEN_PREFIX}{}", base64url_encode(&raw));
+        let token = zeroize::Zeroizing::new(format!("{TOKEN_PREFIX}{}", base64url_encode(&raw)));
         raw.fill(0);
-        let token_hash = token_hash(&token)?;
+        let token_hash = token_hash(token.as_str())?;
         if self
             .grants
             .keys()
@@ -203,7 +380,8 @@ impl ProviderGrantRegistry {
         {
             return Err(GrantError::Unknown);
         }
-        self.grants.insert(
+        let mut grants = self.grants.clone();
+        grants.insert(
             token_hash,
             GrantRecord {
                 token_hash,
@@ -211,25 +389,46 @@ impl ProviderGrantRegistry {
                 revoked_at_revision: None,
             },
         );
-        Ok(ProviderGrantToken(token))
+        let effects = self.effects.clone();
+        self.persist(
+            &grants,
+            &effects,
+            self.authorization_revision,
+            &self.monotonic_epoch,
+        )?;
+        self.grants = grants;
+        Ok(ProviderGrantToken(token.to_string()))
     }
 
     pub fn advance_policy_revision(&mut self, new_revision: u64) -> Result<(), GrantError> {
+        self.ensure_healthy()?;
         if new_revision <= self.authorization_revision {
             return Err(GrantError::StaleRevision);
         }
+        let grants = self.grants.clone();
+        let effects = self.effects.clone();
+        self.persist(&grants, &effects, new_revision, &self.monotonic_epoch)?;
         self.authorization_revision = new_revision;
         Ok(())
     }
 
     pub fn revoke(&mut self, token: &str, new_revision: u64) -> Result<(), GrantError> {
+        self.ensure_healthy()?;
         if new_revision <= self.authorization_revision {
             return Err(GrantError::StaleRevision);
         }
         let hash = token_hash(token)?;
         let key = self.find_key(&hash).ok_or(GrantError::Unknown)?;
-        let record = self.grants.get_mut(&key).ok_or(GrantError::Unknown)?;
+        let record = self.grants.get(&key).ok_or(GrantError::Unknown)?;
+        if record.revoked_at_revision.is_some() {
+            return Err(GrantError::Unknown);
+        }
+        let mut grants = self.grants.clone();
+        let record = grants.get_mut(&key).ok_or(GrantError::Unknown)?;
         record.revoked_at_revision = Some(new_revision);
+        let effects = self.effects.clone();
+        self.persist(&grants, &effects, new_revision, &self.monotonic_epoch)?;
+        self.grants = grants;
         self.authorization_revision = new_revision;
         Ok(())
     }
@@ -244,11 +443,12 @@ impl ProviderGrantRegistry {
         validation: EffectValidationContext<'_>,
         target: EffectTarget,
         admission: EffectAdmission,
-    ) -> Result<(), GrantError> {
+    ) -> Result<EffectAdmissionOutcome, GrantError> {
+        self.ensure_healthy()?;
         let hash = token_hash(token)?;
         let key = self.find_key(&hash).ok_or(GrantError::Denied)?;
         let record = self.grants.get(&key).ok_or(GrantError::Denied)?;
-        if record.token_hash != hash
+        if !constant_time_eq(&record.token_hash, &hash)
             || record.claims != *expected
             || record.claims.policy_revision != validation.authorization_revision
             || self.authorization_revision != validation.authorization_revision
@@ -299,19 +499,94 @@ impl ProviderGrantRegistry {
         };
         if let Some(existing) = self.effects.get(&key) {
             return if existing.digest == admission.payload_sha256 && existing.target == target {
-                Err(GrantError::Pending)
+                match &existing.state {
+                    EffectState::Pending => Ok(EffectAdmissionOutcome::Pending),
+                    EffectState::Completed { response } => {
+                        Ok(EffectAdmissionOutcome::Replay(response.clone()))
+                    }
+                }
             } else {
                 Err(GrantError::Conflict)
             };
         }
-        self.effects.insert(
+        let mut effects = self.effects.clone();
+        effects.insert(
             key,
             EffectRecord {
                 digest: admission.payload_sha256,
                 target,
+                grant_hash: hash,
+                grant_revision: record.claims.policy_revision,
                 state: EffectState::Pending,
             },
         );
+        let grants = self.grants.clone();
+        self.persist(
+            &grants,
+            &effects,
+            self.authorization_revision,
+            &self.monotonic_epoch,
+        )?;
+        self.effects = effects;
+        Ok(EffectAdmissionOutcome::Admitted)
+    }
+
+    /// Persist the terminal outcome for one already-admitted effect. Repeated
+    /// completion must carry identical bytes; changing a committed result is a
+    /// conflict. Callers must revalidate the current grant before exposing it.
+    pub fn complete_effect(
+        &mut self,
+        token: &str,
+        expected: &ProviderGrantClaims,
+        admission: &EffectAdmission,
+        response: &[u8],
+    ) -> Result<(), GrantError> {
+        self.ensure_healthy()?;
+        let hash = token_hash(token)?;
+        let grant_key = self.find_key(&hash).ok_or(GrantError::Denied)?;
+        let grant = self.grants.get(&grant_key).ok_or(GrantError::Denied)?;
+        if grant.claims != *expected
+            || expected.provider != self.provider
+            || admission.controller != expected.controller
+            || admission.target_capability != expected.target_capability
+            || admission.target_generation != expected.target_generation
+            || admission.request_or_delivery_id != expected.request_or_delivery_id
+            || !expected.authorized_effects.contains(&admission.target)
+        {
+            return Err(GrantError::Denied);
+        }
+        // Completion is permitted for an already-admitted effect even if its
+        // grant was revoked afterward. Replaying or disclosing the result is
+        // a separate path and always rechecks current grant validity.
+        if response.is_empty() || response.len() > MAX_EFFECT_RESULT_BYTES {
+            return Err(GrantError::Invalid);
+        }
+        let key = effect_key(admission);
+        let existing = self.effects.get(&key).ok_or(GrantError::Unknown)?;
+        if existing.digest != admission.payload_sha256
+            || existing.target != admission.target
+            || !constant_time_eq(&existing.grant_hash, &hash)
+            || existing.grant_revision != expected.policy_revision
+        {
+            return Err(GrantError::Conflict);
+        }
+        match &existing.state {
+            EffectState::Completed { response: prior } if prior == response => return Ok(()),
+            EffectState::Completed { .. } => return Err(GrantError::Conflict),
+            EffectState::Pending => {}
+        }
+        let mut effects = self.effects.clone();
+        effects.get_mut(&key).ok_or(GrantError::Unknown)?.state = EffectState::Completed {
+            response: response.to_vec(),
+        };
+        let grants = self.grants.clone();
+        self.persist(
+            &grants,
+            &effects,
+            self.authorization_revision,
+            &self.monotonic_epoch,
+        )?;
+        self.effects = effects;
         Ok(())
     }
 
@@ -321,6 +596,96 @@ impl ProviderGrantRegistry {
             .copied()
             .find(|candidate| constant_time_eq(candidate, expected))
     }
+
+    fn persist(
+        &self,
+        grants: &BTreeMap<[u8; 32], GrantRecord>,
+        effects: &BTreeMap<EffectKey, EffectRecord>,
+        authorization_revision: u64,
+        monotonic_epoch: &str,
+    ) -> Result<(), GrantError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if grants.len() > MAX_GRANTS || effects.len() > MAX_EFFECTS {
+            return Err(GrantError::Storage);
+        }
+        let snapshot = ProviderGrantSnapshot {
+            format_version: JOURNAL_VERSION,
+            provider: self.provider.clone(),
+            authorization_revision,
+            monotonic_epoch: monotonic_epoch.to_owned(),
+            grants: grants.values().cloned().collect(),
+            effects: effects
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        };
+        let snapshot_bytes = serde_json::to_vec(&snapshot).map_err(|_| GrantError::Storage)?;
+        let envelope = ProviderGrantEnvelope {
+            format_version: JOURNAL_VERSION,
+            checksum: checksum(&snapshot_bytes),
+            snapshot,
+        };
+        let bytes = serde_json::to_vec(&envelope).map_err(|_| GrantError::Storage)?;
+        if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err(GrantError::Storage);
+        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let sequence = JOURNAL_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = parent.join(format!(
+            ".provider-grants-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        let result = (|| -> io::Result<()> {
+            let mut file = options.open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+            return Err(GrantError::Storage);
+        }
+        #[cfg(test)]
+        if self.fail_after_rename_once.replace(false) {
+            self.poisoned.set(true);
+            return Err(GrantError::Storage);
+        }
+        if File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .is_err()
+        {
+            // Rename may already have made the new state visible. Continuing
+            // with old memory would violate revocation/admission ordering.
+            self.poisoned.set(true);
+            return Err(GrantError::Storage);
+        }
+        Ok(())
+    }
+
+    fn ensure_healthy(&self) -> Result<(), GrantError> {
+        if self.poisoned.get() {
+            Err(GrantError::Storage)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectAdmissionOutcome {
+    Admitted,
+    Pending,
+    Replay(Vec<u8>),
 }
 
 fn validate_claims(
@@ -408,6 +773,187 @@ fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
         == 0
 }
 
+fn checksum(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(JOURNAL_DOMAIN);
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+fn validate_snapshot(
+    envelope: ProviderGrantEnvelope,
+    expected_provider: &QualifiedId,
+) -> Result<LoadedSnapshot, ProviderGrantJournalError> {
+    if envelope.format_version != JOURNAL_VERSION
+        || envelope.snapshot.format_version != JOURNAL_VERSION
+        || &envelope.snapshot.provider != expected_provider
+        || envelope.checksum.len() != 64
+        || !envelope.checksum.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(ProviderGrantJournalError::Corrupt);
+    }
+    let snapshot_bytes =
+        serde_json::to_vec(&envelope.snapshot).map_err(|_| ProviderGrantJournalError::Corrupt)?;
+    let expected_checksum = checksum(&snapshot_bytes);
+    if !constant_time_hex_eq(&envelope.checksum, &expected_checksum) {
+        return Err(ProviderGrantJournalError::Corrupt);
+    }
+    if envelope.snapshot.grants.len() > MAX_GRANTS
+        || envelope.snapshot.effects.len() > MAX_EFFECTS
+        || !valid_id(&envelope.snapshot.monotonic_epoch)
+    {
+        return Err(ProviderGrantJournalError::Corrupt);
+    }
+    let revision = envelope.snapshot.authorization_revision;
+    let mut grants = BTreeMap::new();
+    for record in envelope.snapshot.grants {
+        if record.claims.provider != *expected_provider
+            || record.claims.policy_revision > revision
+            || record.revoked_at_revision.is_some_and(|revoked| {
+                revoked <= record.claims.policy_revision || revoked > revision
+            })
+            || validate_claims(
+                &record.claims,
+                record.claims.policy_revision,
+                record.claims.issued_at_ms,
+            )
+            .is_err()
+            || grants.insert(record.token_hash, record).is_some()
+        {
+            return Err(ProviderGrantJournalError::Corrupt);
+        }
+    }
+    let mut effects = BTreeMap::new();
+    for (key, record) in envelope.snapshot.effects {
+        let grant = grants
+            .iter()
+            .find(|(hash, _)| constant_time_eq(hash, &record.grant_hash))
+            .map(|(_, grant)| grant)
+            .ok_or(ProviderGrantJournalError::Corrupt)?;
+        if record.grant_revision != grant.claims.policy_revision
+            || key.controller != grant.claims.controller
+            || key.target_capability != grant.claims.target_capability
+            || key.target_generation != grant.claims.target_generation
+            || key.request_or_delivery_id != grant.claims.request_or_delivery_id
+            || !grant.claims.authorized_effects.contains(&record.target)
+        {
+            return Err(ProviderGrantJournalError::Corrupt);
+        }
+        if !valid_effect_key(&key)
+            || matches!(&record.state, EffectState::Completed { response } if response.is_empty() || response.len() > MAX_EFFECT_RESULT_BYTES)
+            || effects.insert(key, record).is_some()
+        {
+            return Err(ProviderGrantJournalError::Corrupt);
+        }
+    }
+    Ok(LoadedSnapshot {
+        grants,
+        effects,
+        authorization_revision: revision,
+        monotonic_epoch: envelope.snapshot.monotonic_epoch,
+    })
+}
+
+fn constant_time_hex_eq(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.bytes()
+        .zip(right.bytes())
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+
+fn valid_effect_key(key: &EffectKey) -> bool {
+    valid_id(&key.controller)
+        && valid_id(&key.target_capability)
+        && key.target_generation > 0
+        && valid_id(&key.request_or_delivery_id)
+        && valid_id(&key.effect_id)
+}
+
+fn effect_key(admission: &EffectAdmission) -> EffectKey {
+    EffectKey {
+        controller: admission.controller.clone(),
+        target_capability: admission.target_capability.clone(),
+        target_generation: admission.target_generation,
+        request_or_delivery_id: admission.request_or_delivery_id.clone(),
+        effect_id: admission.effect_id.clone(),
+    }
+}
+
+fn validate_parent(path: &Path) -> Result<(), ProviderGrantJournalError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let metadata = fs::symlink_metadata(parent)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(ProviderGrantJournalError::Unsafe);
+    }
+    #[cfg(unix)]
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+        return Err(ProviderGrantJournalError::Unsafe);
+    }
+    Ok(())
+}
+
+fn open_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    options.open(path)
+}
+
+#[cfg(unix)]
+fn validate_file(file: &File) -> Result<(), ProviderGrantJournalError> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(ProviderGrantJournalError::Unsafe);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_file(_file: &File) -> Result<(), ProviderGrantJournalError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_lock(path: &Path) -> Result<File, ProviderGrantJournalError> {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = options.open(lock_path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(ProviderGrantJournalError::Unsafe);
+    }
+    // SAFETY: the file owns the descriptor; flock takes no pointers.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(ProviderGrantJournalError::Io(io::Error::last_os_error()));
+    }
+    Ok(file)
+}
+
 fn base64url_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
@@ -457,6 +1003,29 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn journal_path() -> (PathBuf, PathBuf) {
+        let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-provider-grant-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(
+            &directory,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        (directory.clone(), directory.join("grants-v1.json"))
+    }
+
+    fn provider() -> QualifiedId {
+        claims().provider
+    }
 
     fn claims() -> ProviderGrantClaims {
         ProviderGrantClaims {
@@ -547,7 +1116,7 @@ mod tests {
                 effect.target.clone(),
                 effect.clone()
             ),
-            Err(GrantError::Pending)
+            Ok(EffectAdmissionOutcome::Pending)
         );
         let mut changed = effect;
         changed.payload_sha256 = [8; 32];
@@ -622,5 +1191,183 @@ mod tests {
             ),
             Err(GrantError::Denied)
         );
+    }
+
+    #[test]
+    fn durable_reopen_pending_revocation_and_receipt_replay() {
+        let (directory, path) = journal_path();
+        let claims = claims();
+        let effect = admission(&claims);
+        let token = {
+            let mut registry = ProviderGrantRegistry::open(&path, provider(), 7, "boot-a").unwrap();
+            let token = registry.issue(claims.clone(), 7, 100).unwrap();
+            registry
+                .admit_effect(
+                    token.expose_for_delivery(),
+                    &claims,
+                    validation(100),
+                    effect.target.clone(),
+                    effect.clone(),
+                )
+                .unwrap();
+            token
+        };
+        let bytes = fs::read(&path).unwrap();
+        assert!(!bytes
+            .windows(token.expose_for_delivery().len())
+            .any(|window| window == token.expose_for_delivery().as_bytes()));
+        {
+            let mut registry =
+                ProviderGrantRegistry::open(&path, provider(), 99, "boot-a").unwrap();
+            assert_eq!(
+                registry
+                    .admit_effect(
+                        token.expose_for_delivery(),
+                        &claims,
+                        validation(100),
+                        effect.target.clone(),
+                        effect.clone(),
+                    )
+                    .unwrap(),
+                EffectAdmissionOutcome::Pending
+            );
+            registry.revoke(token.expose_for_delivery(), 8).unwrap();
+            // An effect admitted before revocation may finish and be recorded.
+            registry
+                .complete_effect(
+                    token.expose_for_delivery(),
+                    &claims,
+                    &effect,
+                    b"committed-result",
+                )
+                .unwrap();
+        }
+        {
+            let mut registry = ProviderGrantRegistry::open(&path, provider(), 0, "boot-a").unwrap();
+            assert_eq!(
+                registry.admit_effect(
+                    token.expose_for_delivery(),
+                    &claims,
+                    validation(100),
+                    effect.target.clone(),
+                    effect.clone(),
+                ),
+                Err(GrantError::Denied)
+            );
+            let mut renewed_claims = claims.clone();
+            renewed_claims.policy_revision = 8;
+            renewed_claims.policy_decision_id = "decision-b".into();
+            let renewed = registry.issue(renewed_claims.clone(), 8, 100).unwrap();
+            assert_eq!(
+                registry
+                    .admit_effect(
+                        renewed.expose_for_delivery(),
+                        &renewed_claims,
+                        EffectValidationContext {
+                            authorization_revision: 8,
+                            now_ms: 100,
+                            object_free_operations: &[],
+                        },
+                        effect.target.clone(),
+                        effect.clone(),
+                    )
+                    .unwrap(),
+                EffectAdmissionOutcome::Replay(b"committed-result".to_vec())
+            );
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn journal_rejects_corruption_and_excludes_second_writer() {
+        let (directory, path) = journal_path();
+        let registry = ProviderGrantRegistry::open(&path, provider(), 7, "boot-a").unwrap();
+        #[cfg(unix)]
+        assert!(ProviderGrantRegistry::open(&path, provider(), 7, "boot-a").is_err());
+        drop(registry);
+        let mut registry = ProviderGrantRegistry::open(&path, provider(), 7, "boot-a").unwrap();
+        let _token = registry.issue(claims(), 7, 100).unwrap();
+        drop(registry);
+        let mut envelope: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        envelope["checksum"] = serde_json::Value::String("0".repeat(64));
+        fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        assert!(matches!(
+            ProviderGrantRegistry::open(&path, provider(), 7, "boot-a"),
+            Err(ProviderGrantJournalError::Corrupt)
+        ));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn journal_rejects_checksum_valid_misbound_effect_receipt() {
+        let (directory, path) = journal_path();
+        let claims = claims();
+        let effect = admission(&claims);
+        let token = {
+            let mut registry = ProviderGrantRegistry::open(&path, provider(), 7, "boot-a").unwrap();
+            let token = registry.issue(claims.clone(), 7, 100).unwrap();
+            registry
+                .admit_effect(
+                    token.expose_for_delivery(),
+                    &claims,
+                    validation(100),
+                    effect.target.clone(),
+                    effect,
+                )
+                .unwrap();
+            token
+        };
+        drop(token);
+        let mut envelope: ProviderGrantEnvelope =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        envelope.snapshot.effects[0].0.controller = "controller-other".into();
+        let snapshot_bytes = serde_json::to_vec(&envelope.snapshot).unwrap();
+        envelope.checksum = checksum(&snapshot_bytes);
+        fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        assert!(matches!(
+            ProviderGrantRegistry::open(&path, provider(), 7, "boot-a"),
+            Err(ProviderGrantJournalError::Corrupt)
+        ));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn changed_monotonic_epoch_revokes_all_persisted_grants() {
+        let (directory, path) = journal_path();
+        let claims = claims();
+        let token = {
+            let mut registry = ProviderGrantRegistry::open(&path, provider(), 7, "boot-a").unwrap();
+            registry.issue(claims.clone(), 7, 100).unwrap()
+        };
+        let registry = ProviderGrantRegistry::open(&path, provider(), 7, "boot-b").unwrap();
+        assert_eq!(registry.authorization_revision, 8);
+        assert!(registry
+            .find_key(&token_hash(token.expose_for_delivery()).unwrap())
+            .is_some());
+        assert!(registry
+            .grants
+            .values()
+            .all(|record| record.revoked_at_revision == Some(8)));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn post_rename_sync_failure_poison_blocks_stale_memory() {
+        let (directory, path) = journal_path();
+        let mut registry = ProviderGrantRegistry::open(&path, provider(), 7, "boot-a").unwrap();
+        registry.fail_after_rename_once.set(true);
+        assert!(matches!(
+            registry.issue(claims(), 7, 100),
+            Err(GrantError::Storage)
+        ));
+        assert!(matches!(
+            registry.advance_policy_revision(8),
+            Err(GrantError::Storage)
+        ));
+        drop(registry);
+        let reopened = ProviderGrantRegistry::open(&path, provider(), 7, "boot-a").unwrap();
+        assert_eq!(reopened.authorization_revision, 7);
+        fs::remove_dir_all(directory).unwrap();
     }
 }
