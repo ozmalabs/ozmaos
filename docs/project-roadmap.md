@@ -7159,3 +7159,32 @@ uses the control yet. Trusted membership and capacity inputs, shared workload
 admission, backend adoption, and joined P2 remain open. The single owner
 interface removes the duplicate dispatch journal and establishes the path for
 future lifecycle integration; it does not close the O1 owner composition gate.
+
+### Unified local request owner scaffold (2026-12-17)
+
+`run_local_runtime_listener` now constructs one `RuntimeWorkloadOwner` holding
+both the live app `RuntimeHandler` (including its admission/backend borrows)
+and the fail-closed `RuntimeO1Owner`. The same mutable value implements the
+broker `RequestHandler` and `CapabilityControlOwner` interfaces; the forwarded
+transport only frames and queues control requests. The broker loop processes
+broker requests and queued O1 authorization/handling serially through that
+owner. Listener fixtures exercise a broker request and forwarded O1 request
+against the same object and verify their call order. O1 still terminates in
+`NoLifecycleEffects`; this does not enable an effect path or establish owner
+readiness/adoption. Focused tests pass: the runtime owner handles broker health
+then deny-all O1 preflight (`runtime_workload_owner_serializes_broker_and_fail_closed_o1_calls`,
+1/1); the forwarded listener processes a broker request and O1 request through
+the same test owner (`owner_work_and_broker_requests_share_one_serial_handler_instance`,
+1/1); the deny-all production O1 endpoint remains denied (1/1); and the
+QEMU-feature P2 authorizer fixture passes (1/1). The production `ozmad` binary
+check and formatting pass. These are local development tests, not joined P2 or
+booted QEMU evidence.
+
+Serialized request ownership does not unify resource accounting. App quota
+reservations remain in `LocalAdmissionController`, while the proposed O1
+resource graph and `ResourceLease` inventory are separate and not installed in
+main. Both app and system workloads also occupy the cgroup-v2 boundary without
+O1 graph reservations. Consequently the O1 graph cannot claim full host
+headroom or safely reserve against that shared cgroup until a common capacity
+owner accounts for all children and app launch/stop reservations. Durable
+capacity reconciliation and the observation/lease time model remain open.

@@ -415,14 +415,8 @@ pub struct RuntimeListenerConfig {
 }
 
 pub struct RuntimeListenerServices<'a> {
-    pub workloads: &'a mut LocalWorkloadStore,
-    pub settings: &'a mut PrivateSettingsStore,
+    pub workload: RuntimeWorkloadServices<'a>,
     pub ozmafs: RuntimeOzmaFs<'a>,
-    pub admission: Option<&'a mut LocalAdmissionController<RuntimeMonotonicClock>>,
-    pub backend: Option<&'a mut dyn crate::workload::WorkloadBackend>,
-    /// Optional root-owned workload to storage identity mapping. Capacity
-    /// still requires a separate fresh local pool observation.
-    pub storage_scope_resolver: Option<&'a dyn WorkloadStorageScopeResolver>,
     pub ready_tx: std::sync::mpsc::SyncSender<()>,
     /// Optional separately authorized mesh workload route. Mesh operations
     /// remain denied unless the host explicitly composes this handler.
@@ -431,6 +425,17 @@ pub struct RuntimeListenerServices<'a> {
     /// this value preserves its revocation journal lock, but does not enable
     /// any O1 lifecycle effect by itself.
     pub mesh_membership_authority: Option<crate::mesh_runtime_policy::RootPinnedMeshRuntime>,
+}
+
+/// Dependencies consumed to construct the one mutable app/O1 runtime owner.
+pub struct RuntimeWorkloadServices<'a> {
+    pub workloads: &'a mut LocalWorkloadStore,
+    pub settings: &'a mut PrivateSettingsStore,
+    pub admission: Option<&'a mut LocalAdmissionController<RuntimeMonotonicClock>>,
+    pub backend: Option<&'a mut dyn crate::workload::WorkloadBackend>,
+    /// Optional root-owned workload to storage identity mapping. Capacity
+    /// still requires a separate fresh local pool observation.
+    pub storage_scope_resolver: Option<&'a dyn WorkloadStorageScopeResolver>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1609,6 +1614,66 @@ impl RequestHandler<RuntimeContext> for RuntimeHandler<'_> {
     }
 }
 
+/// The single mutable owner for the local broker loop. Broker app operations
+/// and forwarded O1 control requests are serialized through this object, so
+/// its private RuntimeHandler and O1 authority cannot be concurrently mutated
+/// by independent request loops. O1's production handler remains deny-only.
+pub struct RuntimeWorkloadOwner<'a> {
+    runtime: RuntimeHandler<'a>,
+    o1: crate::o1_runtime_authority::RuntimeO1Owner,
+}
+
+impl<'a> RuntimeWorkloadOwner<'a> {
+    fn new(runtime: RuntimeHandler<'a>, o1: crate::o1_runtime_authority::RuntimeO1Owner) -> Self {
+        Self { runtime, o1 }
+    }
+}
+
+impl RequestHandler<RuntimeContext> for RuntimeWorkloadOwner<'_> {
+    fn handle(
+        &mut self,
+        context: &RuntimeContext,
+        request: &BrokerRequest,
+    ) -> Result<Value, BrokerFault> {
+        self.runtime.handle(context, request)
+    }
+}
+
+impl crate::capability_control_protocol::CapabilityControlOwner for RuntimeWorkloadOwner<'_> {
+    type Context = <crate::o1_runtime_authority::RuntimeO1Owner as crate::capability_control_protocol::CapabilityControlOwner>::Context;
+
+    fn preflight(
+        &mut self,
+        peer: crate::broker::AuthenticatedPeerCredentials,
+    ) -> Result<(), BrokerFault> {
+        crate::capability_control_protocol::CapabilityControlOwner::preflight(&mut self.o1, peer)
+    }
+
+    fn authorize(
+        &mut self,
+        peer: crate::broker::AuthenticatedPeerCredentials,
+        request: &crate::capability_control_protocol::CapabilityControlRequest,
+    ) -> Result<Self::Context, BrokerFault> {
+        crate::capability_control_protocol::CapabilityControlOwner::authorize(
+            &mut self.o1,
+            peer,
+            request,
+        )
+    }
+
+    fn handle(
+        &mut self,
+        context: &Self::Context,
+        request: &crate::capability_control_protocol::CapabilityControlRequest,
+    ) -> Result<crate::broker::StrictJson, BrokerFault> {
+        crate::capability_control_protocol::CapabilityControlOwner::handle(
+            &mut self.o1,
+            context,
+            request,
+        )
+    }
+}
+
 /// Serve health and the existing settings/workload service composition. App
 /// operations are denied unless a durable process-lifetime session binding
 /// exists. The registry is intentionally not populated here.
@@ -1618,16 +1683,19 @@ pub fn run_local_runtime_listener(
     services: RuntimeListenerServices<'_>,
 ) -> io::Result<()> {
     let RuntimeListenerServices {
-        workloads,
-        settings,
+        workload,
         ozmafs,
-        admission,
-        backend,
-        storage_scope_resolver,
         ready_tx,
         mesh_workloads,
         mesh_membership_authority,
     } = services;
+    let RuntimeWorkloadServices {
+        workloads,
+        settings,
+        admission,
+        backend,
+        storage_scope_resolver,
+    } = workload;
     // Keep the accepted credential/revocation verifier and journal lock for
     // the listener lifetime. O1 remains effectless until the shared dispatch,
     // lease, workload and worker owners are composed.
@@ -1730,11 +1798,11 @@ pub fn run_local_runtime_listener(
             crate::o1_runtime_authority::RuntimeO1Owner::fail_closed()
         }
     };
-    let control_owner = crate::broker_listener::ForwardedCapabilityControlOwner {
+    let mut handler = RuntimeWorkloadOwner::new(handler, o1_owner);
+    let control_transport = crate::broker_listener::ForwardedCapabilityControlTransport {
         listener: control_listener,
         forwarder: control_forwarder,
         request_owner: control_owner,
-        owner: o1_owner,
     };
     listener.run_with_forwarded_capability_control(
         shutdown,
@@ -1750,7 +1818,7 @@ pub fn run_local_runtime_listener(
                 )
             })
         },
-        control_owner,
+        control_transport,
     )
 }
 
@@ -2349,6 +2417,51 @@ mod tests {
             operation,
             payload: StrictJson(payload),
         }
+    }
+
+    #[test]
+    fn runtime_workload_owner_serializes_broker_and_fail_closed_o1_calls() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-runtime-workload-owner-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut workloads = LocalWorkloadStore::open(directory.join("workloads.json")).unwrap();
+        let mut settings = PrivateSettingsStore::open(directory.join("settings.json")).unwrap();
+        let runtime = RuntimeHandler::new(7, 3, "test", &mut workloads, &mut settings);
+        let mut owner = RuntimeWorkloadOwner::new(
+            runtime,
+            crate::o1_runtime_authority::RuntimeO1Owner::fail_closed(),
+        );
+
+        let health = RequestHandler::handle(
+            &mut owner,
+            &RuntimeContext::Health,
+            &request(Operation::Health, json!({})),
+        )
+        .unwrap();
+        assert_eq!(health["status"], "ok");
+
+        let peer = PeerCredentials {
+            pid: std::process::id(),
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+        };
+        assert_eq!(
+            crate::capability_control_protocol::CapabilityControlOwner::preflight(
+                &mut owner,
+                crate::broker::test_authenticated_peer_credentials(peer),
+            ),
+            Err(BrokerFault::Denied),
+            "the same production owner processes O1, which remains fail-closed"
+        );
+
+        drop(owner);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     struct MeshRouteEcho;

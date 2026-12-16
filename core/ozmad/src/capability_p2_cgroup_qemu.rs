@@ -1223,7 +1223,13 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend + Send>(
         let owner_shutdown = Arc::clone(&shutdown);
         let owner_thread = scope.spawn(move || {
             let mut broker_authorizer = P2BrokerDeny;
-            let mut broker_handler = P2BrokerMustNotRun;
+            let mut broker_handler = crate::broker_listener::BrokerCapabilityControlOwner::new(
+                P2BrokerMustNotRun,
+                crate::capability_control_protocol::CapabilityControlOwnerPair::new(
+                    authorizer,
+                    receipt_handler,
+                ),
+            );
             broker_listener.run_with_forwarded_capability_control(
                 &owner_shutdown,
                 &mut broker_authorizer,
@@ -1233,14 +1239,10 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend + Send>(
                         .send(())
                         .map_err(|_| io::Error::other("O1 owner readiness receiver closed"))
                 },
-                crate::broker_listener::ForwardedCapabilityControlOwner {
+                crate::broker_listener::ForwardedCapabilityControlTransport {
                     listener: control_listener,
                     forwarder: request_owner.0,
                     request_owner: request_owner.1,
-                    owner: crate::capability_control_protocol::CapabilityControlOwnerPair::new(
-                        authorizer,
-                        receipt_handler,
-                    ),
                 },
             )
         });

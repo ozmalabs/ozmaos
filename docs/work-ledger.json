@@ -3534,6 +3534,29 @@
         "Production O1 authorization now opens o1-dispatches.json once through CapabilityWorkerControl and resolves dispatch state through that same object. The focused owner-view test proves a record committed in the control object's store is the record returned by its authorization resolver. The endpoint's authorized response is durably denied and replayed; no lifecycle effect is enabled.",
         "This remains an authorization/read scaffold. RuntimeO1Owner now owns authorization/control and receipt/handler state and runs preflight, authorization, and handling through one serialized owner interface. Its handler still delegates to NoLifecycleEffects; no CapabilityLifecycleHandler adapter uses the control yet. Trusted membership/revocation and shared capacity/workload owners, backend adoption, and joined controller P2 remain open."
       ]
+    },
+    {
+      "id": "unified-local-request-owner-scaffold",
+      "stage": 3,
+      "owner": "ozmad-runtime",
+      "status": "in_progress",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "o1-production-trust-input-composition",
+        "o1-production-membership-owner-audit"
+      ],
+      "evidence_paths": [
+        "core/ozmad/src/broker_runtime.rs",
+        "core/ozmad/src/broker_listener.rs",
+        "core/ozmad/src/main.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "Production composition now wraps the live RuntimeHandler and RuntimeO1Owner in one RuntimeWorkloadOwner implementing both broker RequestHandler and CapabilityControlOwner. The same mutable owner is passed to broker service and forwarded O1 queue processing; O1 remains backed by NoLifecycleEffects and denies lifecycle effects.",
+        "This serializes request ownership only. LocalAdmissionController app quotas, the uninstalled O1 ResourceLease graph, and cgroup-v2 child inventory remain separate. App/system cgroup occupants lack O1 graph reservations, so free capacity cannot be inferred and no shared reservation guarantee is claimed. App launch/stop reservation integration, durable reconciliation, and a common observation/lease time model remain open.",
+        "Focused checks passed: runtime_workload_owner_serializes_broker_and_fail_closed_o1_calls (1/1), owner_work_and_broker_requests_share_one_serial_handler_instance (1/1), forwarded_o1_endpoint_uses_runtime_owner_and_deny_all_authority (1/1), and qemu-smoke capability_p2_cgroup_qemu::tests::trusted_fixture_authorizer_binds_peer_dispatch_and_control_grant (1/1). cargo check -p ozmad --bin ozmad, cargo fmt --all --check, JSON validation, and git diff --check passed. These are local model/fixture checks, not booted QEMU or joined P2 evidence.",
+        "Trusted membership/revocation composition, O1 lifecycle effect composition, worker adoption/readiness, shared capacity accounting, and joined P2 remain open. No O1 effect is enabled by this scaffold."
+      ]
     }
   ]
 }

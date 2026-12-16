@@ -32,14 +32,75 @@ pub struct BrokerListener {
     client_timeout: Duration,
 }
 
-/// Components for routing O1 through the local broker's serialized runtime
-/// loop. The transport pieces are distinct from the owner-side policy and
-/// handler, which remain exclusively on the broker thread.
-pub struct ForwardedCapabilityControlOwner<O> {
+/// Transport state for routing O1 through the local broker's serialized
+/// runtime loop. Authorization and handling live on the exact broker handler
+/// object supplied to `run_with_forwarded_capability_control`.
+pub struct ForwardedCapabilityControlTransport {
     pub listener: BrokerListener,
     pub forwarder: crate::capability_control_protocol::CapabilityControlRequestSender,
     pub request_owner: crate::capability_control_protocol::CapabilityControlRequestOwner,
-    pub owner: O,
+}
+
+/// Development/test adapter that presents a broker handler and capability
+/// owner as one mutable handler object. Production uses `RuntimeWorkloadOwner`
+/// so app admission and O1 handling share that owner directly.
+#[cfg(any(test, feature = "qemu-smoke"))]
+pub struct BrokerCapabilityControlOwner<B, O> {
+    broker: B,
+    capability: O,
+}
+
+#[cfg(any(test, feature = "qemu-smoke"))]
+impl<B, O> BrokerCapabilityControlOwner<B, O> {
+    pub fn new(broker: B, capability: O) -> Self {
+        Self { broker, capability }
+    }
+}
+
+#[cfg(any(test, feature = "qemu-smoke"))]
+impl<B, O, C> RequestHandler<C> for BrokerCapabilityControlOwner<B, O>
+where
+    B: RequestHandler<C>,
+{
+    fn handle(
+        &mut self,
+        context: &C,
+        request: &crate::broker::BrokerRequest,
+    ) -> Result<serde_json::Value, crate::broker::BrokerFault> {
+        self.broker.handle(context, request)
+    }
+}
+
+#[cfg(any(test, feature = "qemu-smoke"))]
+impl<B, O> crate::capability_control_protocol::CapabilityControlOwner
+    for BrokerCapabilityControlOwner<B, O>
+where
+    O: crate::capability_control_protocol::CapabilityControlOwner,
+{
+    type Context = O::Context;
+
+    fn preflight(
+        &mut self,
+        peer: crate::broker::AuthenticatedPeerCredentials,
+    ) -> Result<(), crate::broker::BrokerFault> {
+        self.capability.preflight(peer)
+    }
+
+    fn authorize(
+        &mut self,
+        peer: crate::broker::AuthenticatedPeerCredentials,
+        request: &crate::capability_control_protocol::CapabilityControlRequest,
+    ) -> Result<Self::Context, crate::broker::BrokerFault> {
+        self.capability.authorize(peer, request)
+    }
+
+    fn handle(
+        &mut self,
+        context: &Self::Context,
+        request: &crate::capability_control_protocol::CapabilityControlRequest,
+    ) -> Result<crate::broker::StrictJson, crate::broker::BrokerFault> {
+        self.capability.handle(context, request)
+    }
 }
 
 impl BrokerListener {
@@ -436,26 +497,25 @@ impl BrokerListener {
     /// credentials; authorization and effects run on this thread through
     /// `request_owner`. Callers must supply deny-by-default authority until
     /// trusted issuer, dispatch, grant, and receipt state are installed.
-    pub fn run_with_forwarded_capability_control<A, H, F, O>(
+    pub fn run_with_forwarded_capability_control<A, H, F>(
         &self,
         shutdown: &AtomicBool,
         broker_authorizer: &mut A,
         broker_handler: &mut H,
         ready: F,
-        control_owner: ForwardedCapabilityControlOwner<O>,
+        control_transport: ForwardedCapabilityControlTransport,
     ) -> io::Result<()>
     where
         A: RequestAuthorizer,
         H: RequestHandler<A::Context>,
+        H: crate::capability_control_protocol::CapabilityControlOwner,
         F: FnOnce() -> io::Result<()>,
-        O: crate::capability_control_protocol::CapabilityControlOwner,
     {
-        let ForwardedCapabilityControlOwner {
+        let ForwardedCapabilityControlTransport {
             listener: control_listener,
             forwarder,
             mut request_owner,
-            owner: mut o1_owner,
-        } = control_owner;
+        } = control_transport;
         thread::scope(|scope| {
             let transport = thread::Builder::new()
                 .name("ozmad-o1-transport".into())
@@ -467,7 +527,7 @@ impl BrokerListener {
                 broker_authorizer,
                 broker_handler,
                 ready,
-                |_, _| match request_owner.handle_next(Duration::ZERO, &mut o1_owner) {
+                |_, handler| match request_owner.handle_next(Duration::ZERO, handler) {
                     Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
@@ -716,6 +776,42 @@ mod tests {
                 .unwrap()
                 .push(format!("o1:{}", request.request_id));
             Ok(crate::broker::StrictJson(json!({"accepted": true})))
+        }
+    }
+
+    impl crate::capability_control_protocol::CapabilityControlOwner for SharedRuntimeHandler {
+        type Context = PeerCredentials;
+
+        fn preflight(
+            &mut self,
+            peer: crate::broker::AuthenticatedPeerCredentials,
+        ) -> Result<(), BrokerFault> {
+            crate::capability_control_protocol::CapabilityControlAuthorizer::preflight(
+                &mut AllowO1CurrentUid,
+                peer,
+            )
+        }
+
+        fn authorize(
+            &mut self,
+            peer: crate::broker::AuthenticatedPeerCredentials,
+            request: &crate::capability_control_protocol::CapabilityControlRequest,
+        ) -> Result<Self::Context, BrokerFault> {
+            crate::capability_control_protocol::CapabilityControlAuthorizer::authorize(
+                &mut AllowO1CurrentUid,
+                peer,
+                request,
+            )
+        }
+
+        fn handle(
+            &mut self,
+            context: &Self::Context,
+            request: &crate::capability_control_protocol::CapabilityControlRequest,
+        ) -> Result<crate::broker::StrictJson, BrokerFault> {
+            crate::capability_control_protocol::CapabilityControlHandler::handle(
+                self, context, request,
+            )
         }
     }
 
@@ -1124,9 +1220,11 @@ mod tests {
         let dir = private_dir("owner-work");
         let path = dir.join("broker.sock");
         let listener = Arc::new(BrokerListener::bind(&path, Duration::from_secs(1)).unwrap());
+        let control_listener =
+            BrokerListener::bind(dir.join("control.sock"), Duration::from_secs(1)).unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        let (forwarder, mut owner) = bounded_runtime_forwarder(2).unwrap();
+        let (forwarder, owner) = bounded_runtime_forwarder(2).unwrap();
         let peer = PeerCredentials {
             pid: std::process::id(),
             uid: unsafe { libc::geteuid() },
@@ -1157,10 +1255,9 @@ mod tests {
         let run_records = Arc::clone(&records);
         let server = thread::spawn(move || {
             let mut broker_authorizer = AllowCurrentUid;
-            let mut o1_authorizer = AllowO1CurrentUid;
             let mut handler = SharedRuntimeHandler(run_records);
             run_listener
-                .run_with_ready_and_owner_work(
+                .run_with_forwarded_capability_control(
                     &run_shutdown,
                     &mut broker_authorizer,
                     &mut handler,
@@ -1169,34 +1266,10 @@ mod tests {
                             io::Error::new(io::ErrorKind::BrokenPipe, "ready receiver closed")
                         })
                     },
-                    |_, handler| {
-                        let result = {
-                            let mut o1_owner =
-                                crate::capability_control_protocol::CapabilityControlOwnerPair::new(
-                                    &mut o1_authorizer,
-                                    &mut *handler,
-                                );
-                            owner.handle_next(Duration::ZERO, &mut o1_owner)
-                        };
-                        match result {
-                            Ok(()) => {}
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::BrokenPipe,
-                                    "O1 owner queue disconnected",
-                                ));
-                            }
-                        }
-                        let saw_both = {
-                            let records = handler.0.lock().unwrap();
-                            records.iter().any(|entry| entry == "o1:owner-work-o1")
-                                && records.iter().any(|entry| entry == "broker:request-1")
-                        };
-                        if saw_both {
-                            run_shutdown.store(true, Ordering::Release);
-                        }
-                        Ok(())
+                    crate::broker_listener::ForwardedCapabilityControlTransport {
+                        listener: control_listener,
+                        forwarder,
+                        request_owner: owner,
                     },
                 )
                 .unwrap();
@@ -1221,6 +1294,7 @@ mod tests {
             o1_response.result,
             Ok(crate::broker::StrictJson(json!({"accepted": true})))
         );
+        shutdown.store(true, Ordering::Release);
         server.join().unwrap();
         assert_eq!(
             &*records.lock().unwrap(),
@@ -1251,7 +1325,13 @@ mod tests {
         let run_shutdown = Arc::clone(&shutdown);
         let server = thread::spawn(move || {
             let mut broker_authorizer = Deny;
-            let mut broker_handler = MustNotRun;
+            let mut broker_handler = BrokerCapabilityControlOwner::new(
+                MustNotRun,
+                crate::capability_control_protocol::CapabilityControlOwnerPair::new(
+                    crate::capability_control_authority::DenyAllCapabilityControlAuthorizer,
+                    crate::capability_control_authority::DenyAllCapabilityControlHandler,
+                ),
+            );
             broker
                 .run_with_forwarded_capability_control(
                     &run_shutdown,
@@ -1262,14 +1342,10 @@ mod tests {
                             io::Error::new(io::ErrorKind::BrokenPipe, "ready receiver closed")
                         })
                     },
-                    ForwardedCapabilityControlOwner {
+                    ForwardedCapabilityControlTransport {
                         listener: control,
                         forwarder,
                         request_owner: owner,
-                        owner: crate::capability_control_protocol::CapabilityControlOwnerPair::new(
-                            crate::capability_control_authority::DenyAllCapabilityControlAuthorizer,
-                            crate::capability_control_authority::DenyAllCapabilityControlHandler,
-                        ),
                     },
                 )
                 .unwrap();
@@ -1534,7 +1610,12 @@ mod tests {
         let (forwarder, owner) = bounded_runtime_forwarder(8).unwrap();
         let server = thread::spawn(move || {
             let mut broker_authorizer = Deny;
-            let mut broker_handler = MustNotRun;
+            let mut broker_handler = BrokerCapabilityControlOwner::new(
+                MustNotRun,
+                crate::capability_control_protocol::CapabilityControlOwnerPair::new(
+                    authorizer, handler,
+                ),
+            );
             broker.run_with_forwarded_capability_control(
                 &server_shutdown,
                 &mut broker_authorizer,
@@ -1544,13 +1625,10 @@ mod tests {
                         .send(())
                         .map_err(|_| io::Error::other("ready receiver closed"))
                 },
-                ForwardedCapabilityControlOwner {
+                ForwardedCapabilityControlTransport {
                     listener: control,
                     forwarder,
                     request_owner: owner,
-                    owner: crate::capability_control_protocol::CapabilityControlOwnerPair::new(
-                        authorizer, handler,
-                    ),
                 },
             )
         });

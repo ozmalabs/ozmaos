@@ -2174,8 +2174,19 @@ fn run_supervisor() -> io::Result<()> {
                     settings_instance_continuity,
                 },
                 ozmad::broker_runtime::RuntimeListenerServices {
-                    workloads: &mut workload_store,
-                    settings: &mut settings,
+                    workload: ozmad::broker_runtime::RuntimeWorkloadServices {
+                        workloads: &mut workload_store,
+                        settings: &mut settings,
+                        admission: admission.as_mut(),
+                        backend: if native_backend_selected {
+                            Some(&mut *workload_backend)
+                        } else {
+                            None
+                        },
+                        storage_scope_resolver: storage_scope_resolver.as_ref().map(|resolver| {
+                            resolver as &dyn ozmad::admitted_workload::WorkloadStorageScopeResolver
+                        }),
+                    },
                     ozmafs: ozmad::broker_runtime::RuntimeOzmaFs {
                     item_store: item_store.as_mut(),
                     #[cfg(feature = "sqlite-provider")]
@@ -2208,15 +2219,6 @@ fn run_supervisor() -> io::Result<()> {
                         >
                     }),
                 },
-                    admission: admission.as_mut(),
-                    backend: if native_backend_selected {
-                        Some(&mut *workload_backend)
-                    } else {
-                        None
-                    },
-                    storage_scope_resolver: storage_scope_resolver.as_ref().map(|resolver| {
-                        resolver as &dyn ozmad::admitted_workload::WorkloadStorageScopeResolver
-                    }),
                     ready_tx: broker_ready_tx,
                     mesh_workloads: None,
                     mesh_membership_authority,
