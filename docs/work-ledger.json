@@ -3554,8 +3554,27 @@
       "limitations": [
         "Production composition now wraps the live RuntimeHandler and RuntimeO1Owner in one RuntimeWorkloadOwner implementing both broker RequestHandler and CapabilityControlOwner. The same mutable owner is passed to broker service and forwarded O1 queue processing; O1 remains backed by NoLifecycleEffects and denies lifecycle effects.",
         "This serializes request ownership only. LocalAdmissionController app quotas, the uninstalled O1 ResourceLease graph, and cgroup-v2 child inventory remain separate. App/system cgroup occupants lack O1 graph reservations, so free capacity cannot be inferred and no shared reservation guarantee is claimed. App launch/stop reservation integration, durable reconciliation, and a common observation/lease time model remain open.",
-    "Focused checks passed: runtime_workload_owner_serializes_broker_and_fail_closed_o1_calls (1/1), owner_work_and_broker_requests_share_one_serial_handler_instance (1/1), forwarded_o1_endpoint_uses_runtime_owner_and_deny_all_authority (1/1), and qemu-smoke capability_p2_cgroup_qemu::tests::trusted_fixture_authorizer_binds_peer_dispatch_and_control_grant (1/1). cargo check -p ozmad --bin ozmad, cargo fmt --all --check, JSON validation, and git diff --check passed. Hosted workflow run 49919140078 on predecessor 6e6ee7407d794f380f52f728d02d40c98b65ef84 completed successfully across all jobs, including Core/QEMU, Windows/macOS SDK tests, local conformance, and the signed-app StatusRead matrix. That run predates this owner scaffold commit and is not evidence for this commit's changes. These checks do not establish joined P2 or qualification.",
+        "Focused checks passed: runtime_workload_owner_serializes_broker_and_fail_closed_o1_calls (1/1), owner_work_and_broker_requests_share_one_serial_handler_instance (1/1), forwarded_o1_endpoint_uses_runtime_owner_and_deny_all_authority (1/1), and qemu-smoke capability_p2_cgroup_qemu::tests::trusted_fixture_authorizer_binds_peer_dispatch_and_control_grant (1/1). cargo check -p ozmad --bin ozmad, cargo fmt --all --check, JSON validation, and git diff --check passed. Hosted workflow run 49919140078 on predecessor 6e6ee7407d794f380f52f728d02d40c98b65ef84 completed successfully across all jobs, including Core/QEMU, Windows/macOS SDK tests, local conformance, and the signed-app StatusRead matrix. That run predates this owner scaffold commit and is not evidence for this commit's changes. These checks do not establish joined P2 or qualification.",
         "Trusted membership/revocation composition, O1 lifecycle effect composition, worker adoption/readiness, shared capacity accounting, and joined P2 remain open. No O1 effect is enabled by this scaffold."
+      ]
+    },
+    {
+      "id": "shared-workload-cgroup-inventory-foundation",
+      "stage": 3,
+      "owner": "ozmad-runtime",
+      "status": "blocked",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "unified-local-request-owner-scaffold"
+      ],
+      "evidence_paths": [
+        "core/ozmad/src/cgroup_v2.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "CgroupManager::workload_inventory validates the opened root device/inode, ownership and mode; classifies direct app-<32 lowercase hex> and w-<32 lowercase hex> directories; reads hard CPU, memory and PID ceilings, direct PIDs, and recursive populated state; rejects unknown directories, nested directories, symlinks and malformed/unbounded entries. A populated cgroup remains occupied even with no direct PIDs. Top-level workload cgroups are the reservation unit; nested groups are rejected, not aggregated. Regular cgroupfs control files at the root are skipped.",
+        "This reports configured child ceilings and occupied state. It does not calculate free headroom or infer capacity from parent limits, and is not composed into LocalAdmissionController app reservations, app launch/stop/recovery, or the O1 resource graph. Preserve existing admission reservations on uncertain reconciliation; no capacity promotion or O1 effects are enabled.",
+        "Focused command `CARGO_INCREMENTAL=0 cargo test -j1 -p ozmad --lib cgroup_v2::tests::inventory -- --nocapture` passed: 3 passed, 0 failed. `cargo fmt --check` passed. Earlier strict nested-case assertion failed because fail-closed validation reported PermissionDenied; assertion now checks the required fail-closed behavior. Shared owner integration, catalog generation identity, committed reservation lifecycle, verified cleanup/reap, and joined P2 remain open."
       ]
     }
   ]

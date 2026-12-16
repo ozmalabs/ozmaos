@@ -21,7 +21,7 @@ const UID_JOURNAL_FORMAT: u32 = 1;
 const MAX_UID_JOURNAL_BYTES: u64 = 1024 * 1024;
 static UID_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
     /// CPU quota in microseconds per period.
@@ -53,6 +53,24 @@ pub struct CgroupManager {
     manager_uid: u32,
     root_dev: u64,
     root_ino: u64,
+}
+
+/// Provenance class for a direct child of the Ozma workload cgroup root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkloadCgroupClass {
+    TrustedApp,
+    NativeWorkload,
+}
+
+/// Read-only inventory of a managed workload leaf. The values are read from
+/// the kernel cgroup files, never inferred from the root budget or journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadCgroupInventory {
+    pub id: String,
+    pub class: WorkloadCgroupClass,
+    pub limits: Limits,
+    pub processes: Vec<u32>,
+    pub populated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,6 +292,97 @@ impl WorkloadUidAllocator {
 }
 
 impl CgroupManager {
+    /// Inventory every direct child leaf under the dedicated workload root.
+    /// Unknown names, foreign entries, malformed control files, and missing
+    /// hard limits fail the whole scan so callers cannot promote uncertain
+    /// capacity. This does not treat a parent's configured budget as free
+    /// capacity; it reports only validated child usage and limits.
+    pub fn workload_inventory(&self) -> io::Result<Vec<WorkloadCgroupInventory>> {
+        let metadata = fs::symlink_metadata(&self.root)?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != self.manager_uid
+            || metadata.mode() & 0o022 != 0
+            || metadata.dev() != self.root_dev
+            || metadata.ino() != self.root_ino
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "workload cgroup root changed ownership or mode",
+            ));
+        }
+
+        let mut inventory = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let bytes = name.as_bytes();
+            let entry_type = entry.file_type()?;
+            if entry_type.is_file() {
+                // cgroupfs exposes controller and event files alongside the
+                // direct child directories; they are not workload owners.
+                continue;
+            }
+            if entry_type.is_symlink() || !entry_type.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "linked or non-directory entry in workload cgroup root",
+                ));
+            }
+            let class = if valid_hex_leaf(bytes, b"app-") {
+                WorkloadCgroupClass::TrustedApp
+            } else if valid_hex_leaf(bytes, b"w-") {
+                WorkloadCgroupClass::NativeWorkload
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unknown or foreign child in workload cgroup root",
+                ));
+            };
+            let id = String::from_utf8(bytes.to_vec()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 workload cgroup name")
+            })?;
+            let path = self.root.join(&id);
+            let child_md = fs::symlink_metadata(&path)?;
+            if !child_md.is_dir()
+                || child_md.file_type().is_symlink()
+                || child_md.uid() != self.manager_uid
+                || child_md.mode() & 0o022 != 0
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "workload cgroup is not a private manager-owned directory",
+                ));
+            }
+            for child_entry in fs::read_dir(&path)? {
+                let child_entry = child_entry?;
+                let kind = child_entry.file_type()?;
+                if kind.is_dir() || kind.is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "nested or linked child in workload cgroup leaf",
+                    ));
+                }
+            }
+            let limits = read_hard_limits(&path)?;
+            let processes = fs::read_to_string(path.join("cgroup.procs"))?
+                .lines()
+                .map(|line| parse_nonzero_u32(line, "invalid PID in workload cgroup"))
+                .collect::<io::Result<Vec<_>>>()?;
+            let events = fs::read_to_string(path.join("cgroup.events"))?;
+            let populated = parse_cgroup_populated(&events)?;
+            inventory.push(WorkloadCgroupInventory {
+                id,
+                class,
+                limits,
+                processes,
+                populated,
+            });
+        }
+        inventory.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(inventory)
+    }
+
     /// Open an already delegated, private subtree with cpu/memory/pids enabled.
     /// The root must be owned by the manager UID and not group/world writable.
     pub fn open_delegated(root: impl AsRef<Path>, manager_uid: u32) -> io::Result<Self> {
@@ -940,6 +1049,85 @@ fn safe_child_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn valid_hex_leaf(name: &[u8], prefix: &[u8]) -> bool {
+    let Some(suffix) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    suffix.len() == 32
+        && suffix
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+}
+
+fn parse_nonzero_u32(value: &str, message: &'static str) -> io::Result<u32> {
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|value| *value != 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, message))
+}
+
+fn read_hard_limits(path: &Path) -> io::Result<Limits> {
+    let cpu = fs::read_to_string(path.join("cpu.max"))?;
+    let mut cpu_fields = cpu.split_whitespace();
+    let cpu_quota_us = cpu_fields
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "CPU quota is not hard"))?;
+    let cpu_period_us = cpu_fields
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid CPU period"))?;
+    if cpu_fields.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed CPU limit",
+        ));
+    }
+    let memory_max_bytes = fs::read_to_string(path.join("memory.max"))?
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "memory limit is not hard"))?;
+    let pids_max = fs::read_to_string(path.join("pids.max"))?
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "process limit is not hard"))?;
+    Limits {
+        cpu_quota_us,
+        cpu_period_us,
+        memory_max_bytes,
+        pids_max,
+    }
+    .validate()
+}
+
+fn parse_cgroup_populated(events: &str) -> io::Result<bool> {
+    let mut populated = None;
+    for line in events.lines() {
+        let mut fields = line.split_whitespace();
+        if fields.next() == Some("populated") {
+            if populated.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate populated cgroup event",
+                ));
+            }
+            populated = match fields.next() {
+                Some("0") if fields.next().is_none() => Some(false),
+                Some("1") if fields.next().is_none() => Some(true),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid populated cgroup event",
+                    ))
+                }
+            };
+        }
+    }
+    populated
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing populated cgroup event"))
+}
+
 #[cfg(not(test))]
 fn ensure_cgroup2(root: &Path) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
@@ -983,6 +1171,74 @@ mod tests {
         p
     }
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+    fn fake_workload(root: &Path, name: &str, populated: &str) {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        for (file, value) in [
+            ("cpu.max", "50000 100000"),
+            ("memory.max", "1048576"),
+            ("pids.max", "8"),
+            ("cgroup.procs", "123\n"),
+        ] {
+            fs::write(path.join(file), value).unwrap();
+        }
+        fs::write(
+            path.join("cgroup.events"),
+            format!("populated {populated}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn inventory_reads_only_classified_direct_children_and_hard_limits() {
+        let root = fake_tree();
+        let uid = unsafe { libc::geteuid() };
+        let manager = CgroupManager::open_delegated(&root, uid).unwrap();
+        fake_workload(&root, "app-0123456789abcdef0123456789abcdef", "1");
+        fake_workload(&root, "w-abcdef0123456789abcdef0123456789", "0");
+
+        let inventory = manager.workload_inventory().unwrap();
+        assert_eq!(inventory.len(), 2);
+        assert_eq!(inventory[0].class, WorkloadCgroupClass::TrustedApp);
+        assert!(inventory[0].populated);
+        assert_eq!(inventory[0].processes, vec![123]);
+        assert_eq!(inventory[0].limits.memory_max_bytes, 1 << 20);
+        assert_eq!(inventory[1].class, WorkloadCgroupClass::NativeWorkload);
+        assert!(!inventory[1].populated);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn inventory_fails_closed_on_unknown_or_unbounded_child() {
+        let root = fake_tree();
+        let uid = unsafe { libc::geteuid() };
+        let manager = CgroupManager::open_delegated(&root, uid).unwrap();
+        fake_workload(&root, "foreign-child", "0");
+        assert!(manager.workload_inventory().is_err());
+        fs::remove_dir_all(root.join("foreign-child")).unwrap();
+        fake_workload(&root, "w-abcdef0123456789abcdef0123456789", "0");
+        fs::write(
+            root.join("w-abcdef0123456789abcdef0123456789/cpu.max"),
+            "max 100000",
+        )
+        .unwrap();
+        assert!(manager.workload_inventory().is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn inventory_fails_closed_on_nested_workload_cgroup() {
+        let root = fake_tree();
+        let uid = unsafe { libc::geteuid() };
+        let manager = CgroupManager::open_delegated(&root, uid).unwrap();
+        let leaf = root.join("w-abcdef0123456789abcdef0123456789");
+        fs::create_dir(&leaf).unwrap();
+        fs::create_dir(leaf.join("nested")).unwrap();
+        assert!(manager.workload_inventory().is_err());
+        let _ = fs::remove_dir_all(root);
+    }
     #[test]
     fn opens_private_delegation_and_applies_limits() {
         let root = fake_tree();

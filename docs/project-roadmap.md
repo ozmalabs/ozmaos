@@ -7188,3 +7188,26 @@ O1 graph reservations. Consequently the O1 graph cannot claim full host
 headroom or safely reserve against that shared cgroup until a common capacity
 owner accounts for all children and app launch/stop reservations. Durable
 capacity reconciliation and the observation/lease time model remain open.
+
+### Shared workload capacity inventory foundation (2026-12-17)
+
+`CgroupManager::workload_inventory` now validates the opened workload-root
+identity (device and inode), private ownership/mode, and each direct child. It
+recognizes only existing `app-<32 lowercase hex>` trusted-app and
+`w-<32 lowercase hex>` native-workload leaves, reads their configured hard CPU,
+memory, and PID ceilings, direct PIDs, and recursive `cgroup.events` populated
+state, and fails closed on unknown directory names, nested directories,
+symlinks, malformed files, or unlimited/missing hard limits. It skips regular
+root entries because cgroupfs exposes controller files beside child
+directories. A populated workload remains occupied even if its direct PID list
+is empty. The top-level child is the reservation unit; nested subgroups are
+rejected rather than having their ceilings summed.
+
+This is an inventory of configured child ceilings and occupied state. It does
+not measure free headroom or infer capacity from parent limits. It is not yet
+composed with `LocalAdmissionController`, app launch/stop/recovery reservations,
+or the O1 resource graph. Existing admission reservations remain authoritative
+and must be retained on any uncertain reconciliation. Focused inventory tests
+cover recognized leaves, unknown/unbounded entries, and nested-child rejection;
+the nested fixture returns a fail-closed error. No capacity promotion or O1
+effect enablement follows from this foundation.
