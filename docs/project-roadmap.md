@@ -7107,3 +7107,19 @@ next safe step is to establish a production membership/revocation authority
 source and a single O1 owner that shares the runtime's existing workload and
 dispatch authorities; until then O1 effects and joined P2 remain blocked and
 deny-by-default.
+
+### 3A update-journal orphan temporary cleanup (2026-12-17)
+
+Candidate commit `450f311` makes update-publication temporary files
+journal-specific and reclaims only that journal's abandoned `.tmp` files while
+holding its writer lock. Cleanup verifies the private parent and each file's
+regular-file type, owner, mode and link count, then syncs the directory after
+deletion. Crash-cut coverage now requires pre-rename orphan files to be removed
+on reopen; a multi-journal test confirms one journal cannot remove another's
+temporary files. `cargo test -p ozmad --features qemu-smoke
+update_transaction::tests:: -- --nocapture` passed all 17 selected tests.
+`scripts/preflight.sh` also passed its 9 mesh contract selectors.
+This is local process-crash development evidence. It does not establish
+physical power-loss behavior, production boot authority, or full 3A
+qualification; kernel, signer, and health inputs remain provisional or
+synthetic and qualification remains `none`.
