@@ -5670,11 +5670,15 @@ peer-wire formats remain outside this signing review. No publisher trust is
 transferred to controller capabilities.
 
 Ozmad's `ResourceLease`, fencing token, durable lease journal/coordinator, and
-worker channel binding already provide reusable OS-side records. They do not
-deliver SDK lease identity or define the full A4.4 lease hand-off. Preserve
-resource lease ID and SDK lease ID separately; exclusive lease epochs must
-reach launch/adoption and every protected write. Lease delivery, epoch
-delivery, and hot-swap hand-off therefore remain gaps at the OS adapter.
+worker channel binding already provide reusable OS-side records. Commit
+`25261ee` now carries the full SDK lease ID, scope kind, and qualified scope
+through the v2 worker welcome/readiness exchange, alongside the separate OS
+resource lease ID and fencing epoch. Dispatch readiness is persisted in
+snapshot envelope v4, and a replacement generation must advance the epoch
+within the live launch registry. Focused tests and preflight pass. This closes
+the bounded lease-delivery slice only: epoch history is volatile across
+Supervisor restart, and durable lease adoption plus hot-swap reservation and
+transfer remain open.
 
 Hosted run `49708538876` on `c520950` passed the joined 3B settings/fallback
 slice, provisional 2K source-report linkage, module-loader QEMU exercise,

@@ -2364,9 +2364,14 @@ effect-capable event contexts. Both controller route authorization and
 provider grant are required. Pins `549db9b` and `cb78be1` remain evidence only;
 the unpublished candidate has no backward-compatibility requirement. Ozmad
 already defines `ResourceLease`, fencing tokens, and a durable lease
-journal/coordinator, but the OS worker boundary does not yet deliver both SDK
-and resource lease identities, propagate exclusive epochs to launch/adoption
-and protected writes, or define A4.4 hot-swap hand-off.
+journal/coordinator. Before commit `25261ee`, the OS worker boundary did not
+deliver the full SDK lease identity or epoch. Commit `25261ee` closes
+the bounded worker-delivery slice: worker handshake v2 returns the qualified
+SDK lease scope and distinct OS resource lease ID/epoch, readiness echoes the
+exact tuple, and dispatch snapshot envelope v4 persists it. Higher generations
+must advance the resource epoch within the live launch registry. Focused tests
+and preflight pass. Epoch history is volatile across Supervisor restart;
+durable adoption and hot-swap reservation/transfer remain open.
 
 The A6 review retains six separate domains for component releases, device
 updates, portable-app publishers, core generations, trial outcomes, and
