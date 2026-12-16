@@ -32,6 +32,7 @@ pub mod capability_lease_delivery;
 pub mod capability_p2_cgroup_qemu;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod capability_worker_channel;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod capability_worker_control;
 pub mod cgroup_v2;
 pub mod controller_peer_policy;
