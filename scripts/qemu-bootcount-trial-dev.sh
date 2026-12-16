@@ -11,7 +11,7 @@ KERNEL="${OZMA_QEMU_KERNEL:-}"
 QEMU="${QEMU_SYSTEM_X86_64:-qemu-system-x86_64}"
 OUT="${OZMA_BOOTCOUNT_OUT:-$(mktemp -d /tmp/ozmaos-bootcount.XXXXXX)}"
 BOOT_SECONDS="${OZMA_QEMU_BOOT_SECONDS:-6}"
-GENERATION_ALGORITHM="${OZMA_BOOTCOUNT_GENERATION_ALGORITHM:-ed25519-v1}"
+GENERATION_ALGORITHM="${OZMA_BOOTCOUNT_GENERATION_ALGORITHM:?set OZMA_BOOTCOUNT_GENERATION_ALGORITHM explicitly}"
 TARGET="x86_64-unknown-linux-musl"
 OVMF_CODE="${OZMA_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd}"
 OVMF_VARS_TEMPLATE="${OZMA_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd}"
@@ -389,7 +389,7 @@ artifact_names = [
     "recovery.qemu.log",
 ]
 artifacts = {name: file_record(out / name) for name in artifact_names}
-generation_algorithm = os.environ.get("OZMA_BOOTCOUNT_GENERATION_ALGORITHM", "ed25519-v1")
+generation_algorithm = os.environ["OZMA_BOOTCOUNT_GENERATION_ALGORITHM"]
 algorithm_lines = {
     line for name in ("seed.qemu.log", "recovery.qemu.log")
     for line in (out / name).read_text(encoding="utf-8", errors="replace").splitlines()

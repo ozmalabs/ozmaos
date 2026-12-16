@@ -1693,9 +1693,9 @@ fn run_supervisor() -> io::Result<()> {
         unsafe { libc::_exit(42) }
     }
     if let Some(intent_path) = env::var_os("OZMA_CORE_GENERATION_INTENT") {
-        let algorithm = match env::var("OZMA_CORE_GENERATION_ALGORITHM") {
-            Ok(algorithm) => algorithm,
-            Err(env::VarError::NotPresent) => "ed25519-v1".to_owned(),
+        let selector = match env::var("OZMA_CORE_GENERATION_ALGORITHM") {
+            Ok(algorithm) => Some(algorithm),
+            Err(env::VarError::NotPresent) => None,
             Err(env::VarError::NotUnicode(_)) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -1703,10 +1703,11 @@ fn run_supervisor() -> io::Result<()> {
                 ));
             }
         };
+        let algorithm = select_core_generation_algorithm(selector.as_deref())?;
         let public_key = env::var("OZMA_CORE_GENERATION_PUBLIC_KEY").map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "missing pinned generation key")
         })?;
-        let report = verify_generation_intent(&intent_path, &algorithm, &public_key)?;
+        let report = verify_generation_intent(&intent_path, algorithm, &public_key)?;
         println!(
             "ozmad: generation-intent algorithm={algorithm} valid={} digest={}",
             report.valid, report.digest,
@@ -2240,34 +2241,34 @@ fn verify_generation_intent(
 ) -> io::Result<generation::ValidationReport> {
     use generation::{GenerationEnvelope, GenerationTrustKey};
 
-    let trust_key = match algorithm {
-        // Compatibility default for existing descriptors/configuration. New
-        // PQC policy must set OZMA_CORE_GENERATION_ALGORITHM explicitly.
-        "ed25519-v1" => {
-            let key = decode_public_key(public_key_hex)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-            let intent = generation::GenerationIntent::read_from_path(intent_path)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            let envelope: GenerationEnvelope = intent.into();
-            GenerationTrustKey::Ed25519(key).verify(&envelope)
-        }
-        "ml-dsa-65-v1" => {
-            let key = decode_hex_bytes(public_key_hex, generation::ML_DSA_65_PUBLIC_KEY_BYTES)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-            let intent = generation::PqcGenerationIntent::read_from_path(intent_path)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            let envelope: GenerationEnvelope = intent.into();
-            GenerationTrustKey::MlDsa65(key).verify(&envelope)
-        }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unsupported generation signature algorithm",
-            ));
-        }
-    }
-    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    select_core_generation_algorithm(Some(algorithm))?;
+    let key = decode_hex_bytes(public_key_hex, generation::ML_DSA_65_PUBLIC_KEY_BYTES)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let intent = generation::PqcGenerationIntent::read_from_path(intent_path)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let envelope: GenerationEnvelope = intent.into();
+    let trust_key = GenerationTrustKey::MlDsa65(key)
+        .verify(&envelope)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok(trust_key)
+}
+
+fn select_core_generation_algorithm(selector: Option<&str>) -> io::Result<&'static str> {
+    match selector {
+        Some("ml-dsa-65-v1") => Ok("ml-dsa-65-v1"),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "OZMA_CORE_GENERATION_ALGORITHM is required; select ml-dsa-65-v1",
+        )),
+        Some("ed25519-v1") => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ed25519-v1 is not supported for core generation intents",
+        )),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported generation signature algorithm; select ml-dsa-65-v1",
+        )),
+    }
 }
 
 fn decode_hex_bytes(value: &str, expected_bytes: usize) -> Result<Vec<u8>, &'static str> {
@@ -2280,18 +2281,6 @@ fn decode_hex_bytes(value: &str, expected_bytes: usize) -> Result<Vec<u8>, &'sta
                 .map_err(|_| "generation public key has invalid hex length or encoding")
         })
         .collect()
-}
-
-fn decode_public_key(value: &str) -> Result<[u8; 32], &'static str> {
-    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("generation public key must be 32-byte hex");
-    }
-    let mut result = [0u8; 32];
-    for (index, byte) in result.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
-            .map_err(|_| "generation public key must be 32-byte hex")?;
-    }
-    Ok(result)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -2520,38 +2509,21 @@ mod tests {
     }
 
     #[test]
-    fn startup_generation_verifier_preserves_legacy_ed25519_v1_path() {
-        use ed25519_dalek::SigningKey;
-
-        let dir = unique_test_dir("legacy-generation-intent");
-        let artifact = dir.join("kernel.bin");
-        let descriptor = dir.join("generation.json");
-        let artifact_bytes = b"legacy provisional kernel artifact";
-        std::fs::write(&artifact, artifact_bytes).unwrap();
-
-        let key = SigningKey::from_bytes(&[0x19; 32]);
-        let mut intent = generation::GenerationIntent {
-            version: 1,
-            generation_id: "boot-legacy-1".into(),
-            artifact_path: artifact.display().to_string(),
-            artifact_sha256: format!("{:x}", sha2::Sha256::digest(artifact_bytes)),
-            signature_hex: String::new(),
-        };
-        intent.sign_with_key(&key).unwrap();
-        intent.write_to_path(&descriptor).unwrap();
-        let public_key_hex: String = key
-            .verifying_key()
-            .as_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-
-        assert!(
-            verify_generation_intent(&descriptor, "ed25519-v1", &public_key_hex)
-                .unwrap()
-                .valid
+    fn startup_generation_selector_requires_explicit_mldsa_profile() {
+        assert_eq!(
+            select_core_generation_algorithm(None).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
         );
-        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            select_core_generation_algorithm(Some("ed25519-v1"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            select_core_generation_algorithm(Some("ml-dsa-65-v1")).unwrap(),
+            "ml-dsa-65-v1"
+        );
     }
 
     #[test]

@@ -6307,3 +6307,15 @@ does not install those into production `main`, which remains deny-all. It does
 not establish production grant issuance/bootstrap, trusted time/revision or
 revocation state, concrete lifecycle/effect authority, worker creation,
 restart adoption, or joined P2. Qualification remains `none`.
+
+### Undeployed runtime crypto policy (2026-12-16)
+
+OzmaOS has not been deployed, so new runtime paths have no legacy
+compatibility requirement. Select the accepted algorithm explicitly and fail
+closed when it is absent or unsupported; retain older pins, vectors, and
+reports as historical evidence only. The optional generation-intent startup
+hook accepts only an explicitly selected ML-DSA-65 profile, and the 3A
+development bootcount runner requires an explicit profile. Its Ed25519 option
+is retained only to reproduce the historical development vector. Neither
+change wires a production boot authority or closes PQC qualification; see
+[`pqc-alignment.md`](pqc-alignment.md) and the `signed-update-metadata` ledger.

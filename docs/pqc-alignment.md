@@ -1,9 +1,10 @@
 # Ozmad post-quantum cryptography alignment
 
 This is a development plan and inventory, not a production qualification.
-Ozmad has many fixed Ed25519 signature formats, so the migration uses explicit
-algorithm identifiers and versioned envelopes. Existing trust pins and wire
-formats remain valid only through their existing legacy paths.
+OzmaOS is undeployed, so new runtime paths have no backward-compatibility
+requirement. They must select a versioned algorithm explicitly and fail closed
+when it is absent or unsupported. Existing Ed25519 codecs and vectors are
+historical implementation evidence, not a reason to add a fallback reader.
 
 ## Current increment
 
@@ -13,11 +14,13 @@ suite byte, public-key-derived signer key ID, generation ID, and SHA-256
 artifact digest. Public keys are 1,952 bytes and signatures are 3,309 bytes.
 The Ed25519 v1 descriptor remains supported.
 
-The optional Ozmad startup generation-intent hook accepts ML-DSA v2 when
-`OZMA_CORE_GENERATION_ALGORITHM=ml-dsa-65-v1` is set, using
-`OZMA_CORE_GENERATION_PUBLIC_KEY` for the pinned public key. If the selector is
-absent, startup preserves the existing Ed25519 v1 behavior. The hook verifies
+The optional Ozmad startup generation-intent hook now requires
+`OZMA_CORE_GENERATION_ALGORITHM=ml-dsa-65-v1` and uses
+`OZMA_CORE_GENERATION_PUBLIC_KEY` for the pinned ML-DSA key. Missing selectors,
+Ed25519, and unknown profiles fail before the intent is read. The hook verifies
 an explicitly supplied intent; it does not control normal boot selection.
+The Ed25519 v1 descriptor codec remains in the generation model for retained
+historical fixtures, but this startup invocation path no longer accepts it.
 
 The update journal can persist and reverify either generation format when
 opened with an explicit `GenerationTrustKey`. New `UpdateTrust` APIs separate
@@ -63,9 +66,11 @@ receives its expected outcome algorithm from the root-owned signed app catalog
 and verifies the outcome with a separate pinned test key; it rejects algorithm
 mismatch before issuing the synthetic boot claim. The guest run passed on a
 provisional kernel and remains a synthetic health rejection, not production
-health authority. The bootcount QEMU selector remains Ed25519 by default;
-normal production boot selection and slot-staging integration are not yet
-PQC-required.
+health authority. The bootcount QEMU runner requires an explicit
+`OZMA_BOOTCOUNT_GENERATION_ALGORITHM`; it no longer silently selects Ed25519.
+Its Ed25519 profile remains available only when a caller explicitly requests
+that historical development vector. Normal production boot selection and
+slot-staging integration are not yet PQC-required.
 
 The qemu-smoke update policy now requires format 2 and an explicit
 `signature_algorithm` (`ed25519-v1` or `ml-dsa-65-v1`). Missing or unknown
@@ -74,11 +79,10 @@ Ed25519 compatibility profile. The fixture names `ml-dsa-65-v1`; the focused
 root-policy test passed. This closes downgrade ambiguity in that development
 fixture only; its deterministic test keys are not a production trust source.
 
-The 3A bootcount QEMU runner now takes an explicit
+The 3A bootcount QEMU runner now requires an explicit
 `OZMA_BOOTCOUNT_GENERATION_ALGORITHM` policy (`ed25519-v1` or
-`ml-dsa-65-v1`), defaults explicitly to the legacy profile, and applies the
-same selected generation trust when seeding and reopening the recovery
-journal. Report version 2 records the algorithm and ML-DSA `core-gen-` key ID;
+`ml-dsa-65-v1`) and applies the same selected generation trust when seeding
+and reopening the recovery journal. Report version 2 records the algorithm and ML-DSA `core-gen-` key ID;
 its validator matches both seed and recovery guest logs to that trust record.
 Local four-phase runs passed for both profiles with the provisional kernel.
 Clean hosted workflow `49531188401` on `38533f2378f1430156865b3d5070eab2788c1021`
@@ -133,9 +137,11 @@ or anti-rollback policy is defined here.
 
 Use ML-DSA-65 for new long-lived release, boot, update, and publisher
 authorities. Carry the algorithm and key ID in the signed envelope and in the
-trust record; do not infer an algorithm from key or signature length. Keep
-legacy Ed25519 verification explicit and bounded by migration policy. Do not
-change SHA-256 content identifiers as part of this signature migration.
+trust record; do not infer an algorithm from key or signature length. Because
+the product is undeployed, do not carry Ed25519 forward for runtime
+compatibility; retain old vectors only to explain or test historical code until
+their readers are removed. Do not change SHA-256 content identifiers as part
+of this signature migration.
 
 The HTTPS profile uses ureq's `unversioned_rustls_crypto_provider` hook, which
 ureq documents as unstable across semver-compatible upgrades. The current lock
@@ -148,26 +154,26 @@ authentication controls when enabling the opt-in hybrid profile.
 
 ## Remaining increments
 
-1. Carry algorithm-tagged trust into production boot selection and slot
-   staging; add an explicit root-owned legacy policy and retained vectors.
-   The 3A development selector now exercises both explicit profiles, but the
-   optional startup intent hook and development QEMU path do not change
+1. Carry ML-DSA algorithm-tagged trust into production boot selection and slot
+   staging. The 3A development selector now exercises both explicit profiles,
+   but the optional startup intent hook and development QEMU path do not change
    production boot selection.
 2. Wire the v2 trial-outcome signer into runtime/QEMU trust configuration and
-   retain an explicit legacy overlap policy.
+   reject older outcome formats in new runtime paths.
 3. Reconcile the portable-app v3 vectors with controller A6 and add shared
    positive/negative fixtures without transferring trust between domains. The
    OzmaOS fresh-challenge-after-reopen publisher vector passes; controller
    request-ID receipt replay and cross-domain signer/verifier interoperability
    remain separate and open.
    Migrate release/catalog publisher envelopes separately, preserving signer
-   identity, authorization, and explicit Ed25519 overlap.
-4. Review enrollment, membership, revocation, and status contracts with peer
-   compatibility in mind before changing their signature formats.
+   identity and authorization without a legacy verification fallback.
+4. Review enrollment, membership, revocation, and status contracts separately
+   before changing their signature formats.
 5. Select the opt-in hybrid HTTPS profile through reviewed runtime policy and
    retain production-appropriate HTTPS compatibility evidence.
 
-Each increment must identify its accepted algorithm policy and legacy window.
+Each increment must identify its accepted algorithm policy and fail-closed
+behavior.
 Do not describe the whole OS as PQC-aligned until runtime trust paths, fixtures,
 interoperability vectors, and the required release/update profiles enforce the
 new policy.
