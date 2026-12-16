@@ -140,6 +140,7 @@ impl OzmadControlAuthorizationContext {
     }
 
     #[cfg(any(test, feature = "qemu-smoke"))]
+    #[cfg(test)]
     pub(crate) fn test_context() -> Self {
         Self {
             version: 1,

@@ -218,6 +218,23 @@ impl CapabilityWorkerControl {
         self.dispatches.lifecycle(dispatch_id)
     }
 
+    /// Resolve the exact persisted dispatch snapshot for serialized O1
+    /// authorization. The returned value is immutable and contains no
+    /// request-supplied identities.
+    #[cfg(feature = "qemu-smoke")]
+    pub(crate) fn resolved_dispatch(
+        &self,
+        dispatch_id: &str,
+    ) -> Option<crate::capability_control_authority::ResolvedCapabilityDispatch> {
+        Some(
+            crate::capability_control_authority::ResolvedCapabilityDispatch {
+                record: self.dispatches.get(dispatch_id)?.clone(),
+                lifecycle: self.dispatches.lifecycle(dispatch_id)?.clone(),
+                recovery_required: self.dispatches.recovery_required(dispatch_id),
+            },
+        )
+    }
+
     pub(crate) fn dispatch_controller_id(&self, dispatch_id: &str) -> Option<&str> {
         self.dispatches
             .get(dispatch_id)

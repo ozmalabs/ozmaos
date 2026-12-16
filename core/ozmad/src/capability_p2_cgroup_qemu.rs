@@ -2,14 +2,19 @@
 //! backend. Synthetic membership and revocation keys are development fixtures;
 //! this does not provide the controller O1 endpoint or production authority.
 
-use crate::broker::{AuthenticatedPeerCredentials, BrokerFault, PeerCredentials};
+use crate::broker::{BrokerFault, PeerCredentials};
 use crate::broker_listener::BrokerListener;
+use crate::capability_control_authority::{
+    AuthorizedCapabilityControl, AuthorizedO1LifecycleHandler, O1ControlGrantVerifier,
+    O1LifecycleContextBinding, O1LifecycleContextResolver, O1ResolvedLifecycleContext,
+    ResolvedCapabilityDispatch, TrustedCapabilityControlAuthorizer,
+};
 use crate::capability_control_lifecycle::{
     AuthorizedCapabilityLifecycle, CapabilityLifecycleHandler, VerifiedCapabilityLifecycleContext,
 };
 use crate::capability_control_protocol::{
-    self, CapabilityControlAuthorizer, CapabilityControlOperation, CapabilityControlRequest,
-    CapabilityControlResponse, CapabilityDispatchTarget, CAPABILITY_CONTROL_SCHEMA_VERSION,
+    self, CapabilityControlOperation, CapabilityControlRequest, CapabilityControlResponse,
+    CapabilityDispatchTarget, CAPABILITY_CONTROL_SCHEMA_VERSION,
     MAX_CAPABILITY_CONTROL_FRAME_BYTES,
 };
 use crate::capability_control_receipts::{
@@ -17,7 +22,8 @@ use crate::capability_control_receipts::{
     O1ReceiptBegin, O1ReceiptDisposition,
 };
 use crate::capability_dispatch::{
-    QualifiedRef, ReadinessEvidence, ReadinessOutcome, SdkLeaseScopeKind, SdkServiceDispatchLease,
+    CapabilityDispatchRecord, DispatchLifecycle, DispatchPhase, QualifiedRef, ReadinessEvidence,
+    ReadinessOutcome, SdkLeaseScopeKind, SdkServiceDispatchLease,
 };
 use crate::capability_launch::{CapabilityLaunchRegistry, CapabilityWorkerSession};
 use crate::capability_worker_channel::{
@@ -27,6 +33,7 @@ use crate::capability_worker_control::{
     CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityWorkerControl,
 };
 use crate::cgroup_v2::{CgroupManager, Limits, WorkloadUidAllocator};
+use crate::controller_peer_policy::{ControllerPeerContext, ControllerPeerPolicy};
 use crate::enrollment::{EnrollmentIdentity, NodeId, PublicKeyFingerprint};
 use crate::enrollment_revocation::{
     PinnedRevocationVerifier, RevokedIdentity, SignedRevocationSnapshot,
@@ -53,7 +60,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -694,10 +700,50 @@ fn fixture_request(fixture: &serde_json::Value, step: &str) -> String {
         .to_owned()
 }
 
-struct FixtureO1Authorizer {
-    expected_peer: PeerCredentials,
+struct FixtureDispatchResolver {
+    snapshot: ResolvedCapabilityDispatch,
+}
+
+impl crate::capability_control_authority::CapabilityDispatchResolver for FixtureDispatchResolver {
+    fn resolve(&mut self, dispatch_id: &str) -> Result<ResolvedCapabilityDispatch, BrokerFault> {
+        if self.snapshot.record.dispatch_id != dispatch_id {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(self.snapshot.clone())
+    }
+}
+
+struct FixtureO1GrantVerifier {
     allowed: BTreeMap<String, Vec<CapabilityControlOperation>>,
-    dispatch_id: String,
+}
+
+impl O1ControlGrantVerifier for FixtureO1GrantVerifier {
+    fn verify(
+        &mut self,
+        provider: &QualifiedRef,
+        token: &str,
+        controller: &ControllerPeerContext,
+        dispatch: &ResolvedCapabilityDispatch,
+        request: &CapabilityControlRequest,
+    ) -> Result<(), BrokerFault> {
+        if provider.mesh == "ozma-dev"
+            && provider.id == "qemu-o1-authority"
+            && token == "ozc1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            && controller.controller_id == dispatch.record.controller_id
+            && controller.dispatch_id == dispatch.record.dispatch_id
+            && self
+                .allowed
+                .get(&request.request_id)
+                .is_some_and(|operations| operations.contains(&request.operation))
+        {
+            Ok(())
+        } else {
+            Err(BrokerFault::Denied)
+        }
+    }
+}
+
+struct FixtureLifecycleResolver {
     generation: u64,
     credential: SignedMembershipCredential,
     trusted: TrustedMeshLeaseContext,
@@ -705,52 +751,127 @@ struct FixtureO1Authorizer {
     trusted_prepare: Option<CapabilityPrepareRequest>,
 }
 
-impl CapabilityControlAuthorizer for FixtureO1Authorizer {
-    type Context = AuthorizedCapabilityLifecycle;
+struct FixtureLifecycleContext {
+    lifecycle: AuthorizedCapabilityLifecycle,
+    record: CapabilityDispatchRecord,
+    controller_id: String,
+    operation: CapabilityControlOperation,
+    request_id: String,
+    generation: Option<u64>,
+}
 
-    fn preflight(&mut self, peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault> {
-        if peer.credentials() == self.expected_peer
-            && self.credential.identity == self.trusted.identity
-        {
-            Ok(())
-        } else {
-            Err(BrokerFault::Denied)
+impl O1ResolvedLifecycleContext for FixtureLifecycleContext {
+    fn o1_binding(&self) -> O1LifecycleContextBinding<'_> {
+        O1LifecycleContextBinding {
+            controller_id: &self.controller_id,
+            operation: self.operation,
+            dispatch_id: &self.record.dispatch_id,
+            request_id: &self.request_id,
+            manifest_digest: &self.record.manifest_digest,
+            template_id: &self.record.template_id,
+            principal: &self.record.principal,
+            instance: &self.record.instance,
+            session: &self.record.session,
+            sdk_leases: &self.record.sdk_leases,
+            workload_id: &self.record.ozma_workload_id,
+            resource_lease_id: &self.record.ozma_resource_lease_id,
+            resource_fencing_epoch: self.record.ozma_resource_fencing_epoch,
+            generation: self.generation,
         }
     }
+}
 
-    fn authorize(
+impl O1LifecycleContextResolver for FixtureLifecycleResolver {
+    type Context = FixtureLifecycleContext;
+
+    fn resolve(
         &mut self,
-        peer: AuthenticatedPeerCredentials,
+        authorized: &AuthorizedCapabilityControl,
         request: &CapabilityControlRequest,
     ) -> Result<Self::Context, BrokerFault> {
-        if peer.credentials() != self.expected_peer
-            || request.payload.dispatch_id != self.dispatch_id
-            || !self
-                .allowed
-                .get(&request.request_id)
-                .is_some_and(|operations| operations.contains(&request.operation))
-        {
-            return Err(BrokerFault::Denied);
-        }
-        let authorized = AuthorizedCapabilityLifecycle::from_verified_policy(
+        let mut trusted = self.trusted.clone();
+        trusted.request_id.clone_from(&request.request_id);
+        let lifecycle = AuthorizedCapabilityLifecycle::from_verified_policy(
             VerifiedCapabilityLifecycleContext {
                 operation: request.operation,
-                controller_id: "controller-test".into(),
-                dispatch_id: self.dispatch_id.clone(),
+                controller_id: authorized.controller.controller_id.clone(),
+                dispatch_id: authorized.dispatch.record.dispatch_id.clone(),
                 request_id: request.request_id.clone(),
                 generation: self.generation,
                 credential: self.credential.clone(),
-                trusted: self.trusted.clone(),
+                trusted,
                 time: self.time,
             },
         )?;
-        if request.operation == CapabilityControlOperation::Prepare {
-            authorized.with_trusted_prepare_request(
-                self.trusted_prepare.clone().ok_or(BrokerFault::Denied)?,
-            )
+        let lifecycle = if request.operation == CapabilityControlOperation::Prepare {
+            let mut prepare = self.trusted_prepare.clone().ok_or(BrokerFault::Denied)?;
+            prepare.dispatch_request_id.clone_from(&request.request_id);
+            lifecycle.with_trusted_prepare_request(prepare)?
         } else {
-            Ok(authorized)
-        }
+            lifecycle
+        };
+        Ok(FixtureLifecycleContext {
+            lifecycle,
+            record: authorized.dispatch.record.clone(),
+            controller_id: authorized.controller.controller_id.clone(),
+            operation: request.operation,
+            request_id: request.request_id.clone(),
+            generation: Some(self.generation),
+        })
+    }
+}
+
+struct FixtureLifecycleEffects<'owner, 'store, B> {
+    control: &'owner mut CapabilityWorkerControl,
+    service: &'owner mut MeshWorkloadService<'store>,
+    backend: &'owner mut B,
+    launches: Arc<Mutex<CapabilityLaunchRegistry>>,
+}
+
+impl<B: LocalLeaseBackend>
+    crate::capability_control_protocol::CapabilityControlHandler<FixtureLifecycleContext>
+    for FixtureLifecycleEffects<'_, '_, B>
+{
+    fn handle(
+        &mut self,
+        context: &FixtureLifecycleContext,
+        request: &CapabilityControlRequest,
+    ) -> Result<crate::broker::StrictJson, BrokerFault> {
+        let mut launches = self
+            .launches
+            .lock()
+            .map_err(|_| BrokerFault::BackendUnavailable)?;
+        CapabilityLifecycleHandler::new(self.control, self.service, self.backend, &mut launches)
+            .handle(&context.lifecycle, request)
+    }
+}
+
+type FixtureReceiptTelemetry = Arc<Mutex<Option<(O1ReceiptDisposition, Option<Vec<u8>>)>>>;
+
+struct FixtureO1ReceiptHandler<H> {
+    inner: H,
+    journal: O1EndpointReceiptJournal,
+    telemetry: FixtureReceiptTelemetry,
+}
+
+impl<H> crate::capability_control_protocol::CapabilityControlHandler<AuthorizedCapabilityControl>
+    for FixtureO1ReceiptHandler<H>
+where
+    H: crate::capability_control_protocol::CapabilityControlHandler<AuthorizedCapabilityControl>,
+{
+    fn handle(
+        &mut self,
+        context: &AuthorizedCapabilityControl,
+        request: &CapabilityControlRequest,
+    ) -> Result<crate::broker::StrictJson, BrokerFault> {
+        let mut receipt = O1EndpointReceiptHandler::new(&mut self.inner, &mut self.journal);
+        let result = receipt.handle(context, request);
+        *self
+            .telemetry
+            .lock()
+            .map_err(|_| BrokerFault::BackendUnavailable)? =
+            Some((receipt.disposition, receipt.response_bytes.take()));
+        result
     }
 }
 
@@ -820,8 +941,36 @@ struct O1TransportOutcome {
     received_response_bytes: Option<Vec<u8>>,
 }
 
+static O1_OWNER_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct P2BrokerDeny;
+
+impl crate::broker::RequestAuthorizer for P2BrokerDeny {
+    type Context = ();
+
+    fn authorize(
+        &mut self,
+        _peer: PeerCredentials,
+        _request: &crate::broker::BrokerRequest,
+    ) -> Result<Self::Context, BrokerFault> {
+        Err(BrokerFault::Denied)
+    }
+}
+
+struct P2BrokerMustNotRun;
+
+impl crate::broker::RequestHandler<()> for P2BrokerMustNotRun {
+    fn handle(
+        &mut self,
+        _context: &(),
+        _request: &crate::broker::BrokerRequest,
+    ) -> Result<serde_json::Value, BrokerFault> {
+        Err(BrokerFault::Denied)
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Fixture wiring keeps every trusted input explicit.
-fn invoke_o1_transport<B: LocalLeaseBackend>(
+fn invoke_o1_transport<B: LocalLeaseBackend + Send>(
     control: &mut CapabilityWorkerControl,
     service: &mut MeshWorkloadService<'_>,
     backend: &mut B,
@@ -857,7 +1006,7 @@ fn invoke_o1_transport<B: LocalLeaseBackend>(
 }
 
 #[allow(clippy::too_many_arguments)] // Fixture wiring keeps every trusted input explicit.
-fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend>(
+fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend + Send>(
     control: &mut CapabilityWorkerControl,
     service: &mut MeshWorkloadService<'_>,
     backend: &mut B,
@@ -877,7 +1026,18 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend>(
     let request = CapabilityControlRequest {
         context: crate::capability_control_protocol::CapabilityControlContext {
             ozmad_control_authorization:
-                crate::capability_control_protocol::OzmadControlAuthorizationContext::test_context(),
+                crate::capability_control_protocol::OzmadControlAuthorizationContext {
+                    version: 1,
+                    grants: vec![
+                        crate::capability_control_protocol::OzmadControlAuthorizationEntry {
+                            provider: QualifiedRef {
+                                mesh: "ozma-dev".into(),
+                                id: "qemu-o1-authority".into(),
+                            },
+                            token: "ozc1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                        },
+                    ],
+                },
         },
         schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
         request_id: request_id.to_owned(),
@@ -886,53 +1046,186 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend>(
             dispatch_id: dispatch_id.to_owned(),
         },
     };
-    let (mut client, mut server) = UnixStream::pair()?;
-    let expected_peer = PeerCredentials {
-        pid: unsafe { libc::getpid() } as u32,
-        uid: unsafe { libc::geteuid() },
-        gid: unsafe { libc::getegid() },
+
+    let snapshot = match control.resolved_dispatch(dispatch_id) {
+        Some(snapshot) => snapshot,
+        None => {
+            let prepare = trusted_prepare.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "O1 request has no persisted dispatch or trusted Prepare intent",
+                )
+            })?;
+            // Before first Prepare, only a trusted pending intent exists. The
+            // fixture predicts the first lease in its fresh coordinator; every
+            // later request resolves the exact committed CapabilityWorkerControl
+            // snapshot above.
+            ResolvedCapabilityDispatch {
+                record: CapabilityDispatchRecord {
+                    schema_version: 5,
+                    controller_id: prepare.intent.controller_id.clone(),
+                    dispatch_id: prepare.intent.dispatch_id.clone(),
+                    manifest_digest: prepare.intent.manifest_digest.clone(),
+                    template_id: prepare.intent.template_id.clone(),
+                    principal: prepare.intent.principal.clone(),
+                    instance: prepare.intent.instance.clone(),
+                    session: prepare.intent.session.clone(),
+                    sdk_leases: prepare.intent.sdk_leases.clone(),
+                    ozma_workload_id: prepare.workload.workload_id.as_str().into(),
+                    ozma_resource_lease_id: "lease-1".into(),
+                    ozma_resource_fencing_epoch: 1,
+                },
+                lifecycle: DispatchLifecycle {
+                    revision: 0,
+                    phase: DispatchPhase::Prepared,
+                    readiness: None,
+                },
+                recovery_required: false,
+            }
+        }
     };
-    let actual_peer = crate::broker::peer_credentials(server.as_raw_fd())?;
-    if actual_peer != expected_peer {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "socketpair peer is not the expected fixture process",
-        ));
-    }
-    let mut authorizer = FixtureO1Authorizer {
-        expected_peer,
-        allowed: allowed.clone(),
-        dispatch_id: dispatch_id.to_owned(),
+    let peer_uid = unsafe { libc::geteuid() };
+    let peer_gid = unsafe { libc::getegid() };
+    let authorizer = TrustedCapabilityControlAuthorizer {
+        peer_policy: ControllerPeerPolicy::qemu_fixture_policy(
+            peer_uid,
+            peer_gid,
+            &snapshot.record.controller_id,
+        ),
+        dispatches: FixtureDispatchResolver { snapshot },
+        grant_verifier: FixtureO1GrantVerifier {
+            allowed: allowed.clone(),
+        },
+        authorization_provider: QualifiedRef {
+            mesh: "ozma-dev".into(),
+            id: "qemu-o1-authority".into(),
+        },
+    };
+    let lifecycle_resolver = FixtureLifecycleResolver {
         generation,
         credential,
         trusted,
         time,
         trusted_prepare,
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    crate::broker::write_json_frame_until(
-        &mut client,
-        &request,
-        deadline,
-        MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4,
-    )?;
-    let (disposition, receipt_response_bytes) = {
-        let mut receipt_journal = O1EndpointReceiptJournal::open(receipt_path)
-            .map_err(|error| io::Error::other(format!("open O1 receipt journal: {error}")))?;
-        let mut registry = launches.lock().map_err(|_| invalid("launch lock"))?;
-        let mut handler = CapabilityLifecycleHandler::new(control, service, backend, &mut registry);
-        let mut receipt_handler = O1EndpointReceiptHandler::new(&mut handler, &mut receipt_journal);
-        capability_control_protocol::serve_one_with_timeout(
-            &mut server,
-            Duration::from_secs(5),
-            &mut authorizer,
-            &mut receipt_handler,
-        )?;
-        (
-            receipt_handler.disposition,
-            receipt_handler.response_bytes.take(),
-        )
+    let effects = FixtureLifecycleEffects {
+        control,
+        service,
+        backend,
+        launches: Arc::clone(launches),
     };
+    let lifecycle_handler = AuthorizedO1LifecycleHandler {
+        context_resolver: lifecycle_resolver,
+        effects,
+    };
+    let receipt_directory = receipt_path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "O1 receipt path has no parent")
+    })?;
+    let owner_directory = receipt_directory.join(format!(
+        ".o1-owner-{}-{}",
+        std::process::id(),
+        O1_OWNER_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&owner_directory)?;
+    fs::set_permissions(&owner_directory, fs::Permissions::from_mode(0o700))?;
+    let broker_listener =
+        BrokerListener::bind(owner_directory.join("broker.sock"), Duration::from_secs(5))?;
+    let control_listener =
+        BrokerListener::bind(owner_directory.join("control.sock"), Duration::from_secs(5))?;
+    let control_socket = owner_directory.join("control.sock");
+    let request_owner = {
+        let (forwarder, request_owner) =
+            crate::capability_control_protocol::bounded_runtime_forwarder(8)
+                .map_err(|error| io::Error::other(format!("build O1 owner queue: {error:?}")))?;
+        (forwarder, request_owner)
+    };
+    let telemetry = Arc::new(Mutex::new(None));
+    let receipt_handler = FixtureO1ReceiptHandler {
+        inner: lifecycle_handler,
+        journal: O1EndpointReceiptJournal::open(receipt_path)
+            .map_err(|error| io::Error::other(format!("open O1 receipt journal: {error}")))?,
+        telemetry: Arc::clone(&telemetry),
+    };
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let owner_result = thread::scope(|scope| -> io::Result<Option<Vec<u8>>> {
+        let owner_shutdown = Arc::clone(&shutdown);
+        let owner_thread = scope.spawn(move || {
+            let mut broker_authorizer = P2BrokerDeny;
+            let mut broker_handler = P2BrokerMustNotRun;
+            broker_listener.run_with_forwarded_capability_control(
+                &owner_shutdown,
+                &mut broker_authorizer,
+                &mut broker_handler,
+                || {
+                    ready_tx
+                        .send(())
+                        .map_err(|_| io::Error::other("O1 owner readiness receiver closed"))
+                },
+                crate::broker_listener::ForwardedCapabilityControlOwner {
+                    listener: control_listener,
+                    forwarder: request_owner.0,
+                    request_owner: request_owner.1,
+                    authorizer,
+                    handler: receipt_handler,
+                },
+            )
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|error| io::Error::other(format!("O1 owner did not become ready: {error}")))?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut client = UnixStream::connect(&control_socket)?;
+        crate::broker::write_json_frame_until(
+            &mut client,
+            &request,
+            deadline,
+            MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4,
+        )?;
+        let request_result = if drop_reply {
+            let done_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if telemetry
+                    .lock()
+                    .map_err(|_| invalid("O1 owner telemetry lock"))?
+                    .is_some()
+                {
+                    break;
+                }
+                if Instant::now() >= done_deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "O1 receipt was not committed before dropped reply",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(None)
+        } else {
+            read_o1_frame_bytes_until(
+                &mut client,
+                deadline,
+                MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4,
+            )
+            .map(Some)
+        };
+        drop(client);
+        shutdown.store(true, Ordering::Release);
+        let thread_result = owner_thread
+            .join()
+            .map_err(|_| io::Error::other("O1 runtime owner thread panicked"))?;
+        let received = request_result?;
+        thread_result?;
+        Ok(received)
+    });
+    let received_response_bytes = owner_result?;
+    fs::remove_dir_all(&owner_directory)?;
+    let (disposition, receipt_response_bytes) = telemetry
+        .lock()
+        .map_err(|_| invalid("O1 owner telemetry lock"))?
+        .take()
+        .unwrap_or((O1ReceiptDisposition::Rejected, None));
     if drop_reply {
         return Ok(O1TransportOutcome {
             disposition,
@@ -941,11 +1234,8 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend>(
             received_response_bytes: None,
         });
     }
-    let received_response_bytes = read_o1_frame_bytes_until(
-        &mut client,
-        deadline,
-        MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4,
-    )?;
+    let received_response_bytes =
+        received_response_bytes.ok_or_else(|| io::Error::other("O1 owner omitted response"))?;
     let response: CapabilityControlResponse = serde_json::from_slice(&received_response_bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid O1 response"))?;
     response.validate_for(&request).map_err(|fault| {
@@ -1038,7 +1328,18 @@ mod tests {
         CapabilityControlRequest {
             context: crate::capability_control_protocol::CapabilityControlContext {
                 ozmad_control_authorization:
-                    crate::capability_control_protocol::OzmadControlAuthorizationContext::test_context(),
+                    crate::capability_control_protocol::OzmadControlAuthorizationContext {
+                        version: 1,
+                        grants: vec![
+                            crate::capability_control_protocol::OzmadControlAuthorizationEntry {
+                                provider: QualifiedRef {
+                                    mesh: "ozma-dev".into(),
+                                    id: "qemu-o1-authority".into(),
+                                },
+                                token: "ozc1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                            },
+                        ],
+                    },
             },
             schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
             request_id: request_id.into(),
@@ -1050,14 +1351,9 @@ mod tests {
     }
 
     #[test]
-    fn fixture_o1_authorizer_binds_peer_identity_dispatch_and_allowlist() {
-        let authority = create_authority(PathBuf::from("unused-p2-test-state"));
-        let mut trusted = trusted_context(authority.identity.clone(), &"a".repeat(64));
-        trusted.request_id = "p2-prepare-1".into();
-        let qualified_ref = |id: &str| QualifiedRef {
-            mesh: "mesh-a".into(),
-            id: id.into(),
-        };
+    fn trusted_fixture_authorizer_binds_peer_dispatch_and_control_grant() {
+        use crate::capability_control_protocol::CapabilityControlAuthorizer;
+
         let trusted_prepare = CapabilityPrepareRequest {
             dispatch_request_id: "p2-prepare-1".into(),
             intent: CapabilityDispatchIntent {
@@ -1065,16 +1361,26 @@ mod tests {
                 dispatch_id: "dispatch-p2-grid".into(),
                 manifest_digest: "a".repeat(64),
                 template_id: "grid.read".into(),
-                principal: qualified_ref("user-1"),
-                instance: qualified_ref("instance-1"),
-                session: qualified_ref("session-1"),
+                principal: QualifiedRef {
+                    mesh: "mesh-a".into(),
+                    id: "user-1".into(),
+                },
+                instance: QualifiedRef {
+                    mesh: "mesh-a".into(),
+                    id: "instance-1".into(),
+                },
+                session: QualifiedRef {
+                    mesh: "mesh-a".into(),
+                    id: "session-1".into(),
+                },
                 sdk_leases: vec![SdkServiceDispatchLease {
                     resource_id: "pty".into(),
                     lease_id: "sdk-lease-1".into(),
                     scope_kind: SdkLeaseScopeKind::Session,
-                    scope: crate::capability_dispatch::SdkLeaseScope::Qualified(qualified_ref(
-                        "session-1",
-                    )),
+                    scope: crate::capability_dispatch::SdkLeaseScope::Qualified(QualifiedRef {
+                        mesh: "mesh-a".into(),
+                        id: "session-1".into(),
+                    }),
                 }],
             },
             workload: MeshWorkloadSubmit {
@@ -1086,52 +1392,61 @@ mod tests {
                 artifact_digest: "b".repeat(64),
             },
         };
-        let mut authorizer = FixtureO1Authorizer {
-            expected_peer: peer(),
-            allowed: [
-                (
-                    "p2-prepare-1".into(),
-                    vec![CapabilityControlOperation::Prepare],
-                ),
-                ("p2-start-1".into(), vec![CapabilityControlOperation::Start]),
-                (
-                    "p2-observe-1".into(),
-                    vec![CapabilityControlOperation::Observe],
-                ),
-                ("p2-stop-1".into(), vec![CapabilityControlOperation::Stop]),
-                (
-                    "p2-cancel-1".into(),
-                    vec![CapabilityControlOperation::Cancel],
-                ),
-                (
-                    "p2-reconcile-1".into(),
-                    vec![CapabilityControlOperation::Reconcile],
-                ),
-                (
-                    "p2-revoke-1".into(),
-                    vec![CapabilityControlOperation::Revoke],
-                ),
-            ]
-            .into(),
-            dispatch_id: "dispatch-p2-grid".into(),
-            generation: 7,
-            credential: signed_credential(&authority.membership_key, &authority.identity),
-            trusted: trusted.clone(),
-            time: LocalAdmissionTime {
-                now: authority.now,
-                now_ms: authority.now_ms,
-                max_observation_age_ms: 10_000,
+        let snapshot = ResolvedCapabilityDispatch {
+            record: CapabilityDispatchRecord {
+                schema_version: 5,
+                controller_id: trusted_prepare.intent.controller_id.clone(),
+                dispatch_id: trusted_prepare.intent.dispatch_id.clone(),
+                manifest_digest: trusted_prepare.intent.manifest_digest.clone(),
+                template_id: trusted_prepare.intent.template_id.clone(),
+                principal: trusted_prepare.intent.principal.clone(),
+                instance: trusted_prepare.intent.instance.clone(),
+                session: trusted_prepare.intent.session.clone(),
+                sdk_leases: trusted_prepare.intent.sdk_leases.clone(),
+                ozma_workload_id: trusted_prepare.workload.workload_id.as_str().into(),
+                ozma_resource_lease_id: "lease-1".into(),
+                ozma_resource_fencing_epoch: 1,
             },
-            trusted_prepare: Some(trusted_prepare.clone()),
+            lifecycle: DispatchLifecycle {
+                revision: 0,
+                phase: DispatchPhase::Prepared,
+                readiness: None,
+            },
+            recovery_required: false,
+        };
+        let allowed = [
+            (
+                "p2-prepare-1".into(),
+                vec![CapabilityControlOperation::Prepare],
+            ),
+            ("p2-start-1".into(), vec![CapabilityControlOperation::Start]),
+            (
+                "p2-observe-1".into(),
+                vec![CapabilityControlOperation::Observe],
+            ),
+        ]
+        .into();
+        let mut authorizer = TrustedCapabilityControlAuthorizer {
+            peer_policy: ControllerPeerPolicy::qemu_fixture_policy(
+                unsafe { libc::geteuid() },
+                unsafe { libc::getegid() },
+                "controller-test",
+            ),
+            dispatches: FixtureDispatchResolver { snapshot },
+            grant_verifier: FixtureO1GrantVerifier { allowed },
+            authorization_provider: QualifiedRef {
+                mesh: "ozma-dev".into(),
+                id: "qemu-o1-authority".into(),
+            },
         };
         let good_peer = crate::broker::test_authenticated_peer_credentials(peer());
         assert!(authorizer.preflight(good_peer).is_ok());
         assert!(authorizer
             .preflight(crate::broker::test_authenticated_peer_credentials(
                 PeerCredentials {
-                    pid: peer().pid.wrapping_add(1),
+                    uid: peer().uid.saturating_add(1),
                     ..peer()
-                }
+                },
             ))
             .is_err());
         assert!(authorizer
@@ -1140,37 +1455,20 @@ mod tests {
                 &request(
                     "p2-start-1",
                     CapabilityControlOperation::Start,
-                    "dispatch-p2-grid"
-                ),
+                    "dispatch-p2-grid",
+                )
             )
             .is_ok());
-        let prepare = request(
-            "p2-prepare-1",
-            CapabilityControlOperation::Prepare,
-            "dispatch-p2-grid",
-        );
-        assert!(authorizer.authorize(good_peer, &prepare).is_ok());
-        let mut mismatched_prepare = trusted_prepare.clone();
-        mismatched_prepare.dispatch_request_id = "p2-other-prepare".into();
-        authorizer.trusted_prepare = Some(mismatched_prepare);
-        assert!(matches!(
-            authorizer.authorize(good_peer, &prepare),
-            Err(BrokerFault::InvalidRequest)
-        ));
-        authorizer.trusted_prepare = Some(trusted_prepare.clone());
-        authorizer.trusted.request_id = "p2-other-prepare".into();
-        assert!(matches!(
-            authorizer.authorize(good_peer, &prepare),
-            Err(BrokerFault::InvalidRequest)
-        ));
-        authorizer.trusted.request_id = "p2-prepare-1".into();
-        let mut mismatched_dispatch = trusted_prepare;
-        mismatched_dispatch.intent.dispatch_id = "dispatch-other".into();
-        authorizer.trusted_prepare = Some(mismatched_dispatch);
-        assert!(matches!(
-            authorizer.authorize(good_peer, &prepare),
-            Err(BrokerFault::InvalidRequest)
-        ));
+        assert!(authorizer
+            .authorize(
+                good_peer,
+                &request(
+                    "p2-prepare-1",
+                    CapabilityControlOperation::Prepare,
+                    "dispatch-p2-grid",
+                )
+            )
+            .is_ok());
         for request in [
             request(
                 "unlisted",
@@ -1188,11 +1486,22 @@ mod tests {
                 "dispatch-other",
             ),
         ] {
-            assert!(matches!(
+            assert_eq!(
                 authorizer.authorize(good_peer, &request),
                 Err(BrokerFault::Denied)
-            ));
+            );
         }
+        let mut forged = request(
+            "p2-start-1",
+            CapabilityControlOperation::Start,
+            "dispatch-p2-grid",
+        );
+        forged.context.ozmad_control_authorization.grants[0].token =
+            "ozc1_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+        assert_eq!(
+            authorizer.authorize(good_peer, &forged),
+            Err(BrokerFault::Denied)
+        );
     }
 }
 
@@ -1432,7 +1741,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
             artifact_digest: digest.clone(),
         },
     };
-    let capabilities_result = invoke_o1_transport(
+    let capabilities_result = invoke_o1_transport_with_prepare(
         &mut control,
         &mut service,
         &mut backend,
@@ -1446,6 +1755,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         membership.clone(),
         trusted.clone(),
         time,
+        Some(trusted_prepare.clone()),
         false,
     )?;
     let capabilities = o1_success(&capabilities_result)?;
@@ -1514,7 +1824,18 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     let pending_request = CapabilityControlRequest {
         context: crate::capability_control_protocol::CapabilityControlContext {
             ozmad_control_authorization:
-                crate::capability_control_protocol::OzmadControlAuthorizationContext::test_context(),
+                crate::capability_control_protocol::OzmadControlAuthorizationContext {
+                    version: 1,
+                    grants: vec![
+                        crate::capability_control_protocol::OzmadControlAuthorizationEntry {
+                            provider: QualifiedRef {
+                                mesh: "ozma-dev".into(),
+                                id: "qemu-o1-authority".into(),
+                            },
+                            token: "ozc1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                        },
+                    ],
+                },
         },
         schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
         request_id: pending_id.into(),
@@ -1529,12 +1850,19 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         let bytes = pending_request
             .receipt_identity_bytes()
             .map_err(|_| invalid("O1 receipt identity"))?;
+        let peer_uid = unsafe { libc::geteuid() }.to_be_bytes();
+        let peer_gid = unsafe { libc::getegid() }.to_be_bytes();
+        let manifest_digest = fixture["identity"]["manifestDigest"]
+            .as_str()
+            .ok_or_else(|| invalid("manifest digest"))?;
         let pending_scope = o1_receipt_scope_for_fields(&[
             b"controller-test",
-            membership.identity.node_id.0.as_bytes(),
-            membership.identity.public_key_fingerprint.0.as_bytes(),
-            membership.credential_id.as_bytes(),
+            &peer_uid,
+            &peer_gid,
             dispatch_id.as_bytes(),
+            manifest_digest.as_bytes(),
+            b"ozma-dev",
+            b"qemu-o1-authority",
         ])
         .map_err(|_| invalid("O1 receipt scope"))?;
         if !matches!(
@@ -1919,7 +2247,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     if cancel_value["effect"]["observed_stopped"] != true || backend.fences != 1 {
         return Err(invalid("cancel after stop was not idempotent"));
     }
-    eprintln!("p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=capabilities,prepare,start,observe,reconcile,revoke,stop,cancel");
+    eprintln!("p2-cgroup-o1-transport=forwarded-unix-socket,bounded-owner-queue,serialized-runtime-owner,peer-policy,persisted-dispatch,ozc1-grant,allowlist=capabilities,prepare,start,observe,reconcile,revoke,stop,cancel");
     if cgroup_path.exists() {
         return Err(invalid("workload cgroup remains after cleanup"));
     }

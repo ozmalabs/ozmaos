@@ -91,12 +91,41 @@ impl ControllerPeerPolicy {
                 controller_id: "controller-east".into(),
                 operations: BTreeSet::from([
                     CapabilityControlOperation::Capabilities,
+                    CapabilityControlOperation::Observe,
                     CapabilityControlOperation::Reconcile,
                     CapabilityControlOperation::Start,
+                    CapabilityControlOperation::Stop,
+                    CapabilityControlOperation::Cancel,
+                    CapabilityControlOperation::Revoke,
                 ]),
             }],
         })
         .expect("valid test policy")
+    }
+
+    /// Synthetic controller peer binding for the opt-in native QEMU O1
+    /// lifecycle fixture. Production always loads a root-owned policy file.
+    #[cfg(feature = "qemu-smoke")]
+    pub(crate) fn qemu_fixture_policy(uid: u32, gid: u32, controller_id: &str) -> Self {
+        Self::from_policy_file(PolicyFile {
+            format: 1,
+            bindings: vec![PolicyBinding {
+                uid,
+                gid,
+                controller_id: controller_id.into(),
+                operations: BTreeSet::from([
+                    CapabilityControlOperation::Capabilities,
+                    CapabilityControlOperation::Prepare,
+                    CapabilityControlOperation::Start,
+                    CapabilityControlOperation::Observe,
+                    CapabilityControlOperation::Stop,
+                    CapabilityControlOperation::Cancel,
+                    CapabilityControlOperation::Reconcile,
+                    CapabilityControlOperation::Revoke,
+                ]),
+            }],
+        })
+        .expect("valid QEMU fixture policy")
     }
 
     pub fn load_root_owned(path: &Path) -> io::Result<Self> {

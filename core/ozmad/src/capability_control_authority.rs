@@ -183,10 +183,19 @@ where
             .peer_policy
             .authorize_dispatch(peer, request, &resolved.record)?;
 
-        // Recovery is a held state. Only reconciliation may inspect or advance
-        // it; it cannot be used to start/adopt a replacement owner.
+        // Recovery is a held state. Read-only inspection, reconciliation, and
+        // cleanup/fencing remain available; admission and new starts stay
+        // blocked, so recovery cannot create a replacement owner.
         if resolved.recovery_required
-            && !matches!(request.operation, CapabilityControlOperation::Reconcile)
+            && !matches!(
+                request.operation,
+                CapabilityControlOperation::Capabilities
+                    | CapabilityControlOperation::Observe
+                    | CapabilityControlOperation::Reconcile
+                    | CapabilityControlOperation::Stop
+                    | CapabilityControlOperation::Cancel
+                    | CapabilityControlOperation::Revoke
+            )
         {
             return Err(BrokerFault::Unavailable);
         }
@@ -635,6 +644,20 @@ mod tests {
     #[test]
     fn recovery_state_denies_start_before_control_grant_verification() {
         let mut authorizer = authorizer(true);
+        assert!(authorizer
+            .authorize(
+                authenticated_peer(),
+                &request(CapabilityControlOperation::Observe)
+            )
+            .is_ok());
+        assert_eq!(authorizer.grant_verifier.calls, 1);
+        assert!(authorizer
+            .authorize(
+                authenticated_peer(),
+                &request(CapabilityControlOperation::Revoke)
+            )
+            .is_ok());
+        assert_eq!(authorizer.grant_verifier.calls, 2);
         assert_eq!(
             authorizer.authorize(
                 authenticated_peer(),
@@ -642,7 +665,7 @@ mod tests {
             ),
             Err(BrokerFault::Unavailable)
         );
-        assert_eq!(authorizer.grant_verifier.calls, 0);
+        assert_eq!(authorizer.grant_verifier.calls, 2);
 
         assert!(authorizer
             .authorize(
@@ -650,7 +673,7 @@ mod tests {
                 &request(CapabilityControlOperation::Reconcile)
             )
             .is_ok());
-        assert_eq!(authorizer.grant_verifier.calls, 1);
+        assert_eq!(authorizer.grant_verifier.calls, 3);
     }
 
     #[test]

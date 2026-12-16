@@ -69,13 +69,13 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
                 "cgroup_populated_after_cleanup": False,
                 "cgroup_removed_after_cleanup": True,
                 "o1_transport": {
-                    "transport": "UnixStream::pair + QEMU-only receipt-aware serve path",
-                    "authorization": "peer-bound synthetic fixture allowlist",
+                    "transport": "forwarded Unix socket + bounded owner queue + serialized runtime owner loop",
+                    "authorization": "synthetic peer policy + exact persisted dispatch + ozc1 verifier; A4 grant not wired",
                     "operations": ["capabilities", "prepare", "start", "observe", "reconcile", "revoke", "stop", "cancel"],
                     "qualification": "none",
                 },
                 "o1_receipts": {
-                    "scope": "opaque synthetic test bytes",
+                    "scope": "authorized controller/peer/dispatch/provider scope; bearer token excluded",
                     "pending_before_handler": True,
                     "unauthorized_request_persisted": False,
                     "reopened_pending": "unresolved",
@@ -135,7 +135,7 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
     def test_rejects_missing_o1_transport_marker(self):
         value = copy.deepcopy(self.value)
         value["guest_markers"].remove(
-            "p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=capabilities,prepare,start,observe,reconcile,revoke,stop,cancel"
+            "p2-cgroup-o1-transport=forwarded-unix-socket,bounded-owner-queue,serialized-runtime-owner,peer-policy,persisted-dispatch,ozc1-grant,allowlist=capabilities,prepare,start,observe,reconcile,revoke,stop,cancel"
         )
         with self.assertRaisesRegex(ValueError, "marker set"):
             validate(value, self.report_path)

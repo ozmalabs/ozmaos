@@ -35,7 +35,7 @@ pub enum RevocationAnchorError {
 /// External monotonic store keyed by the exact pinned signer fingerprint.
 /// Implementations must atomically reject lower sequences and accept an equal
 /// sequence only when the canonical signed-snapshot digest is identical.
-pub trait RevocationSequenceAnchor {
+pub trait RevocationSequenceAnchor: Send {
     fn check_and_advance(
         &mut self,
         signer_fingerprint: [u8; 32],
