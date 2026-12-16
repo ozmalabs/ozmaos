@@ -88,7 +88,7 @@ where
     ) -> Result<StrictJson, BrokerFault> {
         // The caller must dispatch only after authorization. Digest the complete
         // typed envelope so a request ID cannot be reused for another action.
-        let request_bytes = serde_json::to_vec(request).map_err(|_| BrokerFault::InvalidRequest)?;
+        let request_bytes = request.receipt_identity_bytes()?;
         let trusted_scope = context.o1_receipt_scope()?;
         match self
             .journal
@@ -647,6 +647,9 @@ mod tests {
 
     fn control_request(request_id: &str, dispatch_id: &str) -> CapabilityControlRequest {
         CapabilityControlRequest {
+            context: crate::capability_control_protocol::CapabilityControlContext {
+                provider_grant: format!("pg1_{}", "A".repeat(43)),
+            },
             schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
             request_id: request_id.into(),
             operation: CapabilityControlOperation::Start,
@@ -702,7 +705,7 @@ mod tests {
         assert_eq!(inner.0.get(), 1);
 
         let pending_request = control_request("req-pending-handler", "dispatch-a");
-        let pending_bytes = serde_json::to_vec(&pending_request).unwrap();
+        let pending_bytes = pending_request.receipt_identity_bytes().unwrap();
         let test_scope = ().o1_receipt_scope().unwrap();
         let O1ReceiptBegin::Execute(_) = journal
             .begin(&test_scope, &pending_request.request_id, &pending_bytes)

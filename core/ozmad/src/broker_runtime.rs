@@ -2464,7 +2464,11 @@ mod tests {
                 &mut self,
                 desired: &crate::workload::WorkloadDesired,
             ) -> Result<(), crate::workload::WorkloadError> {
+                if desired.phase == DesiredPhase::Prepared {
+                    return Err(crate::workload::WorkloadError::Lost);
+                }
                 match desired.phase {
+                    DesiredPhase::Prepared => return Err(crate::workload::WorkloadError::Lost),
                     DesiredPhase::Running => self.running_apply_calls += 1,
                     DesiredPhase::Stopped => self.stopped_apply_calls += 1,
                 }
@@ -2472,6 +2476,7 @@ mod tests {
                     desired.id.clone(),
                     WorkloadObserved {
                         phase: match desired.phase {
+                            DesiredPhase::Prepared => crate::workload::ObservedPhase::Absent,
                             DesiredPhase::Running => crate::workload::ObservedPhase::Running,
                             DesiredPhase::Stopped => crate::workload::ObservedPhase::Stopped,
                         },

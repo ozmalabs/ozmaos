@@ -911,6 +911,7 @@ impl MeshWorkloadService {
             expected_store_revision: request.expected_store_revision,
             id: request.workload_id.clone(),
             backend: request.backend,
+            phase: DesiredPhase::Running,
             artifact_digest: request.artifact_digest,
             requirements: WorkloadRequirements::default(),
             admission_reservation_id: Some(lease.lease_id.clone()),
@@ -3144,6 +3145,9 @@ mod tests {
             )
             .unwrap();
             let request = CapabilityControlRequest {
+                context: crate::capability_control_protocol::CapabilityControlContext {
+                    provider_grant: format!("pg1_{}", "A".repeat(43)),
+                },
                 schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
                 request_id,
                 operation: CapabilityControlOperation::Start,
@@ -3219,6 +3223,9 @@ mod tests {
             )
             .unwrap();
             let request = CapabilityControlRequest {
+                context: crate::capability_control_protocol::CapabilityControlContext {
+                    provider_grant: format!("pg1_{}", "A".repeat(43)),
+                },
                 schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
                 request_id: "p2-native-observe-ready".into(),
                 operation: CapabilityControlOperation::Observe,
@@ -3332,6 +3339,9 @@ mod tests {
             )
             .unwrap();
             let request = CapabilityControlRequest {
+                context: crate::capability_control_protocol::CapabilityControlContext {
+                    provider_grant: format!("pg1_{}", "A".repeat(43)),
+                },
                 schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
                 request_id: stop_request_id,
                 operation: CapabilityControlOperation::Stop,

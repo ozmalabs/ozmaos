@@ -25,11 +25,12 @@ Unix identity for each controller. Kernel PID is intentionally not a stable
 controller identity. This mapping authorizes only the listed controller and
 operations. Dispatch record schema 3 stores that controller ID alongside the
 qualified principal/session, SDK lease, workload, Ozma resource lease, and
-fencing epoch. `ControllerPeerPolicy::authorize_dispatch` checks the policy
-identity and requested dispatch against the persisted record. It does not yet
-check current lifecycle, generation, artifact, or provider grant; those checks
-must happen before effects. The policy loader is not yet installed into the
-runtime listener.
+fencing epoch. O1 request schema 2 carries the opaque token under
+`context.provider_grant`; it does not carry signed claims or lease authority.
+`ControllerPeerPolicy::authorize_dispatch` checks the policy identity and
+requested dispatch against the persisted record. It does not yet check current
+lifecycle, generation, artifact, or verify the grant at each effect. The policy
+loader is not yet installed into the runtime listener.
 
 This is an unpublished greenfield contract. Historical SDK pins do not require
 fallback formats or compatibility parsing.

@@ -773,7 +773,18 @@ impl WorkloadBackend for NativeProcessBackend {
         if self.recovered_uncertain.contains(&desired.id) {
             return Err(WorkloadError::Lost);
         }
+        if desired.phase == DesiredPhase::Prepared {
+            let observed = self.inspect(&desired.id)?;
+            if (observed.phase == crate::workload::ObservedPhase::Absent
+                && observed.applied_revision.is_none())
+                || observed.phase == crate::workload::ObservedPhase::Stopped
+            {
+                return Ok(());
+            }
+            return Err(WorkloadError::Lost);
+        }
         let launch_secret = match desired.phase {
+            DesiredPhase::Prepared => None,
             DesiredPhase::Running => self.pending_launches.remove(&desired.id),
             DesiredPhase::Stopped => {
                 self.pending_launches.remove(&desired.id);
@@ -791,6 +802,7 @@ impl WorkloadBackend for NativeProcessBackend {
             }
         }
         match desired.phase {
+            DesiredPhase::Prepared => Err(WorkloadError::Lost),
             DesiredPhase::Running => {
                 if self.active.contains_key(&desired.id) {
                     let active = self.active.get_mut(&desired.id).unwrap();

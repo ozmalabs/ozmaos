@@ -268,7 +268,17 @@ impl WorkloadBackend for QemuVmWorkloadBackend {
         if desired.backend != BackendKind::VirtualMachine {
             return Err(WorkloadError::Backend("VM backend kind mismatch".into()));
         }
+        if desired.phase == DesiredPhase::Prepared {
+            let observed = self.inspect(&desired.id)?;
+            if (observed.phase == ObservedPhase::Absent && observed.applied_revision.is_none())
+                || observed.phase == ObservedPhase::Stopped
+            {
+                return Ok(());
+            }
+            return Err(WorkloadError::Lost);
+        }
         match desired.phase {
+            DesiredPhase::Prepared => Err(WorkloadError::Lost),
             DesiredPhase::Running => {
                 let artifact = self.artifact(&desired.artifact_digest)?.clone();
                 artifact.verify()?;

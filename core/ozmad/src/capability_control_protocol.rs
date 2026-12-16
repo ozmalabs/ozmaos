@@ -2,12 +2,13 @@
 //!
 //! This profile deliberately does not add operations to `contracts/broker`
 //! protocol v1. It defines independent framing and an accepted-stream serving
-//! path with injectable O1 authorizer/handler traits. It does not provide the
-//! trusted controller identity binding, dispatch/grant resolution, or an
-//! effectful handler; production composition remains separate work.
+//! path with injectable O1 authorizer/handler traits. The request carries only
+//! the opaque provider-minted grant token; claims and dispatch authority must
+//! be resolved from trusted state.
 
 use crate::broker::{self, BrokerFault, PeerCredentials, StrictJson};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
@@ -15,8 +16,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
+use zeroize::Zeroize;
 
-pub const CAPABILITY_CONTROL_SCHEMA_VERSION: u16 = 1;
+pub const CAPABILITY_CONTROL_SCHEMA_VERSION: u16 = 2;
 pub const MAX_CAPABILITY_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_ID_BYTES: usize = 128;
 
@@ -34,6 +36,30 @@ pub enum CapabilityControlOperation {
     Revoke,
 }
 
+/// Candidate A4 context fields accepted by O1. The grant is an opaque bearer
+/// token minted by the provider; claims are resolved internally and are never
+/// accepted from this envelope.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityControlContext {
+    pub provider_grant: String,
+}
+
+impl std::fmt::Debug for CapabilityControlContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CapabilityControlContext")
+            .field("provider_grant", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for CapabilityControlContext {
+    fn drop(&mut self) {
+        self.provider_grant.zeroize();
+    }
+}
+
 /// Dispatch identifiers select trusted Ozmad state; they do not carry authority.
 /// The provider must resolve the selected dispatch and all related identity,
 /// leases, grants and artifact data from trusted records.
@@ -44,7 +70,7 @@ pub struct CapabilityDispatchTarget {
 }
 
 /// Request profile for the dedicated O1 endpoint. Unknown request payload
-/// fields (including authority, grant, and launch-handle claims) are rejected.
+/// fields (including signed claims, leases, and launch-handle claims) are rejected.
 /// Launch secrets and readiness evidence must use their separate authenticated
 /// worker channel; a controller must not assert worker readiness.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,6 +79,7 @@ pub struct CapabilityControlRequest {
     pub schema_version: u16,
     pub request_id: String,
     pub operation: CapabilityControlOperation,
+    pub context: CapabilityControlContext,
     pub payload: CapabilityDispatchTarget,
 }
 
@@ -65,6 +92,7 @@ impl CapabilityControlRequest {
                 .request_id
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            || !valid_provider_grant(&self.context.provider_grant)
             || self.payload.dispatch_id.is_empty()
             || self.payload.dispatch_id.len() > MAX_REQUEST_ID_BYTES
             || !self
@@ -81,6 +109,46 @@ impl CapabilityControlRequest {
         }
         Ok(())
     }
+
+    /// Canonical receipt input that binds the complete O1 request without
+    /// placing its bearer grant token in a durable receipt journal.
+    pub fn receipt_identity_bytes(&self) -> Result<Vec<u8>, BrokerFault> {
+        #[derive(Serialize)]
+        struct ReceiptContext {
+            provider_grant_sha256: String,
+        }
+        #[derive(Serialize)]
+        struct ReceiptRequest<'a> {
+            schema_version: u16,
+            request_id: &'a str,
+            operation: CapabilityControlOperation,
+            context: ReceiptContext,
+            payload: &'a CapabilityDispatchTarget,
+        }
+        let token_hash = Sha256::digest(self.context.provider_grant.as_bytes());
+        let provider_grant_sha256 = token_hash
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        serde_json::to_vec(&ReceiptRequest {
+            schema_version: self.schema_version,
+            request_id: &self.request_id,
+            operation: self.operation,
+            context: ReceiptContext {
+                provider_grant_sha256,
+            },
+            payload: &self.payload,
+        })
+        .map_err(|_| BrokerFault::InvalidRequest)
+    }
+}
+
+fn valid_provider_grant(value: &str) -> bool {
+    value.len() == 47
+        && value.starts_with("pg1_")
+        && value[4..]
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -418,6 +486,9 @@ mod tests {
 
     fn request(dispatch_id: &str) -> CapabilityControlRequest {
         CapabilityControlRequest {
+            context: crate::capability_control_protocol::CapabilityControlContext {
+                provider_grant: format!("pg1_{}", "A".repeat(43)),
+            },
             schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
             request_id: "o1.start.1".into(),
             operation: CapabilityControlOperation::Start,
@@ -478,6 +549,9 @@ mod tests {
 
     fn request_with_id(request_id: &str) -> CapabilityControlRequest {
         CapabilityControlRequest {
+            context: crate::capability_control_protocol::CapabilityControlContext {
+                provider_grant: format!("pg1_{}", "A".repeat(43)),
+            },
             request_id: request_id.into(),
             ..request("dispatch-1")
         }
@@ -616,8 +690,17 @@ mod tests {
 
     #[test]
     fn profile_is_independently_versioned_bounded_and_rejects_bad_ids() {
-        assert_eq!(CAPABILITY_CONTROL_SCHEMA_VERSION, 1);
+        assert_eq!(CAPABILITY_CONTROL_SCHEMA_VERSION, 2);
         assert!(request("d1").validate().is_ok());
+        assert!(format!("{:?}", request("d1")).contains("[REDACTED]"));
+        let receipt_bytes = request("d1").receipt_identity_bytes().unwrap();
+        assert!(!String::from_utf8(receipt_bytes)
+            .unwrap()
+            .contains(&"A".repeat(43)));
+
+        let mut invalid_grant = request("d1");
+        invalid_grant.context.provider_grant = "signed-claims-are-not-a-grant".into();
+        assert_eq!(invalid_grant.validate(), Err(BrokerFault::InvalidRequest));
 
         let mut wrong_version = request("d1");
         wrong_version.schema_version = CAPABILITY_CONTROL_SCHEMA_VERSION + 1;
@@ -631,6 +714,9 @@ mod tests {
         assert_eq!(oversized.validate(), Err(BrokerFault::InvalidRequest));
 
         let capabilities = CapabilityControlRequest {
+            context: crate::capability_control_protocol::CapabilityControlContext {
+                provider_grant: format!("pg1_{}", "A".repeat(43)),
+            },
             operation: CapabilityControlOperation::Capabilities,
             ..request("d1")
         };
@@ -642,14 +728,22 @@ mod tests {
 
     #[test]
     fn strict_payload_rejects_nested_duplicate_keys_and_unknown_envelope_fields() {
-        let duplicate = r#"{"schema_version":1,"request_id":"r1","operation":"start","payload":{"dispatch_id":"d1","dispatch_id":"d2"}}"#;
-        assert!(serde_json::from_str::<CapabilityControlRequest>(duplicate).is_err());
+        let grant = format!("pg1_{}", "A".repeat(43));
+        let duplicate = format!(
+            r#"{{"schema_version":2,"request_id":"r1","operation":"start","context":{{"provider_grant":"{grant}"}},"payload":{{"dispatch_id":"d1","dispatch_id":"d2"}}}}"#
+        );
+        assert!(serde_json::from_str::<CapabilityControlRequest>(&duplicate).is_err());
 
-        let unknown = r#"{"schema_version":1,"request_id":"r1","operation":"start","payload":{"dispatch_id":"d1","authority":"claimed"}}"#;
-        assert!(serde_json::from_str::<CapabilityControlRequest>(unknown).is_err());
+        let unknown = format!(
+            r#"{{"schema_version":2,"request_id":"r1","operation":"start","context":{{"provider_grant":"{grant}","controller":"claimed"}},"payload":{{"dispatch_id":"d1"}}}}"#
+        );
+        assert!(serde_json::from_str::<CapabilityControlRequest>(&unknown).is_err());
 
-        let claimed_readiness = r#"{"schema_version":1,"request_id":"r1","operation":"readiness","payload":{"dispatch_id":"d1"}}"#;
-        assert!(serde_json::from_str::<CapabilityControlRequest>(claimed_readiness).is_err());
+        let claimed_readiness = format!(
+            r#"{{"schema_version":2,"request_id":"r1","operation":"readiness","context":{{"provider_grant":"pg1_{}"}},"payload":{{"dispatch_id":"d1"}}}}"#,
+            "A".repeat(43)
+        );
+        assert!(serde_json::from_str::<CapabilityControlRequest>(&claimed_readiness).is_err());
     }
 
     #[test]

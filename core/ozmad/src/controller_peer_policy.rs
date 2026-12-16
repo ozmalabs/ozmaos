@@ -244,6 +244,9 @@ mod tests {
 
     fn request(operation: CapabilityControlOperation) -> CapabilityControlRequest {
         CapabilityControlRequest {
+            context: crate::capability_control_protocol::CapabilityControlContext {
+                provider_grant: format!("pg1_{}", "A".repeat(43)),
+            },
             schema_version: crate::capability_control_protocol::CAPABILITY_CONTROL_SCHEMA_VERSION,
             request_id: "request-1".into(),
             operation,

@@ -5590,3 +5590,33 @@ It never treats Pending as permission to execute again. A focused reopen test
 passes and proves a misbound claim is denied before completion. This is a
 storage primitive only; no production downstream reconciler or O1 effect flow
 calls it yet.
+
+**Prepared workload state and O1 grant context (2026-12-16):** Added
+`DesiredPhase::Prepared` to the local desired-state contract. A trusted
+admission mutation can persist a committed reservation with Prepared state;
+reconciliation only inspects and confirms no live owner, and never calls
+backend apply. A subsequent Running mutation must reuse the exact reservation,
+artifact, backend, and requirements; observed live/failed/lost owners block
+the transition. Two focused tests prove no apply during prepare, one apply on
+the Running transition, and fail-closed behavior with a live owner.
+
+O1 request schema is now version 2 and carries the opaque provider token at
+`context.provider_grant`, while still rejecting claims, leases, and readiness
+assertions. Debug output redacts the token and drop zeroizes it. Receipt input
+binds a SHA-256 token digest, so the durable receipt journal does not persist
+the bearer token. The control suite passes (27 tests); the schema test checks
+invalid grant shape, redaction, and token omission from receipt identity bytes.
+Verification also passes `cargo check -p ozmad --features qemu-smoke` and the
+synthetic P2 lifecycle fixture (1 test). This prepares a backend-neutral
+Prepare/Start seam but does not implement production O1 claims resolution,
+grant verification, or owner-loop composition.
+
+The focused audit found no raw grant-token persistence in the O1 receipt path:
+receipts bind the token digest, and the provider-grant journal stores token
+hashes. The remaining grant gap is at production composition: peer policy only
+binds kernel credentials to controller identity/operation, and no production
+O1 handler resolves trusted dispatch state or calls grant effect admission and
+completion. The existing runtime listener has a same-thread polling seam, but
+the effect handler must be integrated into `RuntimeHandler` and its current
+admitted workload/backend owner. The development lifecycle handler cannot be
+placed alongside it because that would introduce a second mutable owner.

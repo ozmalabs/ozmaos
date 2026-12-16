@@ -145,11 +145,15 @@ impl<'a, K: MonotonicClock, P> AdmittedWorkloadService<'a, K, P> {
         let Some(observed) = snapshot.observed(id) else {
             return "pending";
         };
+        if desired.phase == DesiredPhase::Prepared && observed.satisfies(desired) {
+            return "prepared";
+        }
         if observed.applied_revision != Some(desired.revision) {
             return "pending";
         }
         match (desired.phase, observed.phase) {
             (DesiredPhase::Running, ObservedPhase::Running) => "running",
+            (DesiredPhase::Prepared, ObservedPhase::Absent | ObservedPhase::Stopped) => "prepared",
             (DesiredPhase::Stopped, ObservedPhase::Stopped) => "stopped",
             (_, ObservedPhase::Failed) => "failed",
             (_, ObservedPhase::Lost) => "uncertain",
@@ -183,7 +187,7 @@ impl<'a, K: MonotonicClock, P> AdmittedWorkloadService<'a, K, P> {
                 .desired(&id)
                 .ok_or(BrokerFault::Unavailable)?
                 .clone();
-            if desired.phase == DesiredPhase::Running {
+            if desired.phase != DesiredPhase::Stopped {
                 let canonical = serde_json::to_vec(&(
                     "desktop_session_logout",
                     owner.as_str(),
@@ -324,6 +328,7 @@ impl<K: MonotonicClock, X, P: AdmittedWorkloadPolicy<X>> RequestHandler<X>
                         expected_store_revision: body.expected_store_revision,
                         workload_id: id.clone(),
                         backend: body.backend,
+                        phase: DesiredPhase::Running,
                         artifact_digest: body.artifact_digest,
                         requirements: trusted.requirements,
                         expected_admission_revision,
@@ -616,6 +621,7 @@ mod tests {
                 return Err(WorkloadError::Backend("simulated stop failure".into()));
             }
             let phase = match desired.phase {
+                DesiredPhase::Prepared => return Err(WorkloadError::Lost),
                 DesiredPhase::Running => ObservedPhase::Running,
                 DesiredPhase::Stopped => ObservedPhase::Stopped,
             };

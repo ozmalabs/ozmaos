@@ -9,8 +9,8 @@
 
 use crate::admission::{
     AdmissionDisposition, AdmissionError, AdmissionReceipt, LocalAdmissionController,
-    LocalAdmissionRequest, MonotonicClock, ResourceClaim, ResourceDimension,
-    StorageReservationScope,
+    LocalAdmissionRequest, LocalReservation, MonotonicClock, ReservationState, ResourceClaim,
+    ResourceDimension, StorageReservationScope,
 };
 use crate::workload::{
     BackendKind, DesiredPhase, LocalWorkloadStore, MutationDisposition, ObservedPhase,
@@ -67,6 +67,7 @@ pub struct AdmittedWorkloadSubmit {
     pub expected_store_revision: u64,
     pub workload_id: WorkloadId,
     pub backend: BackendKind,
+    pub phase: DesiredPhase,
     pub artifact_digest: String,
     pub requirements: WorkloadRequirements,
     pub expected_admission_revision: u64,
@@ -118,6 +119,7 @@ struct Intent<'a> {
     expected_store_revision: u64,
     workload_id: &'a str,
     backend: BackendKind,
+    phase: DesiredPhase,
     artifact_digest: &'a str,
     requirements: &'a WorkloadRequirements,
     lease_ttl_ms: u64,
@@ -206,6 +208,7 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
             expected_store_revision: request.expected_store_revision,
             workload_id: request.workload_id.as_str(),
             backend: request.backend,
+            phase: request.phase,
             artifact_digest: &request.artifact_digest,
             requirements: &request.requirements,
             lease_ttl_ms: request.lease_ttl_ms,
@@ -230,6 +233,7 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
         // may still be running. Allow an exact request replay; otherwise require
         // confirmed stop and release before creating another reservation.
         let mut exact_replay_reservation = None;
+        let mut prepared_transition_reservation: Option<LocalReservation> = None;
         if let Some(existing) = self.workloads.snapshot().desired(&request.workload_id) {
             if let Some(existing_id) = existing.admission_reservation_id.as_deref() {
                 let prior_digest = submit_digest(&intent_bytes, existing_id);
@@ -240,6 +244,29 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
                     == Some(prior_digest.as_str());
                 if exact_replay {
                     exact_replay_reservation = Some(existing_id.to_owned());
+                } else if existing.phase == DesiredPhase::Prepared
+                    && request.phase == DesiredPhase::Running
+                    && existing.backend == request.backend
+                    && existing.artifact_digest == request.artifact_digest
+                    && existing.requirements == request.requirements
+                    && self.workloads.snapshot().owner(&request.workload_id) == Some(&request.owner)
+                {
+                    let reservation = self
+                        .admission
+                        .snapshot()?
+                        .reservations
+                        .into_iter()
+                        .find(|reservation| reservation.reservation_id == existing_id)
+                        .ok_or(AdmissionError::ReservationNotFound)?;
+                    if reservation.caller_id != caller_id
+                        || reservation.workload_id != request.workload_id.as_str()
+                        || reservation.claims != request.claims
+                        || reservation.storage != storage_scope
+                        || reservation.state != ReservationState::Committed
+                    {
+                        return Err(AdmittedWorkloadError::ReservationMismatch);
+                    }
+                    prepared_transition_reservation = Some(reservation);
                 } else if !self.release_after_observed_stop(&request.owner, &request.workload_id)? {
                     return Err(WorkloadError::AdmissionReservationRequired.into());
                 }
@@ -265,6 +292,13 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
                 revision: reservation.revision,
                 disposition: AdmissionDisposition::Granted(reservation),
             }
+        } else if let Some(reservation) = prepared_transition_reservation.as_ref() {
+            AdmissionReceipt {
+                caller_id: caller_id.clone(),
+                request_id: reservation.request_id.clone(),
+                revision: reservation.revision,
+                disposition: AdmissionDisposition::Granted(reservation.clone()),
+            }
         } else {
             self.admission.admit(&caller_id, admission_request)?
         };
@@ -280,7 +314,8 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
         };
         if reservation.caller_id != caller_id
             || reservation.workload_id != request.workload_id.as_str()
-            || reservation.request_id != hex(&Sha256::digest(&intent_bytes))
+            || (prepared_transition_reservation.is_none()
+                && reservation.request_id != hex(&Sha256::digest(&intent_bytes)))
             || reservation.storage != storage_scope
             || exact_replay_reservation
                 .as_deref()
@@ -306,6 +341,7 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
             expected_store_revision: request.expected_store_revision,
             id: request.workload_id,
             backend: request.backend,
+            phase: request.phase,
             artifact_digest: request.artifact_digest,
             requirements: request.requirements,
             admission_reservation_id: Some(reservation.reservation_id.clone()),
@@ -390,10 +426,11 @@ fn validate_submit(request: &AdmittedWorkloadSubmit) -> Result<(), WorkloadError
         id: request.workload_id.clone(),
         revision: 1,
         backend: request.backend,
-        phase: DesiredPhase::Running,
+        phase: request.phase,
         artifact_digest: request.artifact_digest.clone(),
         requirements: request.requirements.clone(),
-        admission_reservation_id: None,
+        admission_reservation_id: (request.phase == DesiredPhase::Prepared)
+            .then(|| "pending-reservation".into()),
     }
     .validate()
 }
@@ -496,6 +533,7 @@ mod tests {
             expected_store_revision: 0,
             workload_id: WorkloadId::parse("dashboard").unwrap(),
             backend: BackendKind::NativeProcess,
+            phase: DesiredPhase::Running,
             artifact_digest: DIGEST.into(),
             requirements: WorkloadRequirements::default(),
             expected_admission_revision,
@@ -568,6 +606,185 @@ mod tests {
         controller.update_observations(0, observations()).unwrap();
     }
 
+    #[derive(Default)]
+    struct PreparedTestBackend {
+        states: BTreeMap<WorkloadId, WorkloadObserved>,
+        applies: usize,
+    }
+
+    impl WorkloadBackend for PreparedTestBackend {
+        fn capabilities(&self) -> BackendCapabilities {
+            let mut capabilities = BackendCapabilities::default();
+            capabilities.declare(
+                WorkloadCapability::TrustedArtifactVerification,
+                EnforcementLevel::Hard,
+            );
+            capabilities.declare(
+                WorkloadCapability::ProcessTreeContainment,
+                EnforcementLevel::Hard,
+            );
+            capabilities
+        }
+
+        fn inspect(&mut self, id: &WorkloadId) -> Result<WorkloadObserved, WorkloadError> {
+            Ok(self
+                .states
+                .get(id)
+                .cloned()
+                .unwrap_or_else(WorkloadObserved::absent))
+        }
+
+        fn apply(&mut self, desired: &WorkloadDesired) -> Result<(), WorkloadError> {
+            if desired.phase == DesiredPhase::Prepared {
+                return Err(WorkloadError::Lost);
+            }
+            self.applies += 1;
+            let phase = match desired.phase {
+                DesiredPhase::Prepared => return Err(WorkloadError::Lost),
+                DesiredPhase::Running => ObservedPhase::Running,
+                DesiredPhase::Stopped => ObservedPhase::Stopped,
+            };
+            self.states.insert(
+                desired.id.clone(),
+                WorkloadObserved {
+                    phase,
+                    applied_revision: Some(desired.revision),
+                    failure: None,
+                },
+            );
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn prepared_admission_does_not_apply_until_running_transition() {
+        let dir = dir("prepared-then-start");
+        let clock = Clock(Rc::new(Cell::new(10)));
+        let mut admission = open_admission(&dir.join("admission.json"), clock);
+        ready_controller(&mut admission);
+        let mut workloads = LocalWorkloadStore::open(dir.join("workload.json")).unwrap();
+        let mut backend = PreparedTestBackend::default();
+        let mut prepare = submit_request(admission.revision());
+        prepare.phase = DesiredPhase::Prepared;
+        prepare.request_id = "prepare-once".into();
+        let prepared = {
+            let mut coordinator = AdmittedWorkloadCoordinator::new(&mut admission, &mut workloads);
+            coordinator.submit(prepare.clone()).unwrap()
+        };
+        let reservation_id = prepared.reservation_id.unwrap();
+        assert_eq!(
+            workloads
+                .snapshot()
+                .desired(&prepare.workload_id)
+                .unwrap()
+                .phase,
+            DesiredPhase::Prepared
+        );
+        assert_eq!(
+            workloads
+                .snapshot()
+                .desired(&prepare.workload_id)
+                .unwrap()
+                .admission_reservation_id
+                .as_deref(),
+            Some(reservation_id.as_str())
+        );
+        crate::workload::reconcile_workload(&mut workloads, &mut backend, &prepare.workload_id)
+            .unwrap();
+        assert_eq!(backend.applies, 0);
+        assert_eq!(
+            workloads
+                .snapshot()
+                .observed(&prepare.workload_id)
+                .unwrap()
+                .phase,
+            ObservedPhase::Absent
+        );
+
+        let mut start = prepare.clone();
+        start.phase = DesiredPhase::Running;
+        start.request_id = "start-once".into();
+        start.expected_store_revision = workloads.snapshot().revision();
+        start.expected_admission_revision = admission.revision();
+        {
+            let mut coordinator = AdmittedWorkloadCoordinator::new(&mut admission, &mut workloads);
+            let started = coordinator.submit(start.clone()).unwrap();
+            assert_eq!(
+                started.reservation_id.as_deref(),
+                Some(reservation_id.as_str())
+            );
+        }
+        assert_eq!(
+            workloads
+                .snapshot()
+                .desired(&start.workload_id)
+                .unwrap()
+                .phase,
+            DesiredPhase::Running
+        );
+        crate::workload::reconcile_workload(&mut workloads, &mut backend, &start.workload_id)
+            .unwrap();
+        assert_eq!(backend.applies, 1);
+        assert_eq!(
+            workloads
+                .snapshot()
+                .observed(&start.workload_id)
+                .unwrap()
+                .phase,
+            ObservedPhase::Running
+        );
+    }
+
+    #[test]
+    fn prepared_phase_fails_closed_on_live_observation_and_cannot_start() {
+        let dir = dir("prepared-live-owner");
+        let clock = Clock(Rc::new(Cell::new(10)));
+        let mut admission = open_admission(&dir.join("admission.json"), clock);
+        ready_controller(&mut admission);
+        let mut workloads = LocalWorkloadStore::open(dir.join("workload.json")).unwrap();
+        let mut backend = PreparedTestBackend::default();
+        let mut prepare = submit_request(admission.revision());
+        prepare.phase = DesiredPhase::Prepared;
+        prepare.request_id = "prepare-live".into();
+        {
+            let mut coordinator = AdmittedWorkloadCoordinator::new(&mut admission, &mut workloads);
+            coordinator.submit(prepare.clone()).unwrap();
+        }
+        backend.states.insert(
+            prepare.workload_id.clone(),
+            WorkloadObserved {
+                phase: ObservedPhase::Running,
+                applied_revision: Some(1),
+                failure: None,
+            },
+        );
+        assert!(matches!(
+            crate::workload::reconcile_workload(&mut workloads, &mut backend, &prepare.workload_id),
+            Err(WorkloadError::Lost)
+        ));
+        assert_eq!(backend.applies, 0);
+        assert_eq!(
+            workloads
+                .snapshot()
+                .observed(&prepare.workload_id)
+                .unwrap()
+                .phase,
+            ObservedPhase::Lost
+        );
+
+        let mut start = prepare.clone();
+        start.phase = DesiredPhase::Running;
+        start.request_id = "start-live".into();
+        start.expected_store_revision = workloads.snapshot().revision();
+        start.expected_admission_revision = admission.revision();
+        let mut coordinator = AdmittedWorkloadCoordinator::new(&mut admission, &mut workloads);
+        assert!(matches!(
+            coordinator.submit(start),
+            Err(AdmittedWorkloadError::Workload(WorkloadError::Lost))
+        ));
+        assert_eq!(backend.applies, 0);
+    }
+
     #[test]
     fn commit_links_reservation_and_exact_retry_reuses_both_receipts() {
         let root = dir("retry");
@@ -625,6 +842,7 @@ mod tests {
                 expected_store_revision: 1,
                 id: WorkloadId::parse("dashboard").unwrap(),
                 backend: BackendKind::NativeProcess,
+                phase: DesiredPhase::Running,
                 artifact_digest: DIGEST.into(),
                 requirements: WorkloadRequirements::default(),
                 admission_reservation_id: None,
@@ -1030,6 +1248,7 @@ mod tests {
             expected_store_revision: request.expected_store_revision,
             workload_id: workload_id.as_str(),
             backend: request.backend,
+            phase: request.phase,
             artifact_digest: &request.artifact_digest,
             requirements: &intent_requirements,
             lease_ttl_ms: request.lease_ttl_ms,

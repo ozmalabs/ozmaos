@@ -202,6 +202,8 @@ impl BackendCapabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DesiredPhase {
+    /// Admitted and durably reserved, but not eligible for backend apply.
+    Prepared,
     Running,
     Stopped,
 }
@@ -254,6 +256,9 @@ impl WorkloadDesired {
             return Err(WorkloadError::Invalid("artifact digest"));
         }
         self.requirements.validate()?;
+        if self.phase == DesiredPhase::Prepared && self.admission_reservation_id.is_none() {
+            return Err(WorkloadError::Invalid("prepared workload reservation"));
+        }
         if self.admission_reservation_id.as_ref().is_some_and(|value| {
             value.is_empty()
                 || value.len() > 128
@@ -348,12 +353,21 @@ impl WorkloadObserved {
         Ok(())
     }
 
-    fn satisfies(&self, desired: &WorkloadDesired) -> bool {
-        self.applied_revision == Some(desired.revision)
-            && match desired.phase {
-                DesiredPhase::Running => self.phase == ObservedPhase::Running,
-                DesiredPhase::Stopped => self.phase == ObservedPhase::Stopped,
+    pub(crate) fn satisfies(&self, desired: &WorkloadDesired) -> bool {
+        match desired.phase {
+            DesiredPhase::Prepared => {
+                (self.phase == ObservedPhase::Absent && self.applied_revision.is_none())
+                    || self.phase == ObservedPhase::Stopped
             }
+            DesiredPhase::Running => {
+                self.applied_revision == Some(desired.revision)
+                    && self.phase == ObservedPhase::Running
+            }
+            DesiredPhase::Stopped => {
+                self.applied_revision == Some(desired.revision)
+                    && self.phase == ObservedPhase::Stopped
+            }
+        }
     }
 }
 
@@ -499,6 +513,7 @@ pub struct WorkloadSubmitMutation {
     pub expected_store_revision: u64,
     pub id: WorkloadId,
     pub backend: BackendKind,
+    pub phase: DesiredPhase,
     pub artifact_digest: String,
     pub requirements: WorkloadRequirements,
     pub admission_reservation_id: Option<String>,
@@ -778,6 +793,7 @@ impl LocalWorkloadStore {
             expected_store_revision,
             id,
             backend,
+            phase,
             artifact_digest,
             requirements,
             admission_reservation_id,
@@ -820,6 +836,25 @@ impl LocalWorkloadStore {
                     return Err(WorkloadError::AdmissionReservationRequired);
                 }
             }
+            if phase == DesiredPhase::Prepared
+                && (record.desired.phase != DesiredPhase::Stopped
+                    || record.observed.phase != ObservedPhase::Stopped
+                    || record.observed.applied_revision != Some(record.desired.revision))
+            {
+                return Err(WorkloadError::AdmissionReservationRequired);
+            }
+            if record.desired.phase == DesiredPhase::Prepared && phase == DesiredPhase::Running {
+                if record.observed.phase == ObservedPhase::Running
+                    || record.observed.phase == ObservedPhase::Failed
+                    || record.observed.phase == ObservedPhase::Lost
+                    || record.desired.backend != backend
+                    || record.desired.artifact_digest != artifact_digest
+                    || record.desired.requirements != requirements
+                    || record.desired.admission_reservation_id != admission_reservation_id
+                {
+                    return Err(WorkloadError::Lost);
+                }
+            }
         }
 
         let candidate_desired = WorkloadDesired {
@@ -830,7 +865,7 @@ impl LocalWorkloadStore {
                 .checked_add(1)
                 .ok_or(WorkloadError::RevisionExhausted)?,
             backend,
-            phase: DesiredPhase::Running,
+            phase,
             artifact_digest,
             requirements,
             admission_reservation_id,
@@ -1236,6 +1271,23 @@ fn reconcile_desired<B: WorkloadBackend + ?Sized>(
     backend: &mut B,
     request: WorkloadDesired,
 ) -> Result<(), WorkloadError> {
+    if request.phase == DesiredPhase::Prepared {
+        let observed = backend.inspect(&request.id)?;
+        observed.validate(request.revision)?;
+        if (observed.phase == ObservedPhase::Absent && observed.applied_revision.is_none())
+            || observed.phase == ObservedPhase::Stopped
+        {
+            store.set_observed(&request.id, observed)?;
+            return Ok(());
+        }
+        let lost = WorkloadObserved {
+            phase: ObservedPhase::Lost,
+            applied_revision: observed.applied_revision,
+            failure: Some(FailureCode::Unknown),
+        };
+        store.set_observed(&request.id, lost)?;
+        return Err(WorkloadError::Lost);
+    }
     if request.phase == DesiredPhase::Running {
         if let Err(error) = backend
             .capabilities()
@@ -1355,8 +1407,12 @@ mod tests {
                 .unwrap_or_else(WorkloadObserved::absent))
         }
         fn apply(&mut self, desired: &WorkloadDesired) -> Result<(), WorkloadError> {
+            if desired.phase == DesiredPhase::Prepared {
+                return Err(WorkloadError::Lost);
+            }
             self.applies += 1;
             let phase = match desired.phase {
+                DesiredPhase::Prepared => return Err(WorkloadError::Lost),
                 DesiredPhase::Running => ObservedPhase::Running,
                 DesiredPhase::Stopped => ObservedPhase::Stopped,
             };
@@ -1432,8 +1488,12 @@ mod tests {
             }
 
             fn apply(&mut self, desired: &WorkloadDesired) -> Result<(), WorkloadError> {
+                if desired.phase == DesiredPhase::Prepared {
+                    return Err(WorkloadError::Lost);
+                }
                 self.applied.push(desired.id.clone());
                 let phase = match desired.phase {
+                    DesiredPhase::Prepared => return Err(WorkloadError::Lost),
                     DesiredPhase::Running => ObservedPhase::Running,
                     DesiredPhase::Stopped => ObservedPhase::Stopped,
                 };
@@ -1468,6 +1528,7 @@ mod tests {
                 expected_store_revision,
                 id: id("app-worker"),
                 backend: BackendKind::NativeProcess,
+                phase: DesiredPhase::Running,
                 artifact_digest: DIGEST.into(),
                 requirements: WorkloadRequirements::default(),
                 admission_reservation_id: Some("reservation-1".into()),
@@ -1573,6 +1634,7 @@ mod tests {
                 expected_store_revision: 0,
                 id: id("svc"),
                 backend: BackendKind::NativeProcess,
+                phase: DesiredPhase::Running,
                 artifact_digest: DIGEST.into(),
                 requirements: WorkloadRequirements::default(),
                 admission_reservation_id: None,

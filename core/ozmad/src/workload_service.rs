@@ -162,6 +162,7 @@ impl<P> WorkloadService<'_, P> {
                 expected_store_revision: body.expected_store_revision,
                 id,
                 backend: body.backend,
+                phase: crate::workload::DesiredPhase::Running,
                 artifact_digest: body.artifact_digest,
                 requirements,
                 admission_reservation_id: None,

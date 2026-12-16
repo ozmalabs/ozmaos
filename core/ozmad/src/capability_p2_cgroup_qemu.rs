@@ -817,6 +817,9 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend>(
     drop_reply: bool,
 ) -> io::Result<O1TransportOutcome> {
     let request = CapabilityControlRequest {
+        context: crate::capability_control_protocol::CapabilityControlContext {
+            provider_grant: format!("pg1_{}", "A".repeat(43)),
+        },
         schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
         request_id: request_id.to_owned(),
         operation,
@@ -974,6 +977,9 @@ mod tests {
         dispatch_id: &str,
     ) -> CapabilityControlRequest {
         CapabilityControlRequest {
+            context: crate::capability_control_protocol::CapabilityControlContext {
+                provider_grant: format!("pg1_{}", "A".repeat(43)),
+            },
             schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
             request_id: request_id.into(),
             operation,
@@ -1426,6 +1432,9 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     // changed-body receipts must short-circuit before lifecycle effects.
     let pending_id = "p2-qemu-o1-pending";
     let pending_request = CapabilityControlRequest {
+        context: crate::capability_control_protocol::CapabilityControlContext {
+            provider_grant: format!("pg1_{}", "A".repeat(43)),
+        },
         schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
         request_id: pending_id.into(),
         operation: CapabilityControlOperation::Start,
@@ -1436,7 +1445,9 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     {
         let mut journal =
             O1EndpointReceiptJournal::open(&o1_receipt_path).map_err(io::Error::other)?;
-        let bytes = serde_json::to_vec(&pending_request).map_err(io::Error::other)?;
+        let bytes = pending_request
+            .receipt_identity_bytes()
+            .map_err(|_| invalid("O1 receipt identity"))?;
         let pending_scope = o1_receipt_scope_for_fields(&[
             b"controller-test",
             membership.identity.node_id.0.as_bytes(),
