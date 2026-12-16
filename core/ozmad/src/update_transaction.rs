@@ -432,6 +432,14 @@ impl UpdateTransaction {
         &mut self,
         outcome: TrialOutcomeAttestation,
     ) -> Result<u64, UpdateError> {
+        self.apply_trial_outcome_with(outcome, |transaction| transaction.persist())
+    }
+
+    fn apply_trial_outcome_with(
+        &mut self,
+        outcome: TrialOutcomeAttestation,
+        persist: impl FnOnce(&Self) -> Result<(), UpdateError>,
+    ) -> Result<u64, UpdateError> {
         let candidate = self
             .journal
             .trial
@@ -447,13 +455,16 @@ impl UpdateTransaction {
         {
             return Err(UpdateError::InvalidTrialOutcome);
         }
-        self.mutate(|journal| {
-            if outcome.decision == TrialOutcomeDecision::HealthApproved {
-                journal.active = candidate;
-            }
-            journal.trial = None;
-            journal.last_trial_outcome = Some(outcome);
-        })
+        self.mutate_with(
+            |journal| {
+                if outcome.decision == TrialOutcomeDecision::HealthApproved {
+                    journal.active = candidate;
+                }
+                journal.trial = None;
+                journal.last_trial_outcome = Some(outcome);
+            },
+            persist,
+        )
     }
 
     /// Record a signed, already-staged candidate for a trial boot.
@@ -1005,6 +1016,23 @@ mod tests {
                 |journal| journal.trial = None,
                 |transaction| persist_crash_at(transaction, &boundary),
             ),
+            "approve" | "reject" => {
+                let trial = transaction
+                    .journal
+                    .trial
+                    .clone()
+                    .expect("outcome crash fixture requires a pending trial");
+                let decision = if action == "approve" {
+                    TrialOutcomeDecision::HealthApproved
+                } else {
+                    TrialOutcomeDecision::HealthRejected
+                };
+                let outcome =
+                    signed_outcome(&transaction, &trial, "crash-cut-attempt", decision, &key);
+                transaction.apply_trial_outcome_with(outcome, |transaction| {
+                    persist_crash_at(transaction, &boundary)
+                })
+            }
             _ => panic!("unknown update crash child action: {action}"),
         };
         panic!("crash child reached normal completion: {result:?}");
@@ -1140,6 +1168,109 @@ mod tests {
                         },
                         BootCandidate::Active {
                             generation_id: "active".into(),
+                        },
+                        BootCandidate::Recovery {
+                            generation_id: "recovery".into(),
+                        },
+                    ]
+                };
+                assert_eq!(reopened.development_candidate_order(), expected_order);
+                drop(reopened);
+
+                let leftovers: Vec<_> = fs::read_dir(&dir)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.ends_with(".tmp"))
+                    .collect();
+                assert!(leftovers.is_empty(), "{action}/{boundary}: {leftovers:?}");
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn subprocess_signed_trial_outcome_cuts_reopen_old_or_atomic_resolution() {
+        use std::process::Command;
+
+        for action in ["approve", "reject"] {
+            for (boundary, published) in [
+                ("TempWrite", false),
+                ("TempSync", false),
+                ("Rename", true),
+                ("ParentSync", true),
+            ] {
+                let label = format!("signed-outcome-{action}-{boundary}");
+                let (path, dir, key) = setup(&label);
+                let active = intent(&dir, "active", b"active", &key);
+                let recovery = intent(&dir, "recovery", b"recovery", &key);
+                let candidate = intent(&dir, "candidate", b"candidate", &key);
+                let owner = unsafe { libc::geteuid() };
+                let pinned_key = key.verifying_key().to_bytes();
+                let mut transaction =
+                    initialize(&path, owner, pinned_key, active, recovery).unwrap();
+                transaction.begin_trial(candidate).unwrap();
+                drop(transaction);
+
+                let status = Command::new(std::env::current_exe().unwrap())
+                    .arg("--exact")
+                    .arg("update_transaction::tests::update_transaction_crash_child")
+                    .env(UPDATE_CRASH_CHILD_DIR, &dir)
+                    .env(UPDATE_CRASH_CHILD_BOUNDARY, boundary)
+                    .env(UPDATE_CRASH_CHILD_ACTION, action)
+                    .status()
+                    .unwrap();
+                assert_eq!(status.code(), Some(77), "{action}/{boundary}: {status}");
+
+                let reopened = open(&path, owner, pinned_key).unwrap();
+                assert_eq!(
+                    reopened.revision(),
+                    if published { 3 } else { 2 },
+                    "{action}/{boundary}"
+                );
+                let outcome = reopened.last_trial_outcome();
+                if published {
+                    let outcome = outcome.expect("published outcome must survive reopen");
+                    assert_eq!(outcome.generation_id, "candidate");
+                    assert_eq!(outcome.based_on_revision, 2);
+                    assert_eq!(outcome.boot_attempt_id, "crash-cut-attempt");
+                    assert_eq!(
+                        outcome.decision,
+                        if action == "approve" {
+                            TrialOutcomeDecision::HealthApproved
+                        } else {
+                            TrialOutcomeDecision::HealthRejected
+                        }
+                    );
+                } else {
+                    assert!(outcome.is_none(), "{action}/{boundary}");
+                }
+
+                let approved = published && action == "approve";
+                assert_eq!(
+                    reopened.active_generation(),
+                    if approved { "candidate" } else { "active" }
+                );
+                assert_eq!(
+                    reopened.trial_generation(),
+                    (!published).then_some("candidate")
+                );
+                let expected_order = if !published {
+                    vec![
+                        BootCandidate::Trial {
+                            generation_id: "candidate".into(),
+                        },
+                        BootCandidate::Active {
+                            generation_id: "active".into(),
+                        },
+                        BootCandidate::Recovery {
+                            generation_id: "recovery".into(),
+                        },
+                    ]
+                } else {
+                    vec![
+                        BootCandidate::Active {
+                            generation_id: if approved { "candidate" } else { "active" }.into(),
                         },
                         BootCandidate::Recovery {
                             generation_id: "recovery".into(),

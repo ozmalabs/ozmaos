@@ -7120,7 +7120,10 @@ temporary files. The focused update-transaction suite passed all 18 tests, inclu
 A post-rename parent-sync error now marks that `UpdateTransaction` handle
 uncertain and rejects every subsequent mutation until the caller drops and
 reopens it. The focused test confirms the reopened revision can then be
-inspected and explicitly resolved. This is local process-crash development
-evidence. It does not establish physical power-loss behavior, production boot
+inspected and explicitly resolved. A second subprocess cut matrix now runs
+signed approval and rejection through `apply_trial_outcome` at all four
+publication boundaries. Before rename the old pending trial remains with no
+recorded outcome; after rename the verified outcome and matching active/trial
+transition reopen atomically. This is local process-crash development evidence. It does not establish physical power-loss behavior, production boot
 authority, or full 3A qualification; kernel, signer, and health inputs remain
 provisional or synthetic and qualification remains `none`.
