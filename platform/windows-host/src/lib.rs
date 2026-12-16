@@ -8768,6 +8768,7 @@ mod sqlite_private_settings_tests {
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_shutdown = shutdown.clone();
         let (connected_tx, connected_rx) = mpsc::sync_channel(1);
+        let (prefix_shutdown_tx, prefix_shutdown_rx) = mpsc::sync_channel(1);
         let server_pipe_name = pipe_name.clone();
         let server = thread::spawn(move || {
             let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
@@ -8800,6 +8801,8 @@ mod sqlite_private_settings_tests {
                 |stage| {
                     if stage == "client-connected" {
                         let _ = connected_tx.try_send(());
+                    } else if stage == "shutdown-during-client-prefix" {
+                        let _ = prefix_shutdown_tx.try_send(());
                     }
                 },
             )
@@ -8812,13 +8815,19 @@ mod sqlite_private_settings_tests {
             .expect("server must accept the stalled client");
         let stop_started = Instant::now();
         shutdown.store(true, std::sync::atomic::Ordering::Release);
-        assert_eq!(server.join().unwrap(), 0);
+        assert!(
+            prefix_shutdown_rx
+                .recv_timeout(Duration::from_secs(2))
+                .is_ok(),
+            "idle frame prefix did not observe shutdown promptly"
+        );
         assert!(
             stop_started.elapsed() < Duration::from_secs(2),
             "idle frame prefix delayed listener shutdown: {:?}",
             stop_started.elapsed()
         );
         drop(stalled_client);
+        assert_eq!(server.join().unwrap(), 0);
     }
 
     #[test]

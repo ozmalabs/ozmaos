@@ -2308,3 +2308,13 @@ client. The code now clones the server pipe name;
 `cargo check -p ozmaos-windows-host --tests --target x86_64-pc-windows-gnu`
 passes. The next hosted revision will compile and execute the regression case
 and rerun SCM.
+
+Hosted run `49706118844` on `eb9a3e8` compiled the Windows regression test and
+ran the native host suite; the new test failed because it measured total server
+thread teardown while its client pipe remained open (4.22 seconds). The test
+now times delivery of the `shutdown-during-client-prefix` observer event, then
+closes the client before joining the server. Its Windows test target compiles
+locally with `cargo check -p ozmaos-windows-host --tests --target
+x86_64-pc-windows-gnu`; the corrected native run is pending. The SCM report is
+still not evidence from this run because the host suite failed before SCM
+lifecycle execution.
