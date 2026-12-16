@@ -2211,3 +2211,61 @@ The Core QEMU job and all other completed jobs passed; the native macOS job was
 canceled, so the overall workflow conclusion is failure because that job did
 not complete. This is not a Core QEMU or Windows SCM failure. Keep 2C
 `in_progress` and qualification `none`.
+
+### Ozma reconciliation checkpoint (2026-12-16)
+
+The joint A4 field-map review is complete at candidate level against
+`/applications/data/projects/ozma-wt/sdk-a44/spec/prose/core/controller-capability.md`
+("Pending joint review"). ABI 1.1 carries principal and session references
+as qualified `{mesh,id}` identities and carries `context.provider_grant` with
+qualified provider selectors and opaque `pg1_` tokens. No unqualified identity
+fallback or old-contract compatibility is required: this contract has not been
+deployed. Controller route authorization and provider grant validation remain
+independent checks. The OS O1 schema-v2 envelope already has the matching
+qualified provider-grant shape, validates unique provider selectors, redacts
+and zeroizes tokens, and binds provider identities plus token digests into
+receipts. Candidate contract/vector review and consumer adoption remain open;
+historical SDK pins `549db9b` and `cb78be1` are unchanged.
+
+A6 remains aligned at the boundary: the SDK suite at `92d81b1` defines six
+separate signing domains and maps ozmad's `ml-dsa-65-v1` spelling and suite
+bytes explicitly. This does not transfer trust between publisher and
+controller-capability domains. Enrollment, membership, revocation, status and
+peer-wire formats remain outside that signing review.
+
+A4 pilot dispatch-to-workload coverage is partial. O1 can carry a trusted
+`dispatch` target and `provider_grant`; prepared admission prevents backend
+apply before Start, and the local synthetic P2 fixture covers Prepare/Start,
+readiness, interrupted reply, restart/reconcile, revoke, stop and cleanup. The
+production listener does not yet forward O1 into `RuntimeHandler`'s existing
+admitted workload owner, nor resolve trusted dispatch and provider claims into
+the effect admission/completion path. The `MeshWorkloadService` development
+path has a separate workload store and is not safe to compose as a second
+mutable owner. O1 implementation is owned here; its backend should implement
+the `WorkloadBackend` contract (`capabilities`, `inspect`, `apply`,
+`prepare_launch`) in `core/ozmad/src/workload.rs`, with ozmad retaining spawn,
+restart, containment, adoption and launch delivery. The controller should
+retain observation and host fence-generation/readmit hooks only.
+
+Lease records are not yet reusable end-to-end for A4 dispatch. Ozmad has a
+`ResourceLease` with fencing token, durable lease journal/coordinator, and a
+worker channel binding SDK lease identity separately from resource lease
+identity. The local `NativeProcessLeaseBackend` currently maps the resource
+lease ID directly to `WorkloadId`, while P2 fixtures deliberately distinguish
+`resource_lease_id` and `sdk_lease_id`. A4.4 lease delivery, exclusive-lease
+epoch delivery and hot-swap hand-off therefore remain open at the OS boundary;
+future adapter work must preserve both identities and carry epoch through
+launch/adoption without granting worker-side authority from the SDK identifier.
+
+Hosted Rust Core run `49702280857` (commit `5f8f7fc`) passed local conformance,
+the QEMU Core boot, appliance and Edge scaffolds, generic and ozmad-managed
+guest lifecycle, and the complete signed-app StatusRead matrix. Native Windows SCM
+lifecycle/report validation failed in `file_entry_cursor_authorization_matrix` while waiting for
+`wait_before_restore_file_entry_read_grant`: the service remained `Running`
+(PID 9608) for 30 seconds after Stop, with no SCM error code. The SCM report
+SHA-256 is `ce7acd1dd260f7f48ba2a9dbde3b045b0a27e0d1c7314f8183505c3e3a5b4835`;
+cleanup passed and the event artifact is an empty JSON array. The strict SCM
+validator correctly rejects this partial report because later required cases
+were not reached. This is a recurrence of an intermittent stop timeout, not
+a passing SCM result. The Core job remained in progress at checkpoint time; the signed-app matrix
+completed successfully. Keep 2C in progress and qualification none.
