@@ -6686,3 +6686,15 @@ checks also reported access denial at `C:\` and `C:\Program Files`. No SCM
 report was produced. This is a broad host-suite failure with cause unresolved,
 not a clean native suite and not evidence of a regression in the new cleanup
 path. Current-main workflow `49801116990` is the clean rerun; keep 2C open.
+
+### Default-feature O1 proof test build repair (2026-12-17)
+
+Commit `4b4a8e8` exposes the reconnect proof/receipt test seam under `cfg(test)`
+while leaving the reconnect operation exercised only by the `qemu-smoke` selector.
+This fixes the default library-test compile failure. On main `1fe0e88`,
+`cargo test -p ozmad --lib -- --test-threads=1` passed all 748 tests. The serial
+run avoids temporary-file exhaustion observed during concurrent runs; the test
+suite itself retains the normal short, sticky `/tmp` ancestry required by its
+Unix socket and trusted-path checks. Focused `qemu-smoke` reconnect proof and
+receipt selectors also passed. These remain unit/selector evidence and do not
+establish actual restart adoption or joined P2.
