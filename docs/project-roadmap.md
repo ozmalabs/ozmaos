@@ -6578,3 +6578,32 @@ adoption remain open; joined P2 requires fresh reconnect proof and a durable
 adoption receipt across an actual Ozmad restart. The unpublished wire and journal
 contracts may evolve without legacy compatibility; SDK pins `549db9b` and
 `cb78be1` remain historical evidence only.
+
+### A4.4 field-map review against the SDK candidate (2026-12-16)
+
+Reviewed SDK worktree `/applications/data/projects/ozma-wt/sdk-a44` at
+`89695df0d424e789a0c9102e47dbb2f21b52afb0` (`controller-migration/a44-contract`),
+including its ABI 1.1 identity schema and pending joint-review grant prose.
+The greenfield contract is internally coherent for the cross-boundary fields:
+qualified `{mesh,id}` principal/session values, versioned `context.provider_grant`
+with unique provider selectors and opaque `pg1_` tokens, independent controller
+route authorization and provider effect authorization, stable event delivery
+identity, canonical operation/object binding, and provider-side durable effect
+receipts keyed by target generation and stable `effect_id`. OzmaOS's existing
+`QualifiedRef`, provider grant context parser, token-hash journal, manifest and
+route admission seam, and durable effect admission records cover useful local
+pieces. This review accepts no SDK pin movement and requires no legacy fallback.
+
+The cross-tree field map is not yet end-to-end. OzmaOS does not install the
+candidate HTTP/RPC/event context decoder into production effect ingress, nor an
+authenticated controller-to-provider issuer/allowlist, trusted provider policy
+freshness/revision source, or serialized policy revocation path. `CapabilityDispatchRecord`
+keeps principal/session as qualified references but does not yet preserve the
+SDK principal `kind` everywhere. The authenticated `on_behalf_of` identity and
+request/generation binding, core event `request_id == delivery_id` validation,
+and SDK canonical `effect_id` continuity need explicit mapping tests at the
+consumer boundary. Pending effects are durably retained but downstream
+idempotency/reconciliation is not implemented. Therefore the candidate review
+is positive on the proposed wire semantics and incomplete on the OzmaOS
+consumer proof; provider effects remain fail-closed in production. The separate
+O1 `ozc1_` control authority and A6 signing domains remain independent.
