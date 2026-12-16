@@ -5386,3 +5386,17 @@ each configuration. Normal service configs reject the diagnostic fields; the
 Windows GNU checks with and without the feature, Wine config tests, and the
 strict report validator (88 tests) pass. Native SCM execution is pending a
 hosted Windows run; this does not close the broader 2C matrix or qualification.
+
+Hosted run `49675945843` on `6f262b4` reached the signed file-entry grant
+revocation and restore sequence, then failed at
+`wait_before_restore_file_entry_read_grant`: the stop command returned
+success, but SCM did not report Stopped within 30 seconds. Strict validation
+then correctly rejected the report because seven later cases were not
+reached. The report SHA-256 is
+`5abc640e50f8d954f37df1b87ef92b9b89fc6d85f42443a991bf225bdfd771b4`; cleanup
+later succeeded, but the artifact has no last-state or service trace, so the
+cause remains unknown. Diagnostic capture now records the last SCM status or
+query error, workload startup/shutdown trace, and recent SCM System events in
+the hosted artifact. The Windows GNU test binary compiles without warnings;
+the diagnostic change still needs a native Windows rerun before attributing
+the cause or accepting the SCM gate.

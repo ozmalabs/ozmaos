@@ -2388,7 +2388,13 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         }
         run_service_cli_at_stage(fixture, "stop", "stop_before_restore_file_entry_read_grant")?;
         wait_stopped(&fixture.service_name, Duration::from_secs(30)).map_err(|error| {
-            format!("SCM substage wait_before_restore_file_entry_read_grant: {error}")
+            let startup_trace = read_trace_tail(fixture.root.join("state/workload.startup-trace"));
+            let status = query_status(&fixture.service_name)
+                .map(|status| format!("{status:?}"))
+                .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
+            format!(
+                "SCM substage wait_before_restore_file_entry_read_grant: {error}; final SCM status: {status}; service startup/shutdown trace: {startup_trace}"
+            )
         })?;
         fs::write(&catalog_path, &original_catalog).map_err(|error| {
             format!("restore original signed catalog after revocation: {error}")
@@ -5493,15 +5499,24 @@ fn wait_running(name: &OsStr, previous_pid: Option<u32>, timeout: Duration) -> R
 
 fn wait_stopped(name: &OsStr, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    loop {
-        if query_status(name).is_ok_and(|status| status.current_state == ServiceState::Stopped) {
-            return Ok(());
-        }
+    let last_observation = loop {
+        let observation = match query_status(name) {
+            Ok(status) => {
+                if status.current_state == ServiceState::Stopped {
+                    return Ok(());
+                }
+                format!("{status:?}")
+            }
+            Err(error) => format!("query failed: {error}"),
+        };
         if Instant::now() >= deadline {
-            return Err("service did not reach Stopped state".into());
+            break observation;
         }
         thread::sleep(Duration::from_millis(200));
-    }
+    };
+    Err(format!(
+        "service did not reach Stopped state within {timeout:?}; last SCM observation: {last_observation}"
+    ))
 }
 
 fn query_status(name: &OsStr) -> windows_service::Result<windows_service::service::ServiceStatus> {
