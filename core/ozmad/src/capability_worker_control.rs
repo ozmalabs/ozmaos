@@ -214,6 +214,86 @@ impl CapabilityWorkerControl {
         self.dispatches.recovery_entries()
     }
 
+    /// QEMU/development owner path for recovering one persisted worker.
+    /// Identity comes from the durable dispatch record, current authority from
+    /// the trusted policy context, and backend ownership is transferred only
+    /// after current lease readmission and a durable reconnect receipt.
+    #[cfg(feature = "qemu-smoke")]
+    pub fn adopt_reconnected_worker<B: LocalLeaseBackend>(
+        &mut self,
+        service: &mut MeshWorkloadService<'_>,
+        backend: &mut B,
+        authority: &VerifiedWorkloadAuthority<'_>,
+        proof: &crate::capability_worker_channel::AuthenticatedWorkerReconnect,
+    ) -> Result<String, CapabilityWorkerControlError> {
+        let binding = &proof.binding;
+        let record = self
+            .dispatches
+            .get(&binding.dispatch_id)
+            .cloned()
+            .ok_or(CapabilityWorkerControlError::UnknownDispatch)?;
+        let lifecycle = self
+            .dispatches
+            .lifecycle(&binding.dispatch_id)
+            .cloned()
+            .ok_or(CapabilityWorkerControlError::UnknownDispatch)?;
+        if !self.dispatches.recovery_required(&binding.dispatch_id) {
+            return Err(CapabilityWorkerControlError::RecoveryRequired);
+        }
+        let generation = match lifecycle.phase {
+            DispatchPhase::StartIntent {
+                generation,
+                resource_lease_id,
+                resource_fencing_epoch,
+            } if resource_lease_id == record.ozma_resource_lease_id
+                && resource_fencing_epoch == record.ozma_resource_fencing_epoch =>
+            {
+                generation
+            }
+            DispatchPhase::Uncertain {
+                resource_fencing_epoch,
+            } if resource_fencing_epoch == record.ozma_resource_fencing_epoch => binding.generation,
+            _ => return Err(CapabilityWorkerControlError::RecoveryRequired),
+        };
+        let expected_binding = CapabilityLaunchBinding {
+            dispatch_id: record.dispatch_id.clone(),
+            generation,
+            workload_id: record.ozma_workload_id.clone(),
+            manifest_digest: record.manifest_digest.clone(),
+            sdk_leases: record.sdk_leases.clone(),
+            resource_lease_id: record.ozma_resource_lease_id.clone(),
+            resource_fencing_epoch: record.ozma_resource_fencing_epoch,
+        };
+        if binding != &expected_binding {
+            return Err(CapabilityWorkerControlError::RecoveryRequired);
+        }
+        expected_binding
+            .validate()
+            .map_err(|_| CapabilityWorkerControlError::RecoveryRequired)?;
+        let workload_id = crate::workload::WorkloadId::parse(record.ozma_workload_id.clone())
+            .map_err(|_| CapabilityWorkerControlError::RecoveryRequired)?;
+        let adoption_binding = crate::native_process::AdoptionBinding {
+            dispatch_id: record.dispatch_id,
+            generation,
+            fencing_epoch: expected_binding.resource_fencing_epoch,
+        };
+        if !backend.recovery_binding_matches(&workload_id, &adoption_binding) {
+            return Err(CapabilityWorkerControlError::RecoveryRequired);
+        }
+        let readmission = service.readmit_existing_worker(
+            authority.credential,
+            authority.trusted,
+            expected_binding,
+            &workload_id,
+            &authority.trusted.workload_digest,
+            adoption_binding.fencing_epoch,
+            authority.time,
+        )?;
+        backend
+            .activate_recovery_adoption(&workload_id, proof, &readmission)
+            .map_err(|_| CapabilityWorkerControlError::RecoveryRequired)
+    }
+
     pub fn lifecycle(&self, dispatch_id: &str) -> Option<&DispatchLifecycle> {
         self.dispatches.lifecycle(dispatch_id)
     }

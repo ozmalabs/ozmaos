@@ -27,6 +27,13 @@ use crate::mesh_local_admission::{
 use crate::workload::WorkloadId;
 use serde_json::json;
 
+#[cfg(feature = "qemu-smoke")]
+use std::collections::BTreeMap;
+#[cfg(feature = "qemu-smoke")]
+use std::os::fd::AsRawFd;
+#[cfg(feature = "qemu-smoke")]
+use std::sync::{Arc, Mutex};
+
 /// Values produced by a trusted O1 authorizer after it resolves a specific
 /// operation and dispatch. The payload itself contributes only selectors.
 #[derive(Debug, Clone)]
@@ -144,6 +151,245 @@ pub struct CapabilityLifecycleHandler<'a, 'workloads, B> {
     service: &'a mut MeshWorkloadService<'workloads>,
     backend: &'a mut B,
     launch_registry: &'a mut CapabilityLaunchRegistry,
+}
+
+#[cfg(feature = "qemu-smoke")]
+#[derive(Clone)]
+struct ReconnectAuthorityInput {
+    controller_id: String,
+    credential: SignedMembershipCredential,
+    trusted: TrustedMeshLeaseContext,
+    time: LocalAdmissionTime,
+}
+
+#[cfg(feature = "qemu-smoke")]
+struct ReconnectOwnerState {
+    control: CapabilityWorkerControl,
+    service: MeshWorkloadService<'static>,
+    authority: BTreeMap<String, ReconnectAuthorityInput>,
+}
+
+/// QEMU/development owner that joins held native candidates to the current
+/// dispatch journal, signed membership and ResourceLease journal. It is not
+/// installed by production main; without this explicit owner the worker
+/// listener denies reconnect frames.
+#[cfg(feature = "qemu-smoke")]
+pub struct QemuCapabilityWorkerReconnectOwner {
+    state: Mutex<ReconnectOwnerState>,
+    backend: Arc<Mutex<crate::native_process::NativeProcessBackend>>,
+}
+
+#[cfg(feature = "qemu-smoke")]
+impl QemuCapabilityWorkerReconnectOwner {
+    pub fn new(
+        control: CapabilityWorkerControl,
+        service: MeshWorkloadService<'static>,
+        backend: Arc<Mutex<crate::native_process::NativeProcessBackend>>,
+    ) -> Self {
+        Self {
+            state: Mutex::new(ReconnectOwnerState {
+                control,
+                service,
+                authority: BTreeMap::new(),
+            }),
+            backend,
+        }
+    }
+
+    /// Install current authority from the serialized O1 policy owner. The
+    /// worker never supplies controller identity, principal/session scope or
+    /// provider lease context in its reconnect frame.
+    pub fn set_current_authority(
+        &self,
+        authorized: &AuthorizedCapabilityLifecycle,
+    ) -> Result<(), BrokerFault> {
+        if authorized.operation != CapabilityControlOperation::Reconcile
+            || self
+                .state
+                .lock()
+                .map_err(|_| BrokerFault::BackendUnavailable)?
+                .control
+                .dispatch_controller_id(&authorized.dispatch_id)
+                .is_none_or(|controller_id| controller_id != authorized.controller_id)
+        {
+            return Err(BrokerFault::Denied);
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| BrokerFault::BackendUnavailable)?;
+        state.authority.insert(
+            authorized.dispatch_id.clone(),
+            ReconnectAuthorityInput {
+                controller_id: authorized.controller_id.clone(),
+                credential: authorized.credential.clone(),
+                trusted: authorized.trusted.clone(),
+                time: authorized.time,
+            },
+        );
+        Ok(())
+    }
+}
+
+#[cfg(feature = "qemu-smoke")]
+impl crate::capability_worker_channel::CapabilityWorkerReconnectAdoption
+    for QemuCapabilityWorkerReconnectOwner
+{
+    fn authenticate_and_adopt(
+        &self,
+        stream: &mut std::os::unix::net::UnixStream,
+        reconnect_handle: &str,
+        registry: &Arc<Mutex<CapabilityLaunchRegistry>>,
+        policy: &mut dyn crate::capability_launch::CapabilityWorkerPeerPolicy,
+        owner_timeout: std::time::Duration,
+    ) -> std::io::Result<crate::capability_launch::CapabilityWorkerSession> {
+        let owner_deadline = std::time::Instant::now()
+            .checked_add(owner_timeout)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "timeout is too large")
+            })?;
+        let check_budget = || {
+            if std::time::Instant::now() >= owner_deadline {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "reconnect owner timed out",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        if owner_timeout.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "timeout must be positive",
+            ));
+        }
+        let peer = crate::broker::peer_credentials(stream.as_raw_fd())?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| std::io::Error::other("reconnect owner lock poisoned"))?;
+        let (workload_id, adoption_binding, reconnect_digest) = self
+            .backend
+            .lock()
+            .map_err(|_| std::io::Error::other("native backend lock poisoned"))?
+            .recovery_candidate_for_peer(peer.pid)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "reconnect candidate unavailable",
+                )
+            })?;
+        let entry = state
+            .control
+            .recovery_entries()
+            .into_iter()
+            .find(|entry| {
+                entry.recovery_required
+                    && entry.record.dispatch_id == adoption_binding.dispatch_id
+                    && entry.record.ozma_workload_id == workload_id.as_str()
+                    && entry.record.ozma_resource_fencing_epoch == adoption_binding.fencing_epoch
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "dispatch recovery context unavailable",
+                )
+            })?;
+        let authority = state
+            .authority
+            .get(&entry.record.dispatch_id)
+            .cloned()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "current controller authority unavailable",
+                )
+            })?;
+        if authority.controller_id != entry.record.controller_id
+            || authority.trusted.workload_digest.is_empty()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "current controller authority denied",
+            ));
+        }
+        let binding = crate::capability_launch::CapabilityLaunchBinding {
+            dispatch_id: entry.record.dispatch_id.clone(),
+            generation: adoption_binding.generation,
+            workload_id: entry.record.ozma_workload_id.clone(),
+            manifest_digest: entry.record.manifest_digest.clone(),
+            sdk_leases: entry.record.sdk_leases.clone(),
+            resource_lease_id: entry.record.ozma_resource_lease_id.clone(),
+            resource_fencing_epoch: entry.record.ozma_resource_fencing_epoch,
+        };
+        let proof = crate::capability_worker_channel::authenticate_reconnect(
+            stream,
+            &binding,
+            &reconnect_digest,
+            reconnect_handle,
+            policy,
+        )?;
+        check_budget()?;
+        let session = registry
+            .lock()
+            .map_err(|_| std::io::Error::other("worker registry lock poisoned"))?
+            .open_reconnected_session(binding, peer)
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "reconnect session unavailable",
+                )
+            })?;
+        let mut backend = match self.backend.lock() {
+            Ok(backend) => backend,
+            Err(_) => {
+                registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .close_session(&session);
+                return Err(std::io::Error::other("native backend lock poisoned"));
+            }
+        };
+        let mut lease_backend =
+            crate::local_lease_coordinator::NativeProcessLeaseBackend::new(&mut backend);
+        let authority_ref = VerifiedWorkloadAuthority {
+            credential: &authority.credential,
+            trusted: &authority.trusted,
+            time: authority.time,
+        };
+        if let Err(error) = check_budget() {
+            registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close_session(&session);
+            return Err(error);
+        }
+        let ReconnectOwnerState {
+            control, service, ..
+        } = &mut *state;
+        if control
+            .adopt_reconnected_worker(service, &mut lease_backend, &authority_ref, &proof)
+            .is_err()
+        {
+            registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close_session(&session);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "reconnect adoption denied",
+            ));
+        }
+        if let Err(error) = check_budget() {
+            registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close_session(&session);
+            return Err(error);
+        }
+        Ok(session)
+    }
 }
 
 impl<'a, 'workloads, B: LocalLeaseBackend> CapabilityLifecycleHandler<'a, 'workloads, B> {

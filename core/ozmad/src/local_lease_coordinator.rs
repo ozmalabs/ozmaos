@@ -46,6 +46,30 @@ pub trait LocalLeaseBackend {
         Ok(())
     }
 
+    /// Confirm that the backend still holds the exact recovered process
+    /// candidate bound to this dispatch generation and resource fencing epoch.
+    /// Backends without restart-adoption support deny by default.
+    fn recovery_binding_matches(
+        &self,
+        _id: &WorkloadId,
+        _binding: &crate::native_process::AdoptionBinding,
+    ) -> bool {
+        false
+    }
+
+    /// Commit the authenticated adoption receipt and transfer backend
+    /// ownership using the already revalidated current resource lease.
+    /// Backends without restart-adoption support deny by default.
+    #[cfg(feature = "qemu-smoke")]
+    fn activate_recovery_adoption(
+        &mut self,
+        _id: &WorkloadId,
+        _proof: &crate::capability_worker_channel::AuthenticatedWorkerReconnect,
+        _readmission: &crate::mesh_local_admission::ResourceLeaseReadmissionProof,
+    ) -> Result<String, String> {
+        Err("backend does not support worker restart adoption".into())
+    }
+
     /// Must be idempotent for the same durable lease ID and token. An error is
     /// ambiguous: the start may have taken effect, so its reservation remains.
     fn start(&mut self, lease: &ResourceLease) -> Result<(), String>;
@@ -126,6 +150,33 @@ impl LocalLeaseBackend for NativeProcessLeaseBackend<'_> {
             fencing_epoch,
         )
         .map_err(|error| error.to_string())
+    }
+
+    fn recovery_binding_matches(
+        &self,
+        id: &WorkloadId,
+        binding: &crate::native_process::AdoptionBinding,
+    ) -> bool {
+        self.backend
+            .recovery_binding_matches(id, binding)
+            .unwrap_or(false)
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    fn activate_recovery_adoption(
+        &mut self,
+        id: &WorkloadId,
+        proof: &crate::capability_worker_channel::AuthenticatedWorkerReconnect,
+        readmission: &crate::mesh_local_admission::ResourceLeaseReadmissionProof,
+    ) -> Result<String, String> {
+        let receipt = self
+            .backend
+            .commit_recovery_adoption_receipt(id, proof)
+            .map_err(|error| error.to_string())?;
+        self.backend
+            .activate_recovery_adoption(id, &receipt, readmission)
+            .map_err(|error| error.to_string())?;
+        Ok(receipt)
     }
 
     fn start(&mut self, lease: &ResourceLease) -> Result<(), String> {

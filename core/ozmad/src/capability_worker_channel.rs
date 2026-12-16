@@ -25,7 +25,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 5;
+pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 6;
+/// Local owner work may include fsync-backed lease readmission and receipt
+/// publication; it has its own bound after the client frame is received.
+pub const CAPABILITY_WORKER_RECONNECT_OWNER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Acceptance delivery gets a fresh short deadline after the owner returns.
+pub const CAPABILITY_WORKER_ACCEPT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HANDSHAKE_FRAME_BYTES: usize = 4096;
 
 /// Proof produced only after the reconnect token and kernel socket peer have
@@ -48,13 +53,13 @@ pub fn authenticate_reconnect(
     binding: &CapabilityLaunchBinding,
     expected_digest: &str,
     reconnect_handle: &str,
-    policy: &mut impl CapabilityWorkerPeerPolicy,
+    policy: &mut (impl CapabilityWorkerPeerPolicy + ?Sized),
 ) -> io::Result<AuthenticatedWorkerReconnect> {
     binding
         .validate()
         .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "reconnect binding denied"))?;
     let peer = broker::peer_credentials(stream.as_raw_fd())?;
-    if peer.pid == 0 || !policy.authorize_peer(peer, binding) {
+    if peer.pid == 0 || !policy.authorize_reconnect_peer(peer, binding) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "reconnect peer denied",
@@ -305,6 +310,24 @@ impl CapabilityWorkerPeerPolicy for NativeProcessWorkerPeerPolicy {
             .is_live_direct_worker(&workload_id, peer.pid)
             .unwrap_or(false)
     }
+
+    fn authorize_reconnect_peer(
+        &mut self,
+        peer: PeerCredentials,
+        binding: &CapabilityLaunchBinding,
+    ) -> bool {
+        let Ok(workload_id) = crate::workload::WorkloadId::parse(binding.workload_id.clone())
+        else {
+            return false;
+        };
+        let Ok(mut backend) = self.backend.lock() else {
+            return false;
+        };
+        backend
+            .is_live_direct_worker(&workload_id, peer.pid)
+            .unwrap_or(false)
+            || backend.is_recovery_candidate_direct_worker(&workload_id, peer.pid, binding)
+    }
 }
 
 /// Closes the registry session on every worker-task exit, including unwind.
@@ -369,7 +392,10 @@ impl<'de> Deserialize<'de> for SecretLaunchHandle {
 #[serde(deny_unknown_fields)]
 struct CapabilityWorkerHello {
     schema_version: u16,
-    launch_handle: SecretLaunchHandle,
+    #[serde(default)]
+    launch_handle: Option<SecretLaunchHandle>,
+    #[serde(default)]
+    reconnect_handle: Option<SecretLaunchHandle>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -379,6 +405,25 @@ pub struct CapabilityWorkerHelloResponse {
     pub accepted: bool,
     /// Trusted launch context returned only after peer and handle checks.
     pub binding: Option<CapabilityLaunchBinding>,
+}
+
+/// Trusted O1 owner hook for reconnecting a worker after an Ozmad restart.
+/// Implementations must resolve the exact held candidate and current dispatch
+/// from durable trusted state, authenticate its reconnect secret and kernel
+/// peer, revalidate the current resource lease, commit the adoption receipt,
+/// transfer backend ownership, and establish the revocable worker session.
+/// Returning success means every stage completed for this same stream and
+/// binding. No implementation is installed in the development endpoint yet.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub trait CapabilityWorkerReconnectAdoption: Send + Sync {
+    fn authenticate_and_adopt(
+        &self,
+        stream: &mut UnixStream,
+        reconnect_handle: &str,
+        registry: &Arc<Mutex<CapabilityLaunchRegistry>>,
+        policy: &mut dyn CapabilityWorkerPeerPolicy,
+        owner_timeout: Duration,
+    ) -> io::Result<CapabilityWorkerSession>;
 }
 
 /// Authenticate one already accepted worker stream. A rejected hello receives
@@ -402,10 +447,13 @@ pub fn serve_worker_hello<P: CapabilityWorkerPeerPolicy>(
     let peer = broker::peer_credentials(stream.as_raw_fd())?;
     let hello: CapabilityWorkerHello =
         broker::read_sensitive_json_frame_until(stream, deadline, MAX_HANDSHAKE_FRAME_BYTES - 4)?;
-    let session = if hello.schema_version == CAPABILITY_WORKER_HANDSHAKE_VERSION {
-        registry
-            .authenticate(hello.launch_handle.as_str(), peer, policy)
-            .ok()
+    let session = if hello.schema_version == CAPABILITY_WORKER_HANDSHAKE_VERSION
+        && hello.reconnect_handle.is_none()
+    {
+        hello
+            .launch_handle
+            .as_ref()
+            .and_then(|handle| registry.authenticate(handle.as_str(), peer, policy).ok())
     } else {
         None
     };
@@ -415,8 +463,15 @@ pub fn serve_worker_hello<P: CapabilityWorkerPeerPolicy>(
         accepted,
         binding: session.as_ref().map(|session| session.binding().clone()),
     };
-    let write_result =
-        broker::write_json_frame_until(stream, &response, deadline, MAX_HANDSHAKE_FRAME_BYTES - 4);
+    let response_deadline = Instant::now()
+        .checked_add(CAPABILITY_WORKER_ACCEPT_RESPONSE_TIMEOUT)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
+    let write_result = broker::write_json_frame_until(
+        stream,
+        &response,
+        response_deadline,
+        MAX_HANDSHAKE_FRAME_BYTES - 4,
+    );
     if let Err(error) = write_result {
         if let Some(session) = session.as_ref() {
             registry.close_session(session);
@@ -438,6 +493,21 @@ pub fn serve_worker_hello_shared<P: CapabilityWorkerPeerPolicy>(
     registry: &Arc<Mutex<CapabilityLaunchRegistry>>,
     policy: &mut P,
 ) -> io::Result<CapabilityWorkerSession> {
+    serve_worker_hello_shared_with_reconnect(stream, timeout, registry, policy, None)
+}
+
+/// Shared-registry worker handshake with an optional trusted reconnect owner.
+/// Launch and reconnect credentials use separate fields and cannot be
+/// confused. If the trusted reconnect owner is absent, reconnect messages are
+/// denied and no backend transition occurs.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn serve_worker_hello_shared_with_reconnect<P: CapabilityWorkerPeerPolicy>(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    registry: &Arc<Mutex<CapabilityLaunchRegistry>>,
+    policy: &mut P,
+    reconnect_owner: Option<&dyn CapabilityWorkerReconnectAdoption>,
+) -> io::Result<CapabilityWorkerSession> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
@@ -447,36 +517,63 @@ pub fn serve_worker_hello_shared<P: CapabilityWorkerPeerPolicy>(
             "timeout must be positive",
         ));
     }
-    let peer = broker::peer_credentials(stream.as_raw_fd())?;
     let hello: CapabilityWorkerHello =
         broker::read_sensitive_json_frame_until(stream, deadline, MAX_HANDSHAKE_FRAME_BYTES - 4)?;
-    let binding = if hello.schema_version == CAPABILITY_WORKER_HANDSHAKE_VERSION {
-        registry
+    let peer = broker::peer_credentials(stream.as_raw_fd())?;
+    let launch = hello.schema_version == CAPABILITY_WORKER_HANDSHAKE_VERSION
+        && hello.reconnect_handle.is_none();
+    let reconnect = hello.schema_version == CAPABILITY_WORKER_HANDSHAKE_VERSION
+        && hello.launch_handle.is_none();
+    let session = if launch {
+        let Some(handle) = hello.launch_handle.as_ref() else {
+            return reject_worker_handshake(stream, deadline);
+        };
+        let binding = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .binding_for_handle(hello.launch_handle.as_str())
-            .ok()
+            .binding_for_handle(handle.as_str())
+            .ok();
+        binding.and_then(|binding| {
+            if !policy.authorize_peer(peer, &binding) {
+                return None;
+            }
+            registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .consume_authenticated_handle(handle.as_str(), peer, &binding)
+                .ok()
+        })
+    } else if reconnect {
+        reconnect_owner.and_then(|owner| {
+            hello.reconnect_handle.as_ref().and_then(|handle| {
+                owner
+                    .authenticate_and_adopt(
+                        stream,
+                        handle.as_str(),
+                        registry,
+                        policy,
+                        CAPABILITY_WORKER_RECONNECT_OWNER_TIMEOUT,
+                    )
+                    .ok()
+            })
+        })
     } else {
         None
     };
-    let session = binding.and_then(|binding| {
-        if !policy.authorize_peer(peer, &binding) {
-            return None;
-        }
-        registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .consume_authenticated_handle(hello.launch_handle.as_str(), peer, &binding)
-            .ok()
-    });
     let response = CapabilityWorkerHelloResponse {
         schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
         accepted: session.is_some(),
         binding: session.as_ref().map(|session| session.binding().clone()),
     };
-    if let Err(error) =
-        broker::write_json_frame_until(stream, &response, deadline, MAX_HANDSHAKE_FRAME_BYTES - 4)
-    {
+    let response_deadline = Instant::now()
+        .checked_add(CAPABILITY_WORKER_ACCEPT_RESPONSE_TIMEOUT)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
+    if let Err(error) = broker::write_json_frame_until(
+        stream,
+        &response,
+        response_deadline,
+        MAX_HANDSHAKE_FRAME_BYTES - 4,
+    ) {
         if let Some(session) = session.as_ref() {
             registry
                 .lock()
@@ -486,6 +583,30 @@ pub fn serve_worker_hello_shared<P: CapabilityWorkerPeerPolicy>(
         return Err(error);
     }
     session.ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "worker rejected"))
+}
+
+fn reject_worker_handshake(
+    stream: &mut UnixStream,
+    _deadline: Instant,
+) -> io::Result<CapabilityWorkerSession> {
+    let response = CapabilityWorkerHelloResponse {
+        schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
+        accepted: false,
+        binding: None,
+    };
+    let response_deadline = Instant::now()
+        .checked_add(CAPABILITY_WORKER_ACCEPT_RESPONSE_TIMEOUT)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
+    broker::write_json_frame_until(
+        stream,
+        &response,
+        response_deadline,
+        MAX_HANDSHAKE_FRAME_BYTES - 4,
+    )?;
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "worker rejected",
+    ))
 }
 
 /// Recheck the kernel peer and volatile session registry for channel liveness.
@@ -840,7 +961,8 @@ mod tests {
     fn write_hello(stream: &mut UnixStream, handle: &str) {
         let body = serde_json::to_vec(&CapabilityWorkerHello {
             schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
-            launch_handle: SecretLaunchHandle(Zeroizing::new(handle.into())),
+            launch_handle: Some(SecretLaunchHandle(Zeroizing::new(handle.into()))),
+            reconnect_handle: None,
         })
         .unwrap();
         stream
@@ -849,12 +971,118 @@ mod tests {
         stream.write_all(&body).unwrap();
     }
 
+    fn write_reconnect_hello(stream: &mut UnixStream, handle: &str) {
+        write_json_frame(
+            stream,
+            &CapabilityWorkerHello {
+                schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
+                launch_handle: None,
+                reconnect_handle: Some(SecretLaunchHandle(Zeroizing::new(handle.into()))),
+            },
+        );
+    }
+
     fn write_json_frame<T: Serialize>(stream: &mut UnixStream, value: &T) {
         let body = serde_json::to_vec(value).unwrap();
         stream
             .write_all(&(body.len() as u32).to_be_bytes())
             .unwrap();
         stream.write_all(&body).unwrap();
+    }
+
+    #[test]
+    fn reconnect_socket_message_without_trusted_adoption_owner_is_denied() {
+        let registry = Arc::new(Mutex::new(
+            CapabilityLaunchRegistry::new("/run/ozmad/worker.sock".into()).unwrap(),
+        ));
+        let (mut server, mut worker) = UnixStream::pair().unwrap();
+        write_reconnect_hello(&mut worker, "untrusted-reconnect-secret");
+        let result = serve_worker_hello_shared_with_reconnect(
+            &mut server,
+            Duration::from_secs(1),
+            &registry,
+            &mut CurrentUidPolicy,
+            None,
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let response = read_response(&mut worker);
+        assert!(!response.accepted);
+        assert!(response.binding.is_none());
+        assert_eq!(registry.lock().unwrap().active_sessions(), 0);
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    struct FixtureReconnectAdoption {
+        binding: CapabilityLaunchBinding,
+        token: String,
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    impl CapabilityWorkerReconnectAdoption for FixtureReconnectAdoption {
+        fn authenticate_and_adopt(
+            &self,
+            stream: &mut UnixStream,
+            reconnect_handle: &str,
+            registry: &Arc<Mutex<CapabilityLaunchRegistry>>,
+            _policy: &mut dyn CapabilityWorkerPeerPolicy,
+            _owner_timeout: Duration,
+        ) -> io::Result<CapabilityWorkerSession> {
+            if reconnect_handle != self.token {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "fixture reconnect denied",
+                ));
+            }
+            let peer = broker::peer_credentials(stream.as_raw_fd())?;
+            registry
+                .lock()
+                .map_err(|_| io::Error::other("registry lock poisoned"))?
+                .open_reconnected_session(self.binding.clone(), peer)
+                .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "session denied"))
+        }
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    #[test]
+    fn failed_reconnect_acceptance_closes_the_provisional_session() {
+        let binding = CapabilityLaunchBinding {
+            dispatch_id: "dispatch-a".into(),
+            generation: 5,
+            workload_id: "workload-a".into(),
+            manifest_digest: "a".repeat(64),
+            sdk_leases: vec![crate::capability_dispatch::SdkServiceDispatchLease {
+                resource_id: "grid".into(),
+                lease_id: "sdk-grid".into(),
+                scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+                scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                    crate::capability_dispatch::QualifiedRef {
+                        mesh: "mesh-a".into(),
+                        id: "session-a".into(),
+                    },
+                ),
+            }],
+            resource_lease_id: "resource-lease-a".into(),
+            resource_fencing_epoch: 15,
+        };
+        let registry = Arc::new(Mutex::new(
+            CapabilityLaunchRegistry::new("/run/ozmad/worker.sock".into()).unwrap(),
+        ));
+        let owner = FixtureReconnectAdoption {
+            binding,
+            token: "durable-reconnect-token".into(),
+        };
+        let (mut server, mut worker) = UnixStream::pair().unwrap();
+        write_reconnect_hello(&mut worker, &owner.token);
+        worker.shutdown(std::net::Shutdown::Both).unwrap();
+        let result = serve_worker_hello_shared_with_reconnect(
+            &mut server,
+            Duration::from_secs(1),
+            &registry,
+            &mut LocalReconnectPolicy,
+            Some(&owner),
+        );
+        assert!(result.is_err(), "closed peer must not receive a session");
+        assert_eq!(registry.lock().unwrap().active_sessions(), 0);
     }
 
     fn launch_handle(secret: &LaunchSecret) -> String {

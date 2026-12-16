@@ -815,6 +815,16 @@ pub struct MeshWorkloadService<'a> {
     workloads: MeshWorkloadStore<'a>,
 }
 
+/// Unforgeable-in-crate result of revalidating a persisted resource lease
+/// against current membership, revocation, workload and dispatch bindings.
+#[derive(Clone)]
+#[allow(dead_code)] // Consumed by the not-yet-installed reconnect owner.
+pub struct ResourceLeaseReadmissionProof {
+    pub(crate) binding: crate::capability_launch::CapabilityLaunchBinding,
+    pub(crate) lease: ResourceLease,
+    pub(crate) readmitted_at_ms: u64,
+}
+
 impl MeshWorkloadService<'_> {
     pub fn new(admission: MeshLocalAdmission, workloads: LocalWorkloadStore) -> Self {
         Self {
@@ -838,6 +848,62 @@ impl MeshWorkloadService<'_> {
 
     pub fn workloads(&self) -> &LocalWorkloadStore {
         &self.workloads
+    }
+
+    /// Revalidate the exact existing resource lease before a recovered worker
+    /// can become an active native backend owner. The current lease authority
+    /// must still be present and active; this method never renews or replaces
+    /// an expired/fenced lease.
+    #[allow(dead_code)] // Used by the QEMU development reconnect owner.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn readmit_existing_worker(
+        &mut self,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        binding: crate::capability_launch::CapabilityLaunchBinding,
+        workload_id: &WorkloadId,
+        artifact_digest: &str,
+        fencing_epoch: u64,
+        time: LocalAdmissionTime,
+    ) -> Result<ResourceLeaseReadmissionProof, MeshWorkloadError> {
+        binding
+            .validate()
+            .map_err(|_| MeshLocalAdmissionError::LeaseBindingMismatch)?;
+        if binding.workload_id != workload_id.as_str()
+            || binding.resource_fencing_epoch != fencing_epoch
+            || binding.resource_lease_id.is_empty()
+            || trusted.workload_digest != artifact_digest
+        {
+            return Err(MeshLocalAdmissionError::LeaseBindingMismatch.into());
+        }
+        self.admission.anchor_current_head()?;
+        let lease = self
+            .admission
+            .verify_reserved(
+                credential,
+                trusted,
+                &binding.resource_lease_id,
+                time.now,
+                time.now_ms,
+            )?
+            .clone();
+        if lease.fencing_token != fencing_epoch
+            || lease.workload_digest != artifact_digest
+            || !self.admission.coordinator.authorize(
+                &lease.lease_id,
+                &lease.node_id,
+                fencing_epoch,
+                "start",
+                time.now_ms,
+            )
+        {
+            return Err(MeshLocalAdmissionError::LeaseBindingMismatch.into());
+        }
+        Ok(ResourceLeaseReadmissionProof {
+            binding,
+            lease,
+            readmitted_at_ms: time.now_ms,
+        })
     }
 
     /// QEMU-smoke fixture hook for accepting an explicitly signed synthetic
@@ -1689,7 +1755,7 @@ impl From<MembershipCredentialError> for MeshLocalAdmissionError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::broker::RequestHandler;
     use crate::capability_dispatch::ReadinessEvidence;
@@ -1803,6 +1869,8 @@ mod tests {
         stops_pending: usize,
         stop_commands: Vec<FenceCommand>,
         fail_start_after_effect_once: bool,
+        recovery_binding: Option<crate::native_process::AdoptionBinding>,
+        adoption_calls: usize,
     }
 
     impl LocalLeaseBackend for FakeCgroupBackend {
@@ -1821,6 +1889,28 @@ mod tests {
                 return Err("simulated lost start acknowledgement".into());
             }
             Ok(())
+        }
+
+        fn recovery_binding_matches(
+            &self,
+            _id: &WorkloadId,
+            binding: &crate::native_process::AdoptionBinding,
+        ) -> bool {
+            self.recovery_binding.as_ref() == Some(binding)
+        }
+
+        #[cfg(feature = "qemu-smoke")]
+        fn activate_recovery_adoption(
+            &mut self,
+            _id: &WorkloadId,
+            proof: &crate::capability_worker_channel::AuthenticatedWorkerReconnect,
+            readmission: &ResourceLeaseReadmissionProof,
+        ) -> Result<String, String> {
+            if proof.binding != readmission.binding || proof.peer_pid == 0 {
+                return Err("proof/readmission mismatch".into());
+            }
+            self.adoption_calls += 1;
+            Ok("test-adoption-receipt".into())
         }
 
         fn fence_and_drain(
@@ -1844,15 +1934,15 @@ mod tests {
         }
     }
 
-    struct Fixtures {
-        directory: std::path::PathBuf,
-        membership_key: SigningKey,
-        revocation_key: SigningKey,
-        identity: EnrollmentIdentity,
-        now: SystemTime,
+    pub(crate) struct Fixtures {
+        pub(crate) directory: std::path::PathBuf,
+        pub(crate) membership_key: SigningKey,
+        pub(crate) revocation_key: SigningKey,
+        pub(crate) identity: EnrollmentIdentity,
+        pub(crate) now: SystemTime,
     }
 
-    fn fixtures() -> Fixtures {
+    pub(crate) fn fixtures() -> Fixtures {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -1913,7 +2003,7 @@ mod tests {
         snapshot
     }
 
-    fn context(identity: EnrollmentIdentity) -> TrustedMeshLeaseContext {
+    pub(crate) fn context(identity: EnrollmentIdentity) -> TrustedMeshLeaseContext {
         TrustedMeshLeaseContext {
             request_id: "trusted-request-1".into(),
             identity,
@@ -2032,7 +2122,10 @@ mod tests {
         )
     }
 
-    fn build_workload_service(fixtures: &Fixtures, revoked: bool) -> MeshWorkloadService<'static> {
+    pub(crate) fn build_workload_service(
+        fixtures: &Fixtures,
+        revoked: bool,
+    ) -> MeshWorkloadService<'static> {
         let workloads =
             crate::workload::LocalWorkloadStore::open(fixtures.directory.join("workloads.json"))
                 .unwrap();
@@ -4374,7 +4467,7 @@ mod tests {
         assert_eq!(service.held_capacity("node-local"), capacity_before);
     }
 
-    fn admission_time(now: SystemTime, now_ms: u64) -> LocalAdmissionTime {
+    pub(crate) fn admission_time(now: SystemTime, now_ms: u64) -> LocalAdmissionTime {
         LocalAdmissionTime {
             now,
             now_ms,
@@ -4382,7 +4475,7 @@ mod tests {
         }
     }
 
-    fn workload_credential(fixtures: &Fixtures) -> SignedMembershipCredential {
+    pub(crate) fn workload_credential(fixtures: &Fixtures) -> SignedMembershipCredential {
         signed_credential(
             &fixtures.membership_key,
             &fixtures.identity,
@@ -5499,6 +5592,171 @@ mod tests {
         drop(handler);
         assert_eq!(service.workloads().snapshot().revision(), 0);
         assert!(backend.started.is_empty());
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    #[test]
+    fn recovered_worker_owner_requires_current_membership_and_exact_dispatch_lease() {
+        use crate::capability_dispatch::{
+            QualifiedRef, SdkLeaseScope, SdkLeaseScopeKind, SdkServiceDispatchLease,
+        };
+        use crate::capability_launch::CapabilityLaunchRegistry;
+        use crate::capability_worker_control::{
+            CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityStartRequest,
+            VerifiedWorkloadAuthority,
+        };
+        use crate::workload::{BackendKind, WorkloadId};
+
+        let fixtures = fixtures();
+        let mut credential = workload_credential(&fixtures);
+        let mut trusted = context(fixtures.identity.clone());
+        trusted.request_id = "recovery-admit-request".into();
+        trusted.workload_digest = "c".repeat(64);
+        trusted.ttl_ms = 30_000;
+        let time = admission_time(fixtures.now, 1_800_000_100_000);
+        let authority = VerifiedWorkloadAuthority {
+            credential: &credential,
+            trusted: &trusted,
+            time,
+        };
+        let workload_id = WorkloadId::parse("recovered-grid").unwrap();
+        let dispatch_id = "dispatch-recovery-owner";
+        let sdk_lease = SdkServiceDispatchLease {
+            resource_id: "grid".into(),
+            lease_id: "sdk-grid-lease".into(),
+            scope_kind: SdkLeaseScopeKind::Session,
+            scope: SdkLeaseScope::Qualified(QualifiedRef {
+                mesh: "mesh-local".into(),
+                id: "session-recovery".into(),
+            }),
+        };
+        let dispatch_path = fixtures.directory.join("recovery-owner-dispatch.json");
+        let mut control =
+            crate::capability_worker_control::CapabilityWorkerControl::open(&dispatch_path)
+                .unwrap();
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend {
+            fail_start_after_effect_once: true,
+            ..FakeCgroupBackend::default()
+        };
+        let prepared = control
+            .prepare(
+                &mut service,
+                &mut backend,
+                &authority,
+                CapabilityPrepareRequest {
+                    dispatch_request_id: "dispatch-prepare-recovery".into(),
+                    intent: CapabilityDispatchIntent {
+                        controller_id: "controller-recovery".into(),
+                        dispatch_id: dispatch_id.into(),
+                        manifest_digest: "a".repeat(64),
+                        template_id: "grid.read".into(),
+                        principal: QualifiedRef {
+                            mesh: "mesh-local".into(),
+                            id: "principal-recovery".into(),
+                        },
+                        instance: QualifiedRef {
+                            mesh: "mesh-local".into(),
+                            id: "instance-recovery".into(),
+                        },
+                        session: QualifiedRef {
+                            mesh: "mesh-local".into(),
+                            id: "session-recovery".into(),
+                        },
+                        sdk_leases: vec![sdk_lease.clone()],
+                    },
+                    workload: MeshWorkloadSubmit {
+                        selected_node_id: "node-local".into(),
+                        request_id: "workload-recovery-request".into(),
+                        expected_store_revision: 0,
+                        workload_id: workload_id.clone(),
+                        backend: BackendKind::Wasm,
+                        artifact_digest: trusted.workload_digest.clone(),
+                    },
+                },
+            )
+            .unwrap();
+        let generation = 9;
+        backend.recovery_binding = Some(crate::native_process::AdoptionBinding {
+            dispatch_id: dispatch_id.into(),
+            generation,
+            fencing_epoch: prepared.workload.fencing_token,
+        });
+        let socket_path = fixtures.directory.join("recovery-owner-worker.sock");
+        let mut launch_registry =
+            CapabilityLaunchRegistry::new(socket_path.to_string_lossy().into_owned()).unwrap();
+        let launch_secret = control
+            .issue_launch_secret(&mut launch_registry, dispatch_id, generation)
+            .unwrap();
+        let start = control.start_with_launch_registry(
+            &mut service,
+            &mut backend,
+            &authority,
+            CapabilityStartRequest {
+                request_id: "recovery-owner-start".into(),
+                dispatch_id: dispatch_id.into(),
+                expected_revision: prepared.workload.desired_revision.unwrap(),
+                generation,
+                launch_secret: Some(launch_secret),
+            },
+            &mut launch_registry,
+        );
+        assert!(matches!(
+            start,
+            Err(
+                crate::capability_worker_control::CapabilityWorkerControlError::StartUncertain { .. }
+            )
+        ));
+        drop(control);
+        let mut control =
+            crate::capability_worker_control::CapabilityWorkerControl::open(&dispatch_path)
+                .unwrap();
+        assert!(control.recovery_entries()[0].recovery_required);
+
+        let binding = crate::capability_launch::CapabilityLaunchBinding {
+            dispatch_id: dispatch_id.into(),
+            generation,
+            workload_id: workload_id.as_str().into(),
+            manifest_digest: "a".repeat(64),
+            sdk_leases: vec![sdk_lease],
+            resource_lease_id: prepared.workload.lease_id.clone(),
+            resource_fencing_epoch: prepared.workload.fencing_token,
+        };
+        let proof = crate::capability_worker_channel::AuthenticatedWorkerReconnect {
+            binding: binding.clone(),
+            peer_pid: 4242,
+            reconnect_handle_digest: "d".repeat(64),
+        };
+
+        credential.expires_at_unix = 1_800_000_099;
+        credential.signature = fixtures
+            .membership_key
+            .sign(&credential.canonical_signing_bytes().unwrap())
+            .to_bytes();
+        let stale_authority = VerifiedWorkloadAuthority {
+            credential: &credential,
+            trusted: &trusted,
+            time,
+        };
+        assert!(matches!(
+            control.adopt_reconnected_worker(&mut service, &mut backend, &stale_authority, &proof,),
+            Err(crate::capability_worker_control::CapabilityWorkerControlError::Workload(_))
+        ));
+        assert_eq!(backend.adoption_calls, 0);
+
+        credential = workload_credential(&fixtures);
+        let current_authority = VerifiedWorkloadAuthority {
+            credential: &credential,
+            trusted: &trusted,
+            time,
+        };
+        let receipt = control
+            .adopt_reconnected_worker(&mut service, &mut backend, &current_authority, &proof)
+            .unwrap();
+        assert_eq!(receipt, "test-adoption-receipt");
+        assert_eq!(backend.adoption_calls, 1);
+        assert!(control.recovery_entries()[0].recovery_required);
         fs::remove_dir_all(fixtures.directory).unwrap();
     }
 }
