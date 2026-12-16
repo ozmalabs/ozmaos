@@ -7151,10 +7151,11 @@ object. Focused tests verify the resolver sees the record committed through
 that owner and that the authorized endpoint still records and replays a denied
 response without enabling lifecycle effects.
 
-This is an authorization/read scaffold only. The separately stored
-`RuntimeO1Handler` does not receive the `CapabilityWorkerControl`, so it cannot
-run `CapabilityLifecycleHandler` against that owner. A combined serialized
-authorize/handle owner path remains open, as do trusted membership and capacity
-inputs, shared workload admission, backend adoption, and joined P2. The single
-open removes the duplicate dispatch journal; it does not close the O1 owner
-composition gate.
+This is an authorization/read scaffold only. `RuntimeO1Owner` now owns the
+authorizer/control and receipt/handler state and processes preflight,
+authorization, and handling through one serialized owner interface. Its handler
+still delegates to `NoLifecycleEffects`; no `CapabilityLifecycleHandler` adapter
+uses the control yet. Trusted membership and capacity inputs, shared workload
+admission, backend adoption, and joined P2 remain open. The single owner
+interface removes the duplicate dispatch journal and establishes the path for
+future lifecycle integration; it does not close the O1 owner composition gate.

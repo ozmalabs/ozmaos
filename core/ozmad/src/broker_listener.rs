@@ -35,12 +35,11 @@ pub struct BrokerListener {
 /// Components for routing O1 through the local broker's serialized runtime
 /// loop. The transport pieces are distinct from the owner-side policy and
 /// handler, which remain exclusively on the broker thread.
-pub struct ForwardedCapabilityControlOwner<A, H> {
+pub struct ForwardedCapabilityControlOwner<O> {
     pub listener: BrokerListener,
     pub forwarder: crate::capability_control_protocol::CapabilityControlRequestSender,
     pub request_owner: crate::capability_control_protocol::CapabilityControlRequestOwner,
-    pub authorizer: A,
-    pub handler: H,
+    pub owner: O,
 }
 
 impl BrokerListener {
@@ -437,27 +436,25 @@ impl BrokerListener {
     /// credentials; authorization and effects run on this thread through
     /// `request_owner`. Callers must supply deny-by-default authority until
     /// trusted issuer, dispatch, grant, and receipt state are installed.
-    pub fn run_with_forwarded_capability_control<A, H, F, OA, OH>(
+    pub fn run_with_forwarded_capability_control<A, H, F, O>(
         &self,
         shutdown: &AtomicBool,
         broker_authorizer: &mut A,
         broker_handler: &mut H,
         ready: F,
-        control_owner: ForwardedCapabilityControlOwner<OA, OH>,
+        control_owner: ForwardedCapabilityControlOwner<O>,
     ) -> io::Result<()>
     where
         A: RequestAuthorizer,
         H: RequestHandler<A::Context>,
         F: FnOnce() -> io::Result<()>,
-        OA: crate::capability_control_protocol::CapabilityControlAuthorizer,
-        OH: crate::capability_control_protocol::CapabilityControlHandler<OA::Context>,
+        O: crate::capability_control_protocol::CapabilityControlOwner,
     {
         let ForwardedCapabilityControlOwner {
             listener: control_listener,
             forwarder,
             mut request_owner,
-            authorizer: mut o1_authorizer,
-            handler: mut o1_handler,
+            owner: mut o1_owner,
         } = control_owner;
         thread::scope(|scope| {
             let transport = thread::Builder::new()
@@ -470,11 +467,7 @@ impl BrokerListener {
                 broker_authorizer,
                 broker_handler,
                 ready,
-                |_, _| match request_owner.handle_next(
-                    Duration::ZERO,
-                    &mut o1_authorizer,
-                    &mut o1_handler,
-                ) {
+                |_, _| match request_owner.handle_next(Duration::ZERO, &mut o1_owner) {
                     Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
@@ -1177,7 +1170,14 @@ mod tests {
                         })
                     },
                     |_, handler| {
-                        match owner.handle_next(Duration::ZERO, &mut o1_authorizer, handler) {
+                        let mut o1_owner =
+                            crate::capability_control_protocol::CapabilityControlOwnerPair::new(
+                                &mut o1_authorizer,
+                                &mut *handler,
+                            );
+                        let result = owner.handle_next(Duration::ZERO, &mut o1_owner);
+                        drop(o1_owner);
+                        match result {
                             Ok(()) => {}
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1265,10 +1265,10 @@ mod tests {
                         listener: control,
                         forwarder,
                         request_owner: owner,
-                        authorizer:
+                        owner: crate::capability_control_protocol::CapabilityControlOwnerPair::new(
                             crate::capability_control_authority::DenyAllCapabilityControlAuthorizer,
-                        handler:
                             crate::capability_control_authority::DenyAllCapabilityControlHandler,
+                        ),
                     },
                 )
                 .unwrap();
@@ -1547,8 +1547,9 @@ mod tests {
                     listener: control,
                     forwarder,
                     request_owner: owner,
-                    authorizer,
-                    handler,
+                    owner: crate::capability_control_protocol::CapabilityControlOwnerPair::new(
+                        authorizer, handler,
+                    ),
                 },
             )
         });

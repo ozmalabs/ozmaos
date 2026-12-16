@@ -1237,8 +1237,10 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend + Send>(
                     listener: control_listener,
                     forwarder: request_owner.0,
                     request_owner: request_owner.1,
-                    authorizer,
-                    handler: receipt_handler,
+                    owner: crate::capability_control_protocol::CapabilityControlOwnerPair::new(
+                        authorizer,
+                        receipt_handler,
+                    ),
                 },
             )
         });

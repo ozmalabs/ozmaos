@@ -1720,30 +1720,21 @@ pub fn run_local_runtime_listener(
     if let (Some(manager), Some(policy)) = (ozmafs.generation_manager, ozmafs.generation_policy) {
         handler = handler.with_generation_management(manager, policy);
     }
-    let (o1_authorizer, o1_handler) =
-        match crate::o1_runtime_authority::load_runtime_owner(&config.state_dir) {
-            Ok(owner) => {
-                eprintln!(
-                    "ozmad-broker: O1 trust inputs loaded; lifecycle effects remain disabled"
-                );
-                owner
-            }
-            Err(error) => {
-                eprintln!("ozmad-broker: O1 trust inputs unavailable; authority disabled: {error}");
-                (
-                    crate::o1_runtime_authority::RuntimeO1Authorizer::DenyAll(
-                        crate::capability_control_authority::DenyAllCapabilityControlAuthorizer,
-                    ),
-                    crate::o1_runtime_authority::RuntimeO1Handler::fail_closed(),
-                )
-            }
-        };
+    let o1_owner = match crate::o1_runtime_authority::load_runtime_owner(&config.state_dir) {
+        Ok(owner) => {
+            eprintln!("ozmad-broker: O1 trust inputs loaded; lifecycle effects remain disabled");
+            owner
+        }
+        Err(error) => {
+            eprintln!("ozmad-broker: O1 trust inputs unavailable; authority disabled: {error}");
+            crate::o1_runtime_authority::RuntimeO1Owner::fail_closed()
+        }
+    };
     let control_owner = crate::broker_listener::ForwardedCapabilityControlOwner {
         listener: control_listener,
         forwarder: control_forwarder,
         request_owner: control_owner,
-        authorizer: o1_authorizer,
-        handler: o1_handler,
+        owner: o1_owner,
     };
     listener.run_with_forwarded_capability_control(
         shutdown,

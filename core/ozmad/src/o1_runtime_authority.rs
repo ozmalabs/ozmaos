@@ -99,6 +99,48 @@ impl CapabilityControlHandler<AuthorizedCapabilityControl> for RuntimeO1Handler 
     }
 }
 
+/// The production O1 request owner keeps authorization and receipt/handler
+/// state in one serialized object. Its trusted authorizer owns the single
+/// `CapabilityWorkerControl`; a future lifecycle handler must use this owner's
+/// control rather than reopen the dispatch journal.
+pub struct RuntimeO1Owner {
+    authorizer: RuntimeO1Authorizer,
+    handler: RuntimeO1Handler,
+}
+
+impl RuntimeO1Owner {
+    pub fn fail_closed() -> Self {
+        Self {
+            authorizer: RuntimeO1Authorizer::DenyAll(DenyAllCapabilityControlAuthorizer),
+            handler: RuntimeO1Handler::fail_closed(),
+        }
+    }
+}
+
+impl crate::capability_control_protocol::CapabilityControlOwner for RuntimeO1Owner {
+    type Context = AuthorizedCapabilityControl;
+
+    fn preflight(&mut self, peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault> {
+        self.authorizer.preflight(peer)
+    }
+
+    fn authorize(
+        &mut self,
+        peer: AuthenticatedPeerCredentials,
+        request: &CapabilityControlRequest,
+    ) -> Result<Self::Context, BrokerFault> {
+        self.authorizer.authorize(peer, request)
+    }
+
+    fn handle(
+        &mut self,
+        context: &Self::Context,
+        request: &CapabilityControlRequest,
+    ) -> Result<StrictJson, BrokerFault> {
+        self.handler.handle(context, request)
+    }
+}
+
 struct NoLifecycleEffects;
 
 impl CapabilityControlHandler<AuthorizedCapabilityControl> for NoLifecycleEffects {
@@ -114,20 +156,18 @@ impl CapabilityControlHandler<AuthorizedCapabilityControl> for NoLifecycleEffect
 /// Resolve authority and endpoint receipt state as one optional owner-loop
 /// package. Callers should substitute deny-all startup on any error.
 #[cfg(unix)]
-pub fn load_runtime_owner(state_dir: &Path) -> io::Result<(RuntimeO1Authorizer, RuntimeO1Handler)> {
+pub fn load_runtime_owner(state_dir: &Path) -> io::Result<RuntimeO1Owner> {
     let authorizer = load_root_owned(Path::new(RUNTIME_CONFIG_PATH), state_dir)?;
     let receipts = O1EndpointReceiptJournal::open(state_dir.join("o1-endpoint-receipts.json"))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "O1 receipts unavailable"))?;
-    Ok((
-        RuntimeO1Authorizer::Trusted(Box::new(authorizer)),
-        RuntimeO1Handler::authorized(receipts),
-    ))
+    Ok(RuntimeO1Owner {
+        authorizer: RuntimeO1Authorizer::Trusted(Box::new(authorizer)),
+        handler: RuntimeO1Handler::authorized(receipts),
+    })
 }
 
 #[cfg(not(unix))]
-pub fn load_runtime_owner(
-    _state_dir: &Path,
-) -> io::Result<(RuntimeO1Authorizer, RuntimeO1Handler)> {
+pub fn load_runtime_owner(_state_dir: &Path) -> io::Result<RuntimeO1Owner> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "O1 requires Unix",
@@ -361,5 +401,36 @@ mod tests {
         assert_eq!(handler.handle(&context, &request), Err(BrokerFault::Denied));
 
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn runtime_o1_owner_serializes_fail_closed_authorization_and_handler() {
+        use crate::capability_control_protocol::bounded_runtime_forwarder;
+        use std::time::{Duration, Instant};
+
+        let (sender, mut request_owner) = bounded_runtime_forwarder(1).unwrap();
+        let reply = sender
+            .try_submit(
+                crate::broker::test_authenticated_peer_credentials(
+                    crate::broker::PeerCredentials {
+                        pid: 10,
+                        uid: 20,
+                        gid: 20,
+                    },
+                ),
+                request(),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .unwrap();
+        let mut o1_owner = RuntimeO1Owner::fail_closed();
+
+        request_owner
+            .handle_next(Duration::ZERO, &mut o1_owner)
+            .unwrap();
+
+        assert_eq!(
+            reply.recv_timeout(Duration::ZERO).unwrap().result,
+            Err(BrokerFault::Denied)
+        );
     }
 }

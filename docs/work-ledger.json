@@ -3532,7 +3532,7 @@
       ],
       "limitations": [
         "Production O1 authorization now opens o1-dispatches.json once through CapabilityWorkerControl and resolves dispatch state through that same object. The focused owner-view test proves a record committed in the control object's store is the record returned by its authorization resolver. The endpoint's authorized response is durably denied and replayed; no lifecycle effect is enabled.",
-        "This remains an authorization/read scaffold. RuntimeO1Handler is a separate no-effect handler and does not receive the CapabilityWorkerControl, so a combined serialized authorize/handle owner transfer/access path is still required before CapabilityLifecycleHandler can use this control. Trusted membership/revocation and shared capacity/workload owners, backend adoption, and joined controller P2 remain open."
+        "This remains an authorization/read scaffold. RuntimeO1Owner now owns authorization/control and receipt/handler state and runs preflight, authorization, and handling through one serialized owner interface. Its handler still delegates to NoLifecycleEffects; no CapabilityLifecycleHandler adapter uses the control yet. Trusted membership/revocation and shared capacity/workload owners, backend adoption, and joined controller P2 remain open."
       ]
     }
   ]

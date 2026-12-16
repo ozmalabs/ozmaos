@@ -303,6 +303,22 @@ pub trait CapabilityControlAuthorizer {
     ) -> Result<Self::Context, BrokerFault>;
 }
 
+impl<A: CapabilityControlAuthorizer + ?Sized> CapabilityControlAuthorizer for &mut A {
+    type Context = A::Context;
+
+    fn preflight(&mut self, peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault> {
+        (**self).preflight(peer)
+    }
+
+    fn authorize(
+        &mut self,
+        peer: AuthenticatedPeerCredentials,
+        request: &CapabilityControlRequest,
+    ) -> Result<Self::Context, BrokerFault> {
+        (**self).authorize(peer, request)
+    }
+}
+
 /// O1 handler kept separate from broker v1's `RequestHandler<BrokerRequest>`.
 /// Effectful implementations must enforce controller scope and the trusted
 /// Ozmad control authorization at the effect boundary.
@@ -312,6 +328,81 @@ pub trait CapabilityControlHandler<C> {
         context: &C,
         request: &CapabilityControlRequest,
     ) -> Result<StrictJson, BrokerFault>;
+}
+
+impl<C, H: CapabilityControlHandler<C> + ?Sized> CapabilityControlHandler<C> for &mut H {
+    fn handle(
+        &mut self,
+        context: &C,
+        request: &CapabilityControlRequest,
+    ) -> Result<StrictJson, BrokerFault> {
+        (**self).handle(context, request)
+    }
+}
+
+/// One serialized O1 owner containing authorization and handler state. A
+/// request owner calls these methods in order on the same mutable object so
+/// implementations can keep the resolver and effect state under one owner.
+pub trait CapabilityControlOwner {
+    type Context;
+
+    fn preflight(&mut self, peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault>;
+    fn authorize(
+        &mut self,
+        peer: AuthenticatedPeerCredentials,
+        request: &CapabilityControlRequest,
+    ) -> Result<Self::Context, BrokerFault>;
+    fn handle(
+        &mut self,
+        context: &Self::Context,
+        request: &CapabilityControlRequest,
+    ) -> Result<StrictJson, BrokerFault>;
+}
+
+/// Pair adapter for fixture and development owners that already keep
+/// authorization and handling in separate test objects. Production owners
+/// should implement [`CapabilityControlOwner`] directly when the same mutable
+/// state must be shared across both phases.
+pub struct CapabilityControlOwnerPair<A, H> {
+    pub authorizer: A,
+    pub handler: H,
+}
+
+impl<A, H> CapabilityControlOwnerPair<A, H> {
+    pub fn new(authorizer: A, handler: H) -> Self {
+        Self {
+            authorizer,
+            handler,
+        }
+    }
+}
+
+impl<A, H> CapabilityControlOwner for CapabilityControlOwnerPair<A, H>
+where
+    A: CapabilityControlAuthorizer,
+    H: CapabilityControlHandler<A::Context>,
+{
+    type Context = A::Context;
+
+    fn preflight(&mut self, peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault> {
+        self.authorizer.preflight(peer)
+    }
+
+    fn authorize(
+        &mut self,
+        peer: AuthenticatedPeerCredentials,
+        request: &CapabilityControlRequest,
+    ) -> Result<Self::Context, BrokerFault> {
+        self.authorizer.authorize(peer, request)
+    }
+
+    fn handle(
+        &mut self,
+        context: &Self::Context,
+        request: &CapabilityControlRequest,
+    ) -> Result<StrictJson, BrokerFault> {
+        self.handler.handle(context, request)
+    }
 }
 
 /// Bounded in-process seam for handing O1 requests to the existing runtime
@@ -436,15 +527,13 @@ impl CapabilityControlRequestOwner {
     /// handler starts. This cannot cancel a synchronous effect after the handler
     /// starts. The production endpoint therefore also needs durable receipts and
     /// reconcile-after-timeout behavior before it is installed.
-    pub fn handle_next<A, H>(
+    pub fn handle_next<O>(
         &mut self,
         timeout: Duration,
-        authorizer: &mut A,
-        handler: &mut H,
+        owner: &mut O,
     ) -> Result<(), RecvTimeoutError>
     where
-        A: CapabilityControlAuthorizer,
-        H: CapabilityControlHandler<A::Context>,
+        O: CapabilityControlOwner,
     {
         let pending = self.rx.recv_timeout(timeout)?;
         let request_id = pending.request.request_id.clone();
@@ -452,10 +541,10 @@ impl CapabilityControlRequestOwner {
             Err(BrokerFault::Unavailable)
         } else {
             match pending.request.validate() {
-                Ok(()) => match authorizer.preflight(pending.peer) {
-                    Ok(()) => match authorizer.authorize(pending.peer, &pending.request) {
+                Ok(()) => match owner.preflight(pending.peer) {
+                    Ok(()) => match owner.authorize(pending.peer, &pending.request) {
                         Ok(context) if Instant::now() < pending.deadline => {
-                            handler.handle(&context, &pending.request)
+                            owner.handle(&context, &pending.request)
                         }
                         Ok(_) => Err(BrokerFault::Unavailable),
                         Err(fault) => Err(fault),
@@ -750,10 +839,16 @@ mod tests {
         };
         let mut handler = OrderedHandler(Rc::clone(&order));
         owner
-            .handle_next(Duration::ZERO, &mut authorizer, &mut handler)
+            .handle_next(
+                Duration::ZERO,
+                &mut CapabilityControlOwnerPair::new(&mut authorizer, &mut handler),
+            )
             .unwrap();
         owner
-            .handle_next(Duration::ZERO, &mut authorizer, &mut handler)
+            .handle_next(
+                Duration::ZERO,
+                &mut CapabilityControlOwnerPair::new(&mut authorizer, &mut handler),
+            )
             .unwrap();
 
         assert_eq!(&*order.borrow(), &["first", "second"]);
@@ -792,7 +887,10 @@ mod tests {
         };
         let mut handler = OrderedHandler(Rc::clone(&order));
         owner
-            .handle_next(Duration::ZERO, &mut authorizer, &mut handler)
+            .handle_next(
+                Duration::ZERO,
+                &mut CapabilityControlOwnerPair::new(&mut authorizer, &mut handler),
+            )
             .unwrap();
         assert_eq!(
             denied.recv_timeout(Duration::ZERO).unwrap().result,
@@ -831,7 +929,10 @@ mod tests {
         };
         let mut handler = OrderedHandler(Rc::clone(&order));
         owner
-            .handle_next(Duration::ZERO, &mut authorizer, &mut handler)
+            .handle_next(
+                Duration::ZERO,
+                &mut CapabilityControlOwnerPair::new(&mut authorizer, &mut handler),
+            )
             .unwrap();
 
         assert_eq!(&*order.borrow(), &["client-gone"]);
@@ -857,7 +958,10 @@ mod tests {
         };
         let mut handler = OrderedHandler(Rc::clone(&order));
         owner
-            .handle_next(Duration::ZERO, &mut authorizer, &mut handler)
+            .handle_next(
+                Duration::ZERO,
+                &mut CapabilityControlOwnerPair::new(&mut authorizer, &mut handler),
+            )
             .unwrap();
 
         assert_eq!(
@@ -1034,7 +1138,10 @@ mod tests {
         };
         let mut handler = OrderedHandler(Rc::clone(&order));
         owner
-            .handle_next(Duration::from_secs(1), &mut authorizer, &mut handler)
+            .handle_next(
+                Duration::from_secs(1),
+                &mut CapabilityControlOwnerPair::new(&mut authorizer, &mut handler),
+            )
             .unwrap();
         server.join().unwrap().unwrap();
 
