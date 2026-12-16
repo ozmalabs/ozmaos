@@ -1629,17 +1629,18 @@ fn pin_sqlite_database_sidecars_with(
     should_fail: impl Fn(usize) -> bool,
 ) -> Result<Vec<File>, PrivateSettingsBackendError> {
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     if expected.len() != 2 {
         return Err(PrivateSettingsBackendError::Denied);
     }
     // Retain whether each handle belongs to a sidecar created by this exact
-    // acquisition. If a later acquisition step fails, rollback may delete
-    // only those objects through their open handles; never unlink a sidecar by
-    // name, since an existing WAL can contain committed data needed at reopen.
-    let mut handles: Vec<(File, bool)> = Vec::with_capacity(2);
+    // acquisition. On rollback, close the no-delete-share identity handles,
+    // reopen only created paths with DELETE access, compare stable file IDs,
+    // and mark matching handles for deletion. Existing WAL files are never
+    // deleted because they may contain committed data needed at reopen.
+    let mut handles: Vec<(File, bool, PathBuf)> = Vec::with_capacity(2);
     let acquired = (|| {
         for (index, suffix) in ["-wal", "-shm"].iter().enumerate() {
             if should_fail(handles.len()) {
@@ -1672,15 +1673,12 @@ fn pin_sqlite_database_sidecars_with(
                     return Err(PrivateSettingsBackendError::Denied);
                 }
                 (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
-                    use windows_sys::Win32::Storage::FileSystem::{
-                        DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-                    };
+                    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
                     let create = OpenOptions::new()
                         .read(true)
                         .write(true)
                         .create_new(true)
                         .share_mode(sharing)
-                        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
                         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                         .open(&sidecar_path);
                     match create {
@@ -1704,7 +1702,7 @@ fn pin_sqlite_database_sidecars_with(
                     return Err(PrivateSettingsBackendError::Denied);
                 }
             };
-            handles.push((handle, created));
+            handles.push((handle, created, sidecar_path.clone()));
             let handle = &handles.last().expect("sidecar handle just inserted").0;
             let metadata = handle
                 .metadata()
@@ -1725,14 +1723,24 @@ fn pin_sqlite_database_sidecars_with(
                 ));
                 return Err(error);
             }
-            let current = open().map_err(|_error| {
-                #[cfg(test)]
-                log_settings_acl_rejection(format!(
-                    "pin sidecar reopen path={} error={_error:?}",
-                    sidecar_path.display()
-                ));
-                PrivateSettingsBackendError::Denied
-            })?;
+            // The retained pin handle has only read/write access and omits
+            // FILE_SHARE_DELETE, so SQLite and this same-object observer can
+            // open it while replacement remains blocked. Rollback obtains
+            // DELETE only after dropping the pin handles.
+            let current = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(sharing | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&sidecar_path)
+                .map_err(|_error| {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "pin sidecar reopen path={} error={_error:?}",
+                        sidecar_path.display()
+                    ));
+                    PrivateSettingsBackendError::Denied
+                })?;
             if !same_windows_file_object(&handle, &current) {
                 return Err(PrivateSettingsBackendError::Denied);
             }
@@ -1741,11 +1749,19 @@ fn pin_sqlite_database_sidecars_with(
         Ok(())
     })();
     if let Err(error) = acquired {
+        // Drop every no-delete-share identity pin before reopening a created
+        // sidecar with DELETE access. The parent directories remain pinned and
+        // their validated ACL prevents untrusted replacement during rollback.
+        let created = handles
+            .iter()
+            .filter(|(_, was_created, _)| *was_created)
+            .map(|(handle, _, path)| (path.clone(), windows_file_identity(handle)))
+            .collect::<Vec<_>>();
+        drop(handles);
         let mut rollback_complete = true;
-        for (handle, created) in &handles {
-            if *created {
-                rollback_complete &= delete_opened_sqlite_sidecar(handle);
-            }
+        for (path, identity) in created {
+            rollback_complete &= identity
+                .is_some_and(|identity| delete_created_sqlite_sidecar_if_same(&path, identity));
         }
         return Err(if rollback_complete {
             error
@@ -1753,12 +1769,11 @@ fn pin_sqlite_database_sidecars_with(
             PrivateSettingsBackendError::CorruptState
         });
     }
-    Ok(handles.into_iter().map(|(handle, _)| handle).collect())
+    Ok(handles.into_iter().map(|(handle, _, _)| handle).collect())
 }
 
-/// Mark a newly-created SQLite sidecar for deletion by its handle. The handle
-/// identity is the authority for rollback; pathname deletion would race with
-/// replacement and could discard an unrelated committed WAL.
+/// Mark a SQLite sidecar for deletion through its open handle after identity
+/// has been checked against the creating acquisition's recorded file ID.
 fn delete_opened_sqlite_sidecar(handle: &File) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{
         FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
@@ -1775,20 +1790,47 @@ fn delete_opened_sqlite_sidecar(handle: &File) -> bool {
 }
 
 fn same_windows_file_object(left: &File, right: &File) -> bool {
+    windows_file_identity(left)
+        .is_some_and(|left_identity| windows_file_identity(right) == Some(left_identity))
+}
+
+fn windows_file_identity(file: &File) -> Option<(u32, u32, u32)> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
-    let mut left_info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
-    let mut right_info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
-    if unsafe { GetFileInformationByHandle(left.as_raw_handle() as HANDLE, &mut left_info) } == 0
-        || unsafe { GetFileInformationByHandle(right.as_raw_handle() as HANDLE, &mut right_info) }
-            == 0
+    let mut information = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut information) } == 0
     {
-        return false;
+        return None;
     }
-    left_info.dwVolumeSerialNumber == right_info.dwVolumeSerialNumber
-        && left_info.nFileIndexHigh == right_info.nFileIndexHigh
-        && left_info.nFileIndexLow == right_info.nFileIndexLow
+    Some((
+        information.dwVolumeSerialNumber,
+        information.nFileIndexHigh,
+        information.nFileIndexLow,
+    ))
+}
+
+/// Reopen and delete only the same file object recorded when this acquisition
+/// created it. The read/write pin handle is closed before this helper so the
+/// delete handle does not violate the pin handle's no-delete share mode.
+fn delete_created_sqlite_sidecar_if_same(path: &Path, expected_identity: (u32, u32, u32)) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let handle = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(handle) => handle,
+        Err(_) => return false,
+    };
+    windows_file_identity(&handle) == Some(expected_identity)
+        && delete_opened_sqlite_sidecar(&handle)
 }
 
 /// Validate every path component through a share-delete handle, query its
@@ -10632,8 +10674,22 @@ mod sqlite_private_settings_tests {
             moved.push(".moved");
             PathBuf::from(moved)
         };
-        for sidecar in &sidecars {
+        for (index, sidecar) in sidecars.iter().enumerate() {
             assert!(sidecar.is_file());
+            let pinned = &lease._sidecar_handles[index];
+            let observer = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(
+                    windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                        | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE
+                        | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE,
+                )
+                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(sidecar)
+                .expect("same-object sidecar observer should be admitted");
+            assert!(same_windows_file_object(pinned, &observer));
+            drop(observer);
             let moved = moved_path(sidecar);
             assert!(fs::rename(sidecar, &moved).is_err());
             assert!(!moved.exists());
