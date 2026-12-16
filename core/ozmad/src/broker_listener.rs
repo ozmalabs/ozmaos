@@ -690,6 +690,7 @@ mod tests {
             dispatch_id: "listener-dispatch".into(),
             generation: 1,
             workload_id: "worker-1".into(),
+            manifest_digest: "a".repeat(64),
             sdk_leases: vec![crate::capability_dispatch::SdkServiceDispatchLease {
                 resource_id: "pty".into(),
                 lease_id: "sdk-lease-1".into(),

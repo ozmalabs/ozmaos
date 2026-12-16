@@ -5819,18 +5819,41 @@ checked here; trusted admission must establish that each holder belongs to its
 Dispatch-store envelope version is 6 and record schema version is 5; prior
 versions are rejected. Ozma's resource lease ID/fencing epoch remain separate.
 The authenticated worker launch binding carries the full vector, handshake
-schema is version 4, and readiness must echo the exact vector along with the OS
+schema is version 5, and readiness must echo the exact vector along with the OS
 resource lease/fence fields. Focused dispatch validation passes with both
 qualified and mesh-wide scopes.
 
-This increment transports SDK lease identity and scope evidence only. It does
-not resolve or deliver the A4 `register.leases` kind-specific grant fields
-(`path`, `handle`, `address`, `egress`, etc.); there is still no trusted
-manifest resource set, grant resolver, per-kind provider adapter, or proof that
-each manifest resource is covered exactly once. The shared P2 fixture remains
-a single-resource development vector. No legacy record/handshake fallback is
-provided because these contracts are unpublished. Hot-swap lease transfer and
-restart adoption remain open.
+### A4 authenticated worker lease registration (2026-12-16)
+
+The worker channel now has an additive `register_worker_leases` path. It asks a
+typed trusted resolver using the authenticated dispatch, generation, stable
+registration request ID, exact manifest digest, and complete SDK lease vector.
+The resolver result must echo that binding. The path verifies the digest,
+one-to-one equality between dispatch resources and the trusted manifest
+projection, kind-specific delivery fields, and exclusive/shared epoch presence
+before it sends the SDK ABI 1.1 `lifecycle/register` envelope. It binds the
+response to the same request ID and holds the authenticated worker-session gate
+through the bounded exchange, so concurrent revocation cannot pass the
+delivery.
+
+Opaque `handle` values are held in a `Zeroizing<String>`, redact in `Debug`,
+and the serialized registration frame is wiped after writing. Neither grants
+nor registration frames enter dispatch, workload, or receipt journals. A
+development resolver test sends two resources, confirms the SDK exclusive
+lease epoch remains distinct from Ozma's workload fencing epoch, then retries
+the identical request ID and verifies identical typed grant material. A stale
+manifest digest is rejected before any grant frame is sent. The worker
+handshake schema is version 5; older versions are rejected without fallback.
+
+This is a resolver and channel seam, not production lease authority. No trusted
+manifest/grant resolver is installed, so production `main` cannot deliver
+leases. The resolver must source monotonic per-resource SDK epochs and return
+exact grant material for identical request IDs; the OS workload epoch is never
+used as an SDK epoch. Mesh shareWithin membership still belongs to trusted
+admission. No per-kind effect adapter enforces epochs on resource writes, and
+no recoverable cross-dispatch hot-swap saga or same-owner restart adoption is
+implemented. The shared P2 fixture remains a development lifecycle vector;
+joined controller P2 is open.
 
 ### Durable capability launch issuance intent (2026-12-16)
 

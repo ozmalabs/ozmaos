@@ -29,6 +29,8 @@ pub struct CapabilityLaunchBinding {
     pub dispatch_id: String,
     pub generation: u64,
     pub workload_id: String,
+    /// Digest of the authenticated manifest resolved before admission.
+    pub manifest_digest: String,
     /// SDK lease identity/scope bindings remain distinct from the OS resource
     /// lease. This authenticates identity evidence only; kind-specific grants
     /// are not resolved or delivered by this launch binding.
@@ -43,6 +45,11 @@ impl CapabilityLaunchBinding {
         if !valid_id(&self.dispatch_id)
             || self.generation == 0
             || WorkloadId::parse(self.workload_id.clone()).is_err()
+            || self.manifest_digest.len() != 64
+            || !self
+                .manifest_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
             || self.sdk_leases.is_empty()
             || self.sdk_leases.len() > 256
             || self.sdk_leases.iter().any(|lease| {
@@ -426,6 +433,7 @@ mod tests {
             dispatch_id: "dispatch-a".into(),
             generation,
             workload_id: "workload-a".into(),
+            manifest_digest: "a".repeat(64),
             sdk_leases: vec![
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "pty".into(),

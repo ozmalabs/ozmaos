@@ -284,6 +284,7 @@ impl CapabilityWorkerControl {
             dispatch_id: record.dispatch_id.clone(),
             generation,
             workload_id: record.ozma_workload_id.clone(),
+            manifest_digest: record.manifest_digest.clone(),
             sdk_leases: record.sdk_leases.clone(),
             resource_lease_id: record.ozma_resource_lease_id.clone(),
             resource_fencing_epoch: record.ozma_resource_fencing_epoch,

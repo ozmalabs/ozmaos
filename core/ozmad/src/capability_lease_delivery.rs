@@ -5,8 +5,10 @@
 //! input, resolve provider grants, or enforce the granted resource. Callers
 //! must keep those responsibilities at their respective trust boundaries.
 
-use serde::{Deserialize, Serialize};
+use crate::capability_dispatch::SdkServiceDispatchLease;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
+use zeroize::Zeroizing;
 
 const MAX_LEASES: usize = 256;
 const MAX_TEXT_BYTES: usize = 4096;
@@ -39,6 +41,81 @@ pub struct ManifestLease {
     pub use_kind: LeaseUse,
 }
 
+/// Exact trusted lookup key for one worker generation's lease delivery.
+/// Implementations must resolve the manifest by its authenticated digest and
+/// derive grants from trusted provider state; request JSON must never fill
+/// these fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityLeaseDeliveryRequest {
+    pub dispatch_id: String,
+    pub generation: u64,
+    pub request_id: String,
+    pub manifest_digest: String,
+    pub sdk_leases: Vec<SdkServiceDispatchLease>,
+}
+
+/// Result returned by the trusted lease authority. Echoing the complete lookup
+/// key makes stale or cross-generation resolver responses fail closed.
+#[derive(Debug)]
+pub struct ResolvedCapabilityLeaseDelivery {
+    pub dispatch_id: String,
+    pub generation: u64,
+    pub request_id: String,
+    pub manifest_digest: String,
+    pub sdk_leases: Vec<SdkServiceDispatchLease>,
+    pub manifest_leases: Vec<ManifestLease>,
+    pub delivered_leases: Vec<DeliveredLease>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityLeaseResolverError {
+    Unavailable,
+    Denied,
+}
+
+/// Production implementations must bind resolution to the current signed
+/// manifest, provider authorization state, dispatch, generation, request ID
+/// and every SDK lease identity/scope. Replaying an identical request ID must
+/// return exactly the same lease material; changed content under that ID must
+/// be rejected. The trait itself does not confer authority.
+pub trait CapabilityLeaseDeliveryResolver {
+    fn resolve(
+        &mut self,
+        request: &CapabilityLeaseDeliveryRequest,
+    ) -> Result<ResolvedCapabilityLeaseDelivery, CapabilityLeaseResolverError>;
+}
+
+impl ResolvedCapabilityLeaseDelivery {
+    pub fn validate_for(
+        &self,
+        request: &CapabilityLeaseDeliveryRequest,
+    ) -> Result<(), LeaseDeliveryError> {
+        if self.dispatch_id != request.dispatch_id
+            || self.generation != request.generation
+            || self.request_id != request.request_id
+            || self.manifest_digest != request.manifest_digest
+            || self.sdk_leases != request.sdk_leases
+            || !valid_digest(&self.manifest_digest)
+        {
+            return Err(LeaseDeliveryError::BindingMismatch);
+        }
+        let required: BTreeSet<_> = self
+            .manifest_leases
+            .iter()
+            .map(|lease| lease.id.as_str())
+            .collect();
+        let bound: BTreeSet<_> = request
+            .sdk_leases
+            .iter()
+            .map(|lease| lease.resource_id.as_str())
+            .collect();
+        if required != bound || required.len() != self.manifest_leases.len() {
+            return Err(LeaseDeliveryError::BindingMismatch);
+        }
+        validate_delivery(&self.manifest_leases, &self.delivered_leases)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EgressDestination {
@@ -57,7 +134,7 @@ pub enum EgressProtocol {
 }
 
 /// One ABI 1.1 grant. Exactly one kind-specific field is permitted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliveredLease {
     pub id: String,
@@ -67,13 +144,73 @@ pub struct DeliveredLease {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub handle: Option<String>,
+    pub handle: Option<SecretLeaseHandle>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub egress: Option<Vec<EgressDestination>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub epoch: Option<u64>,
+}
+
+/// Opaque resource handles are short-lived worker authority. Redact them from
+/// diagnostics and wipe the owned string when the grant is dropped.
+pub struct SecretLeaseHandle(Zeroizing<String>);
+
+impl SecretLeaseHandle {
+    pub fn new(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<String> for SecretLeaseHandle {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<&str> for SecretLeaseHandle {
+    fn from(value: &str) -> Self {
+        Self::new(value.to_owned())
+    }
+}
+
+impl Serialize for SecretLeaseHandle {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretLeaseHandle {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
+    }
+}
+
+impl std::fmt::Debug for SecretLeaseHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("[REDACTED]")
+    }
+}
+
+impl std::fmt::Debug for DeliveredLease {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeliveredLease")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("path", &self.path)
+            .field("name", &self.name)
+            .field("handle", &self.handle)
+            .field("address", &self.address)
+            .field("egress", &self.egress)
+            .field("epoch", &self.epoch)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +224,7 @@ pub enum LeaseDeliveryError {
     WrongGrantField,
     InvalidGrantValue,
     EpochMismatch,
+    BindingMismatch,
 }
 
 impl std::fmt::Display for LeaseDeliveryError {
@@ -101,14 +239,23 @@ impl std::fmt::Display for LeaseDeliveryError {
             Self::WrongGrantField => "delivered lease has wrong kind-specific fields",
             Self::InvalidGrantValue => "delivered lease grant value is invalid",
             Self::EpochMismatch => "lease fencing epoch does not match lease use",
+            Self::BindingMismatch => "lease delivery does not match trusted dispatch binding",
         })
     }
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 impl std::error::Error for LeaseDeliveryError {}
 
 /// Verify exact one-to-one coverage, kind-specific grant shape and epoch use.
 /// The caller must obtain `manifest` from authenticated, digest-pinned policy.
+/// This validates that an exclusive grant has a positive SDK epoch and a
+/// shared grant has none. The trusted issuer must additionally advance that
+/// per-resource SDK epoch monotonically and enforce it on every write; the
+/// Ozma workload fencing epoch is a separate authority and cannot be reused.
 pub fn validate_delivery(
     manifest: &[ManifestLease],
     delivered: &[DeliveredLease],
@@ -163,13 +310,15 @@ fn validate_grant_shape(grant: &DeliveredLease) -> Result<(), LeaseDeliveryError
     if !expected || fields.iter().filter(|present| **present).count() != 1 {
         return Err(LeaseDeliveryError::WrongGrantField);
     }
-    let value_is_valid = grant
-        .path
-        .iter()
-        .chain(grant.name.iter())
-        .chain(grant.handle.iter())
-        .chain(grant.address.iter())
-        .all(|value| valid_text(value));
+    let value_is_valid = [
+        grant.path.as_deref(),
+        grant.name.as_deref(),
+        grant.handle.as_ref().map(SecretLeaseHandle::as_str),
+        grant.address.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .all(valid_text);
     let kind_value_is_valid = match grant.kind {
         LeaseKind::Device | LeaseKind::Storage => grant
             .path
@@ -209,15 +358,7 @@ fn valid_port_address(value: &str) -> bool {
     if port == 0 || host.is_empty() || host.starts_with('[') || host.contains(':') {
         return false;
     }
-    host.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && label
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-            && label.as_bytes()[0] != b'-'
-            && label.as_bytes()[label.len() - 1] != b'-'
-    })
+    valid_dns_host(host)
 }
 
 fn valid_text(value: &str) -> bool {
@@ -225,11 +366,37 @@ fn valid_text(value: &str) -> bool {
 }
 
 fn valid_egress(value: &EgressDestination) -> bool {
-    !value.host.is_empty()
-        && value.host.len() <= 253
-        && value.host == value.host.to_ascii_lowercase()
-        && value.port > 0
-        && !value.host.chars().any(char::is_control)
+    value.port > 0 && valid_network_host(&value.host)
+}
+
+fn valid_network_host(host: &str) -> bool {
+    if host.len() > 253 || host != host.to_ascii_lowercase() {
+        return false;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    if let Some(address) = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+    {
+        return address.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    valid_dns_host(host)
+}
+
+fn valid_dns_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                && label.as_bytes()[0] != b'-'
+                && label.as_bytes()[label.len() - 1] != b'-'
+        })
 }
 
 #[cfg(test)]
@@ -271,6 +438,72 @@ mod tests {
             }
         }
         value
+    }
+
+    #[test]
+    fn resolver_result_is_bound_to_exact_request_and_sdk_resources() {
+        let sdk_lease = SdkServiceDispatchLease {
+            resource_id: "resource-a".into(),
+            lease_id: "sdk-lease-a".into(),
+            scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+            scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                crate::capability_dispatch::QualifiedRef {
+                    mesh: "mesh-a".into(),
+                    id: "session-a".into(),
+                },
+            ),
+        };
+        let request = CapabilityLeaseDeliveryRequest {
+            dispatch_id: "dispatch-a".into(),
+            generation: 8,
+            request_id: "register-a-8".into(),
+            manifest_digest: "a".repeat(64),
+            sdk_leases: vec![sdk_lease.clone()],
+        };
+        let resolved = ResolvedCapabilityLeaseDelivery {
+            dispatch_id: request.dispatch_id.clone(),
+            generation: request.generation,
+            request_id: request.request_id.clone(),
+            manifest_digest: request.manifest_digest.clone(),
+            sdk_leases: vec![sdk_lease],
+            manifest_leases: manifest(LeaseKind::Storage, LeaseUse::Exclusive),
+            delivered_leases: vec![grant(LeaseKind::Storage, Some(73))],
+        };
+        assert_eq!(resolved.validate_for(&request), Ok(()));
+
+        let mut changed_request = request.clone();
+        changed_request.request_id = "register-a-9".into();
+        assert_eq!(
+            resolved.validate_for(&changed_request),
+            Err(LeaseDeliveryError::BindingMismatch)
+        );
+        let mut changed_generation = request.clone();
+        changed_generation.generation += 1;
+        assert_eq!(
+            resolved.validate_for(&changed_generation),
+            Err(LeaseDeliveryError::BindingMismatch)
+        );
+    }
+
+    #[test]
+    fn opaque_lease_handle_is_redacted_from_debug_output() {
+        let secret = SecretLeaseHandle::from("provider-handle-secret");
+        let debug = format!("{secret:?}");
+        assert_eq!(debug, "[REDACTED]");
+        assert!(!debug.contains("provider-handle-secret"));
+        let grant = DeliveredLease {
+            id: "secret-resource".into(),
+            kind: LeaseKind::Secret,
+            path: None,
+            name: None,
+            handle: Some(secret),
+            address: None,
+            egress: None,
+            epoch: None,
+        };
+        let debug = format!("{grant:?}");
+        assert!(!debug.contains("provider-handle-secret"));
+        assert!(debug.contains("[REDACTED]"));
     }
 
     #[test]
@@ -365,6 +598,24 @@ mod tests {
                 &[bad_address]
             ),
             Err(LeaseDeliveryError::InvalidGrantValue)
+        );
+        let mut invalid_egress = grant(LeaseKind::Network, None);
+        invalid_egress.egress.as_mut().unwrap()[0].host = "bad host".into();
+        assert_eq!(
+            validate_delivery(
+                &manifest(LeaseKind::Network, LeaseUse::Shared),
+                &[invalid_egress]
+            ),
+            Err(LeaseDeliveryError::InvalidGrantValue)
+        );
+        let mut ipv6_egress = grant(LeaseKind::Network, None);
+        ipv6_egress.egress.as_mut().unwrap()[0].host = "[2001:db8::1]".into();
+        assert_eq!(
+            validate_delivery(
+                &manifest(LeaseKind::Network, LeaseUse::Shared),
+                &[ipv6_egress]
+            ),
+            Ok(())
         );
     }
 

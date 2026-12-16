@@ -5,7 +5,7 @@
 //! expected worker. The resulting server-only session must stay attached to
 //! the same open socket and is invalidated on fence or dispatch revocation.
 
-use crate::broker::{self, PeerCredentials};
+use crate::broker::{self, PeerCredentials, StrictJson};
 use crate::capability_dispatch::{DispatchMutationReply, ReadinessEvidence};
 use crate::capability_launch::{
     CapabilityLaunchBinding, CapabilityLaunchRegistry, CapabilityWorkerPeerPolicy,
@@ -24,9 +24,192 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 4;
+pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 5;
 const MAX_HANDSHAKE_FRAME_BYTES: usize = 4096;
 const MAX_READINESS_FRAME_BYTES: usize = 4096;
+const MAX_REGISTER_FRAME_BYTES: usize = 65_536;
+const MAX_REGISTER_TIMEOUT_MS: u32 = 300_000;
+const CAPABILITY_WIRE_PROTOCOL_VERSION: u16 = 1;
+
+#[derive(Serialize)]
+struct WorkerRegisterFrame<'a> {
+    protocol_version: u16,
+    request_id: &'a str,
+    operation: &'static str,
+    payload: WorkerRegisterPayload<'a>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg(test)]
+struct ReceivedWorkerRegisterFrame {
+    protocol_version: u16,
+    request_id: String,
+    operation: String,
+    payload: ReceivedWorkerRegisterPayload,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg(test)]
+struct ReceivedWorkerRegisterPayload {
+    phase: String,
+    generation: u64,
+    timeout_ms: u32,
+    leases: Vec<crate::capability_lease_delivery::DeliveredLease>,
+}
+
+#[derive(Serialize)]
+struct WorkerRegisterPayload<'a> {
+    phase: &'static str,
+    generation: u64,
+    timeout_ms: u32,
+    leases: &'a [crate::capability_lease_delivery::DeliveredLease],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerLifecycleResponse {
+    protocol_version: u16,
+    request_id: String,
+    result: Result<StrictJson, WorkerLifecycleFault>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkerLifecycleFault {
+    InvalidRequest,
+    Denied,
+    NotFound,
+    Conflict,
+    Unavailable,
+    Timeout,
+    Uncertain,
+    ResourceExhausted,
+    BackendUnavailable,
+}
+
+/// Resolve, validate and deliver one ABI 1.1 `lifecycle/register` request over
+/// an authenticated worker session. The resolver must use only trusted,
+/// digest-pinned manifest and provider state. Its result is never persisted.
+/// The launch registry remains locked through the bounded exchange so revoke
+/// cannot race between liveness validation and authority delivery.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn register_worker_leases<
+    R: crate::capability_lease_delivery::CapabilityLeaseDeliveryResolver,
+>(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    registry: &Arc<Mutex<CapabilityLaunchRegistry>>,
+    session: &CapabilityWorkerSession,
+    request_id: &str,
+    register_timeout_ms: u32,
+    resolver: &mut R,
+) -> io::Result<()> {
+    if timeout.is_zero()
+        || register_timeout_ms == 0
+        || register_timeout_ms > MAX_REGISTER_TIMEOUT_MS
+        || !valid_worker_request_id(request_id)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid worker register request",
+        ));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
+
+    let binding = {
+        let state = registry
+            .lock()
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "worker registry lock poisoned"))?;
+        require_active_worker_session(stream, &state, session)?;
+        session.binding().clone()
+    };
+    let request = crate::capability_lease_delivery::CapabilityLeaseDeliveryRequest {
+        dispatch_id: binding.dispatch_id.clone(),
+        generation: binding.generation,
+        request_id: request_id.to_owned(),
+        manifest_digest: binding.manifest_digest.clone(),
+        sdk_leases: binding.sdk_leases.clone(),
+    };
+    let resolved = resolver.resolve(&request).map_err(|error| {
+        let kind = match error {
+            crate::capability_lease_delivery::CapabilityLeaseResolverError::Denied => {
+                io::ErrorKind::PermissionDenied
+            }
+            crate::capability_lease_delivery::CapabilityLeaseResolverError::Unavailable => {
+                io::ErrorKind::WouldBlock
+            }
+        };
+        io::Error::new(kind, "trusted worker lease resolution failed")
+    })?;
+    resolved
+        .validate_for(&request)
+        .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "invalid worker lease set"))?;
+
+    let frame = WorkerRegisterFrame {
+        protocol_version: CAPABILITY_WIRE_PROTOCOL_VERSION,
+        request_id,
+        operation: "lifecycle",
+        payload: WorkerRegisterPayload {
+            phase: "register",
+            generation: binding.generation,
+            timeout_ms: register_timeout_ms,
+            leases: &resolved.delivered_leases,
+        },
+    };
+    let mut state = registry
+        .lock()
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "worker registry lock poisoned"))?;
+    let peer = broker::peer_credentials(stream.as_raw_fd())?;
+    state
+        .with_active_session(session, peer, |current| {
+            if current != &binding {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "worker binding changed during lease resolution",
+                ));
+            }
+            broker::write_sensitive_json_frame_until(
+                stream,
+                &frame,
+                deadline,
+                MAX_REGISTER_FRAME_BYTES - 4,
+            )?;
+            let response: WorkerLifecycleResponse =
+                broker::read_json_frame_until(stream, deadline, MAX_REGISTER_FRAME_BYTES - 4)?;
+            if response.protocol_version != CAPABILITY_WIRE_PROTOCOL_VERSION
+                || response.request_id != request_id
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "worker register response binding mismatch",
+                ));
+            }
+            match response.result {
+                Ok(_) => Ok(()),
+                Err(_fault) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "worker rejected capability registration",
+                )),
+            }
+        })
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "worker session revoked during registration",
+            )
+        })?
+}
+
+fn valid_worker_request_id(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
 
 /// One independently served authenticated worker channel. Implementations
 /// must check `require_active_worker_session` before reads and hold the registry
@@ -426,7 +609,14 @@ pub fn receive_and_record_readiness(
 mod tests {
     use super::*;
     use crate::capability_launch::{CapabilityLaunchBinding, CapabilityLaunchRegistry};
+    use crate::capability_lease_delivery::{
+        CapabilityLeaseDeliveryRequest, CapabilityLeaseDeliveryResolver,
+        CapabilityLeaseResolverError, DeliveredLease, LeaseKind, LeaseUse, ManifestLease,
+        ResolvedCapabilityLeaseDelivery, SecretLeaseHandle,
+    };
     use crate::workload::LaunchSecret;
+    use serde_json::Value;
+    use sha2::Digest;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
@@ -482,12 +672,93 @@ mod tests {
             .to_owned()
     }
 
+    struct FixtureLeaseResolver {
+        wrong_digest: bool,
+        calls: usize,
+    }
+
+    impl CapabilityLeaseDeliveryResolver for FixtureLeaseResolver {
+        fn resolve(
+            &mut self,
+            request: &CapabilityLeaseDeliveryRequest,
+        ) -> Result<ResolvedCapabilityLeaseDelivery, CapabilityLeaseResolverError> {
+            self.calls += 1;
+            let mut manifest_digest = request.manifest_digest.clone();
+            if self.wrong_digest {
+                manifest_digest.replace_range(0..1, "b");
+            }
+            Ok(ResolvedCapabilityLeaseDelivery {
+                dispatch_id: request.dispatch_id.clone(),
+                generation: request.generation,
+                request_id: request.request_id.clone(),
+                manifest_digest,
+                sdk_leases: request.sdk_leases.clone(),
+                manifest_leases: vec![
+                    ManifestLease {
+                        id: "pty".into(),
+                        kind: LeaseKind::Port,
+                        use_kind: LeaseUse::Exclusive,
+                    },
+                    ManifestLease {
+                        id: "host-keys".into(),
+                        kind: LeaseKind::Secret,
+                        use_kind: LeaseUse::Shared,
+                    },
+                ],
+                delivered_leases: vec![
+                    DeliveredLease {
+                        id: "pty".into(),
+                        kind: LeaseKind::Port,
+                        path: None,
+                        name: None,
+                        handle: None,
+                        address: Some("127.0.0.1:9000".into()),
+                        egress: None,
+                        // SDK per-resource epoch; deliberately distinct from
+                        // the binding's OS workload fencing epoch (17).
+                        epoch: Some(44),
+                    },
+                    DeliveredLease {
+                        id: "host-keys".into(),
+                        kind: LeaseKind::Secret,
+                        path: None,
+                        name: None,
+                        handle: Some(SecretLeaseHandle::from("lease-handle-secret")),
+                        address: None,
+                        egress: None,
+                        epoch: None,
+                    },
+                ],
+            })
+        }
+    }
+
+    fn read_worker_registration(stream: &mut UnixStream) -> ReceivedWorkerRegisterFrame {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        broker::read_sensitive_json_frame_until(stream, deadline, MAX_REGISTER_FRAME_BYTES - 4)
+            .unwrap()
+    }
+
+    fn write_worker_json(stream: &mut UnixStream, value: &Value) {
+        let body = serde_json::to_vec(value).unwrap();
+        stream
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&body).unwrap();
+    }
+
+    fn registration_digest(frame: &ReceivedWorkerRegisterFrame) -> [u8; 32] {
+        let body = Zeroizing::new(serde_json::to_vec(frame).unwrap());
+        sha2::Sha256::digest(&body).into()
+    }
+
     #[test]
     fn hello_binds_handle_to_peer_and_revocation_invalidates_session() {
         let binding = CapabilityLaunchBinding {
             dispatch_id: "dispatch-worker".into(),
             generation: 5,
             workload_id: "workload-worker".into(),
+            manifest_digest: "a".repeat(64),
             sdk_leases: vec![
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "pty".into(),
@@ -578,11 +849,199 @@ mod tests {
     }
 
     #[test]
+    fn authenticated_register_resolves_exact_resources_and_sends_per_lease_epochs() {
+        let binding = CapabilityLaunchBinding {
+            dispatch_id: "dispatch-worker".into(),
+            generation: 5,
+            workload_id: "workload-worker".into(),
+            manifest_digest: "a".repeat(64),
+            sdk_leases: vec![
+                crate::capability_dispatch::SdkServiceDispatchLease {
+                    resource_id: "pty".into(),
+                    lease_id: "sdk-worker".into(),
+                    scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+                    scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                        crate::capability_dispatch::QualifiedRef {
+                            mesh: "mesh-worker".into(),
+                            id: "session-worker".into(),
+                        },
+                    ),
+                },
+                crate::capability_dispatch::SdkServiceDispatchLease {
+                    resource_id: "host-keys".into(),
+                    lease_id: "sdk-worker-2".into(),
+                    scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Principal,
+                    scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                        crate::capability_dispatch::QualifiedRef {
+                            mesh: "mesh-worker".into(),
+                            id: "principal-worker".into(),
+                        },
+                    ),
+                },
+            ],
+            resource_lease_id: "resource-worker".into(),
+            resource_fencing_epoch: 17,
+        };
+        let registry = Arc::new(Mutex::new(
+            CapabilityLaunchRegistry::new("/run/ozmad/register.sock".into()).unwrap(),
+        ));
+        let secret = registry.lock().unwrap().mint(binding).unwrap();
+        let handle = launch_handle(&secret);
+        drop(secret);
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        write_hello(&mut client, &handle);
+        let server_registry = Arc::clone(&registry);
+        let server = std::thread::spawn(move || {
+            let session = serve_worker_hello(
+                &mut server,
+                Duration::from_secs(2),
+                &mut server_registry.lock().unwrap(),
+                &mut CurrentUidPolicy,
+            )
+            .unwrap();
+            let mut resolver = FixtureLeaseResolver {
+                wrong_digest: false,
+                calls: 0,
+            };
+            register_worker_leases(
+                &mut server,
+                Duration::from_secs(2),
+                &server_registry,
+                &session,
+                "register-request-5",
+                5_000,
+                &mut resolver,
+            )
+            .unwrap();
+            register_worker_leases(
+                &mut server,
+                Duration::from_secs(2),
+                &server_registry,
+                &session,
+                "register-request-5",
+                5_000,
+                &mut resolver,
+            )
+            .unwrap();
+            assert_eq!(resolver.calls, 2);
+        });
+
+        let hello = read_response(&mut client);
+        assert!(hello.accepted);
+        let registration = read_worker_registration(&mut client);
+        assert_eq!(
+            registration.protocol_version,
+            CAPABILITY_WIRE_PROTOCOL_VERSION
+        );
+        assert_eq!(registration.request_id, "register-request-5");
+        assert_eq!(registration.operation, "lifecycle");
+        assert_eq!(registration.payload.phase, "register");
+        assert_eq!(registration.payload.generation, 5);
+        assert_eq!(registration.payload.timeout_ms, 5_000);
+        assert_eq!(registration.payload.leases.len(), 2);
+        assert_eq!(registration.payload.leases[0].id, "pty");
+        assert_eq!(registration.payload.leases[0].epoch, Some(44));
+        assert_eq!(registration.payload.leases[1].id, "host-keys");
+        assert_eq!(
+            registration.payload.leases[1]
+                .handle
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "lease-handle-secret"
+        );
+        assert_eq!(registration.payload.leases[1].epoch, None);
+        write_worker_json(
+            &mut client,
+            &serde_json::json!({
+                "protocol_version": 1,
+                "request_id": "register-request-5",
+                "result": {"Ok": {"registered": true}}
+            }),
+        );
+        let replay = read_worker_registration(&mut client);
+        assert_eq!(
+            registration_digest(&registration),
+            registration_digest(&replay)
+        );
+        write_worker_json(
+            &mut client,
+            &serde_json::json!({
+                "protocol_version": 1,
+                "request_id": "register-request-5",
+                "result": {"Ok": {"registered": true}}
+            }),
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn register_rejects_resolver_manifest_digest_mismatch_before_sending_grants() {
+        let binding = CapabilityLaunchBinding {
+            dispatch_id: "dispatch-worker".into(),
+            generation: 5,
+            workload_id: "workload-worker".into(),
+            manifest_digest: "a".repeat(64),
+            sdk_leases: vec![crate::capability_dispatch::SdkServiceDispatchLease {
+                resource_id: "pty".into(),
+                lease_id: "sdk-worker".into(),
+                scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+                scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                    crate::capability_dispatch::QualifiedRef {
+                        mesh: "mesh-worker".into(),
+                        id: "session-worker".into(),
+                    },
+                ),
+            }],
+            resource_lease_id: "resource-worker".into(),
+            resource_fencing_epoch: 17,
+        };
+        let registry = Arc::new(Mutex::new(
+            CapabilityLaunchRegistry::new("/run/ozmad/register-mismatch.sock".into()).unwrap(),
+        ));
+        let secret = registry.lock().unwrap().mint(binding).unwrap();
+        let handle = launch_handle(&secret);
+        drop(secret);
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        write_hello(&mut client, &handle);
+        let server_registry = Arc::clone(&registry);
+        let server = std::thread::spawn(move || {
+            let session = serve_worker_hello(
+                &mut server,
+                Duration::from_secs(2),
+                &mut server_registry.lock().unwrap(),
+                &mut CurrentUidPolicy,
+            )
+            .unwrap();
+            let mut resolver = FixtureLeaseResolver {
+                wrong_digest: true,
+                calls: 0,
+            };
+            let result = register_worker_leases(
+                &mut server,
+                Duration::from_secs(2),
+                &server_registry,
+                &session,
+                "register-request-5",
+                5_000,
+                &mut resolver,
+            );
+            assert_eq!(resolver.calls, 1);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        });
+        assert!(read_response(&mut client).accepted);
+        server.join().unwrap();
+        let mut byte = [0; 1];
+        assert_eq!(client.read(&mut byte).unwrap(), 0);
+    }
+
+    #[test]
     fn readiness_receive_is_bounded_and_matches_live_worker_binding() {
         let binding = CapabilityLaunchBinding {
             dispatch_id: "dispatch-worker".into(),
             generation: 5,
             workload_id: "workload-worker".into(),
+            manifest_digest: "a".repeat(64),
             sdk_leases: vec![
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "pty".into(),

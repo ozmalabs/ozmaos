@@ -13,10 +13,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::{Duration, Instant};
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(test, feature = "qemu-smoke")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use zeroize::Zeroizing;
 
 pub use ozmaos_broker_contracts::{
@@ -242,6 +239,34 @@ pub(crate) fn write_json_frame_until<T: Serialize>(
     }
     let length = u32::try_from(bytes.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "response too large"))?;
+    write_all_until(stream, &length.to_be_bytes(), deadline)?;
+    write_all_until(stream, &bytes, deadline)?;
+    stream.flush()
+}
+
+/// Write one bounded sensitive JSON frame and wipe the serialized body after
+/// transmission. Use for worker registration grants that may contain opaque
+/// resource handles; callers still validate the protocol-specific envelope.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)] // Production registration is not composed until trusted grants are configured.
+pub(crate) fn write_sensitive_json_frame_until<T: Serialize>(
+    stream: &mut UnixStream,
+    value: &T,
+    deadline: Instant,
+    max_frame_bytes: usize,
+) -> io::Result<()> {
+    let bytes = Zeroizing::new(
+        serde_json::to_vec(value)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid sensitive JSON"))?,
+    );
+    if bytes.is_empty() || bytes.len() > max_frame_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sensitive frame size is outside limits",
+        ));
+    }
+    let length = u32::try_from(bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "sensitive frame too large"))?;
     write_all_until(stream, &length.to_be_bytes(), deadline)?;
     write_all_until(stream, &bytes, deadline)?;
     stream.flush()

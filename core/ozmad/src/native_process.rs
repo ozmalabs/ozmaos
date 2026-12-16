@@ -1818,6 +1818,7 @@ exec /bin/sleep "$@" 2>> "$log"
             dispatch_id: "dispatch-worker-e2e".into(),
             generation: 1,
             workload_id: workload_id.as_str().into(),
+            manifest_digest: "a".repeat(64),
             sdk_leases: vec![crate::capability_dispatch::SdkServiceDispatchLease {
                 resource_id: "pty".into(),
                 lease_id: "sdk-lease-e2e".into(),
