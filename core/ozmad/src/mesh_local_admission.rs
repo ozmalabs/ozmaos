@@ -3526,6 +3526,7 @@ mod tests {
         use crate::capability_dispatch::{
             QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease,
         };
+        use crate::capability_launch::CapabilityLaunchRegistry;
         use crate::capability_worker_control::{
             CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityStartRequest,
             CapabilityWorkerControl, VerifiedWorkloadAuthority,
@@ -3607,21 +3608,25 @@ mod tests {
             crate::capability_dispatch::DispatchPhase::Prepared
         );
 
-        let start = || CapabilityStartRequest {
+        let mut launches =
+            CapabilityLaunchRegistry::new("/run/ozmad/capability.sock".into()).unwrap();
+        let launch_secret = control
+            .issue_launch_secret(&mut launches, "dispatch-1", 7)
+            .unwrap();
+        let start = |launch_secret| CapabilityStartRequest {
             request_id: "start-1".into(),
             dispatch_id: "dispatch-1".into(),
             expected_revision: revision,
             generation: 7,
-            launch_secret: Some(
-                crate::workload::LaunchSecret::new(
-                    "/run/ozmad/capability.sock".into(),
-                    "test-generation-handle".into(),
-                )
-                .unwrap(),
-            ),
+            launch_secret,
         };
         control
-            .start(&mut service, &mut backend, &authority, start())
+            .start(
+                &mut service,
+                &mut backend,
+                &authority,
+                start(Some(launch_secret)),
+            )
             .unwrap();
         control
             .start(
@@ -3630,7 +3635,7 @@ mod tests {
                 &authority,
                 CapabilityStartRequest {
                     launch_secret: None,
-                    ..start()
+                    ..start(None)
                 },
             )
             .unwrap();
@@ -3716,6 +3721,7 @@ mod tests {
         use crate::capability_dispatch::{
             QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease,
         };
+        use crate::capability_launch::CapabilityLaunchRegistry;
         use crate::capability_worker_control::{
             CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityStartRequest,
             CapabilityWorkerControl, VerifiedWorkloadAuthority,
@@ -3779,6 +3785,11 @@ mod tests {
                 },
             )
             .unwrap();
+        let mut launches =
+            CapabilityLaunchRegistry::new("/run/ozmad/capability.sock".into()).unwrap();
+        let launch_secret = control
+            .issue_launch_secret(&mut launches, "dispatch-revoke", 9)
+            .unwrap();
         control
             .start(
                 &mut service,
@@ -3789,13 +3800,7 @@ mod tests {
                     dispatch_id: "dispatch-revoke".into(),
                     expected_revision: prepared.workload.desired_revision.unwrap(),
                     generation: 9,
-                    launch_secret: Some(
-                        crate::workload::LaunchSecret::new(
-                            "/run/ozmad/capability.sock".into(),
-                            "revoke-generation-handle".into(),
-                        )
-                        .unwrap(),
-                    ),
+                    launch_secret: Some(launch_secret),
                 },
             )
             .unwrap();
@@ -3870,6 +3875,7 @@ mod tests {
         use crate::capability_dispatch::{
             QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease,
         };
+        use crate::capability_launch::CapabilityLaunchRegistry;
         use crate::capability_worker_control::{
             CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityStartRequest,
             CapabilityWorkerControl, CapabilityWorkerControlError, VerifiedWorkloadAuthority,
@@ -3932,18 +3938,17 @@ mod tests {
                 },
             )
             .unwrap();
+        let mut launches =
+            CapabilityLaunchRegistry::new("/run/ozmad/capability.sock".into()).unwrap();
+        let launch_secret = control
+            .issue_launch_secret(&mut launches, "dispatch-uncertain", 10)
+            .unwrap();
         let start = CapabilityStartRequest {
             request_id: "start-uncertain".into(),
             dispatch_id: "dispatch-uncertain".into(),
             expected_revision: prepared.workload.desired_revision.unwrap(),
             generation: 10,
-            launch_secret: Some(
-                crate::workload::LaunchSecret::new(
-                    "/run/ozmad/capability.sock".into(),
-                    "uncertain-generation-handle".into(),
-                )
-                .unwrap(),
-            ),
+            launch_secret: Some(launch_secret),
         };
         assert!(matches!(
             control.start(&mut service, &mut backend, &authority, start),
