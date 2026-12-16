@@ -5761,16 +5761,19 @@ explicit representation rather than inventing an end-user principal. The
 candidate's ABI 1.1 identity rules are greenfield; pins `549db9b` and
 `cb78be1` remain evidence only, and no compatibility path is required.
 
-The matching `provider_grant` JSON envelope does not make its authority
+The shared `provider_grant` JSON shape does not make its authority
 interchangeable. A4's grant is issued by a domain provider to authorize a
 capability's provider-backed effects, bound to route/method, principal/session,
-capability generation, dispatch, request and policy. OzmaOS's O1 request carries
-a similarly shaped token for the controller-to-Ozmad lifecycle call. The O1
-fixture currently uses synthetic grant context; production issuer, audience,
-claim binding, freshness and revocation verification are absent. Keep the two
-profiles' audiences and decisions separate; neither publisher trust nor an A4
-effect grant authorizes O1 lifecycle operations. Require both controller scope
-and Ozmad's own provider authorization for each O1 effect.
+capability generation, dispatch, request and policy. OzmaOS O1 now has its own
+schema-v3 `context.ozmad_control_authorization` field and `ozc1_` token
+namespace for controller-to-Ozmad lifecycle calls; A4 keeps
+`context.provider_grant` and `pg1_`. The O1 fixture currently uses synthetic
+authorization context; production issuer, audience, claim binding, freshness
+and revocation verification are absent. This is an unpublished API change, so
+O1 schema v2 is rejected with no compatibility path. Keep the profiles'
+audiences and decisions separate; neither publisher trust nor an A4 effect
+grant authorizes O1 lifecycle operations. Require both controller scope and
+Ozmad's own control authorization for each O1 effect.
 
 Dispatch-to-workload coverage for A4 is partial: `CapabilityDispatchRecord`
 persists qualified principal, instance and session, SDK lease identity/scope,

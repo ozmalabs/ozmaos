@@ -2,9 +2,10 @@
 //!
 //! This profile deliberately does not add operations to `contracts/broker`
 //! protocol v1. It defines independent framing and an accepted-stream serving
-//! path with injectable O1 authorizer/handler traits. Provider grant selectors
-//! and opaque tokens cross the boundary; claims and dispatch authority must
-//! be resolved from trusted state.
+//! path with injectable O1 authorizer/handler traits. O1 control-authorization
+//! selectors and opaque tokens cross the boundary; claims and dispatch
+//! authority must be resolved from trusted state. A4 `provider_grant` is a
+//! separate credential for capability effects at domain providers.
 
 use crate::broker::{self, BrokerFault, PeerCredentials, StrictJson};
 use crate::capability_dispatch::QualifiedRef;
@@ -19,7 +20,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
-pub const CAPABILITY_CONTROL_SCHEMA_VERSION: u16 = 2;
+pub const CAPABILITY_CONTROL_SCHEMA_VERSION: u16 = 3;
 pub const MAX_CAPABILITY_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_ID_BYTES: usize = 128;
 
@@ -37,64 +38,70 @@ pub enum CapabilityControlOperation {
     Revoke,
 }
 
-/// A4 provider grant context. Provider identities select tokens and do not
-/// convey authority; tokens remain opaque and claims are resolved internally.
+/// Controller-to-Ozmad lifecycle authorization. This is a distinct O1
+/// credential profile: it is not the A4 `provider_grant` used by a capability
+/// to authorize effects at a domain provider. Provider identities select
+/// tokens and do not convey authority; the O1 authorizer must resolve and
+/// verify each token against trusted Ozmad state.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilityControlContext {
-    pub provider_grant: ProviderGrantContext,
+    pub ozmad_control_authorization: OzmadControlAuthorizationContext,
 }
 
 impl std::fmt::Debug for CapabilityControlContext {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CapabilityControlContext")
-            .field("provider_grant", &self.provider_grant)
+            .field(
+                "ozmad_control_authorization",
+                &self.ozmad_control_authorization,
+            )
             .finish()
     }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ProviderGrantContext {
+pub struct OzmadControlAuthorizationContext {
     pub version: u16,
-    pub grants: Vec<ProviderGrantEntry>,
+    pub grants: Vec<OzmadControlAuthorizationEntry>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ProviderGrantEntry {
+pub struct OzmadControlAuthorizationEntry {
     pub provider: QualifiedRef,
     pub token: String,
 }
 
-impl std::fmt::Debug for ProviderGrantContext {
+impl std::fmt::Debug for OzmadControlAuthorizationContext {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("ProviderGrantContext")
+            .debug_struct("OzmadControlAuthorizationContext")
             .field("version", &self.version)
             .field("grants", &self.grants)
             .finish()
     }
 }
 
-impl std::fmt::Debug for ProviderGrantEntry {
+impl std::fmt::Debug for OzmadControlAuthorizationEntry {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("ProviderGrantEntry")
+            .debug_struct("OzmadControlAuthorizationEntry")
             .field("provider", &self.provider)
             .field("token", &"[REDACTED]")
             .finish()
     }
 }
 
-impl Drop for ProviderGrantEntry {
+impl Drop for OzmadControlAuthorizationEntry {
     fn drop(&mut self) {
         self.token.zeroize();
     }
 }
 
-impl ProviderGrantContext {
+impl OzmadControlAuthorizationContext {
     pub fn validate(&self) -> Result<(), BrokerFault> {
         use std::collections::BTreeSet;
         if self.version != 1 || self.grants.is_empty() || self.grants.len() > 64 {
@@ -106,7 +113,7 @@ impl ProviderGrantContext {
                 .provider
                 .validate()
                 .map_err(|_| BrokerFault::InvalidRequest)?;
-            if !valid_provider_grant(&grant.token)
+            if !valid_ozmad_control_authorization(&grant.token)
                 || !providers.insert((&grant.provider.mesh, &grant.provider.id))
             {
                 return Err(BrokerFault::InvalidRequest);
@@ -134,12 +141,12 @@ impl ProviderGrantContext {
     pub(crate) fn test_context() -> Self {
         Self {
             version: 1,
-            grants: vec![ProviderGrantEntry {
+            grants: vec![OzmadControlAuthorizationEntry {
                 provider: QualifiedRef {
                     mesh: "test-mesh".into(),
                     id: "test-provider".into(),
                 },
-                token: format!("pg1_{}", "A".repeat(43)),
+                token: format!("ozc1_{}", "A".repeat(43)),
             }],
         }
     }
@@ -177,7 +184,7 @@ impl CapabilityControlRequest {
                 .request_id
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-            || self.context.provider_grant.validate().is_err()
+            || self.context.ozmad_control_authorization.validate().is_err()
             || self.payload.dispatch_id.is_empty()
             || self.payload.dispatch_id.len() > MAX_REQUEST_ID_BYTES
             || !self
@@ -196,15 +203,15 @@ impl CapabilityControlRequest {
     }
 
     /// Canonical receipt input that binds the complete O1 request without
-    /// placing its bearer grant token in a durable receipt journal.
+    /// placing its bearer control-authorization token in a durable receipt journal.
     pub fn receipt_identity_bytes(&self) -> Result<Vec<u8>, BrokerFault> {
         #[derive(Serialize)]
         struct ReceiptContext<'a> {
             version: u16,
-            provider_grant: Vec<ReceiptProviderGrant<'a>>,
+            ozmad_control_authorization: Vec<ReceiptControlAuthorization<'a>>,
         }
         #[derive(Serialize)]
-        struct ReceiptProviderGrant<'a> {
+        struct ReceiptControlAuthorization<'a> {
             provider: &'a QualifiedRef,
             token_sha256: String,
         }
@@ -216,15 +223,15 @@ impl CapabilityControlRequest {
             context: ReceiptContext<'a>,
             payload: &'a CapabilityDispatchTarget,
         }
-        let context = &self.context.provider_grant;
-        let provider_grant = context
+        let context = &self.context.ozmad_control_authorization;
+        let ozmad_control_authorization = context
             .grants
             .iter()
-            .map(|grant| ReceiptProviderGrant {
+            .map(|grant| ReceiptControlAuthorization {
                 provider: &grant.provider,
                 token_sha256: {
                     let mut hasher = Sha256::new();
-                    hasher.update(b"OZMA-O1-RECEIPT-PROVIDER-GRANT\0v1\0");
+                    hasher.update(b"OZMA-O1-RECEIPT-CONTROL-AUTHORIZATION\0v1\0");
                     hasher.update(grant.token.as_bytes());
                     hasher
                         .finalize()
@@ -240,7 +247,7 @@ impl CapabilityControlRequest {
             operation: self.operation,
             context: ReceiptContext {
                 version: context.version,
-                provider_grant,
+                ozmad_control_authorization,
             },
             payload: &self.payload,
         })
@@ -248,10 +255,10 @@ impl CapabilityControlRequest {
     }
 }
 
-fn valid_provider_grant(value: &str) -> bool {
-    value.len() == 47
-        && value.starts_with("pg1_")
-        && value[4..]
+fn valid_ozmad_control_authorization(value: &str) -> bool {
+    value.len() == 48
+        && value.starts_with("ozc1_")
+        && value[5..]
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
 }
@@ -294,8 +301,8 @@ pub trait CapabilityControlAuthorizer {
 }
 
 /// O1 handler kept separate from broker v1's `RequestHandler<BrokerRequest>`.
-/// Effectful implementations must enforce both controller scope and the
-/// provider-verified grant at the effect boundary.
+/// Effectful implementations must enforce controller scope and the trusted
+/// Ozmad control authorization at the effect boundary.
 pub trait CapabilityControlHandler<C> {
     fn handle(
         &mut self,
@@ -592,8 +599,8 @@ mod tests {
     fn request(dispatch_id: &str) -> CapabilityControlRequest {
         CapabilityControlRequest {
             context: crate::capability_control_protocol::CapabilityControlContext {
-                provider_grant:
-                    crate::capability_control_protocol::ProviderGrantContext::test_context(),
+                ozmad_control_authorization:
+                    crate::capability_control_protocol::OzmadControlAuthorizationContext::test_context(),
             },
             schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
             request_id: "o1.start.1".into(),
@@ -656,8 +663,8 @@ mod tests {
     fn request_with_id(request_id: &str) -> CapabilityControlRequest {
         CapabilityControlRequest {
             context: crate::capability_control_protocol::CapabilityControlContext {
-                provider_grant:
-                    crate::capability_control_protocol::ProviderGrantContext::test_context(),
+                ozmad_control_authorization:
+                    crate::capability_control_protocol::OzmadControlAuthorizationContext::test_context(),
             },
             request_id: request_id.into(),
             ..request("dispatch-1")
@@ -797,8 +804,15 @@ mod tests {
 
     #[test]
     fn profile_is_independently_versioned_bounded_and_rejects_bad_ids() {
-        assert_eq!(CAPABILITY_CONTROL_SCHEMA_VERSION, 2);
+        assert_eq!(CAPABILITY_CONTROL_SCHEMA_VERSION, 3);
         assert!(request("d1").validate().is_ok());
+        let wire = serde_json::to_value(request("d1")).unwrap();
+        assert!(wire["context"]["ozmad_control_authorization"].is_object());
+        assert!(wire["context"]["provider_grant"].is_null());
+        assert_eq!(
+            wire["context"]["ozmad_control_authorization"]["grants"][0]["token"],
+            format!("ozc1_{}", "A".repeat(43))
+        );
         assert!(format!("{:?}", request("d1")).contains("[REDACTED]"));
         let receipt_bytes = request("d1").receipt_identity_bytes().unwrap();
         assert!(!String::from_utf8(receipt_bytes)
@@ -806,13 +820,21 @@ mod tests {
             .contains(&"A".repeat(43)));
 
         let mut invalid_grant = request("d1");
-        invalid_grant.context.provider_grant.grants[0].token =
+        invalid_grant.context.ozmad_control_authorization.grants[0].token =
             "signed-claims-are-not-a-grant".into();
         assert_eq!(invalid_grant.validate(), Err(BrokerFault::InvalidRequest));
+
+        let mut a4_token_in_o1 = request("d1");
+        a4_token_in_o1.context.ozmad_control_authorization.grants[0].token =
+            format!("pg1_{}", "A".repeat(43));
+        assert_eq!(a4_token_in_o1.validate(), Err(BrokerFault::InvalidRequest));
 
         let mut wrong_version = request("d1");
         wrong_version.schema_version = CAPABILITY_CONTROL_SCHEMA_VERSION + 1;
         assert_eq!(wrong_version.validate(), Err(BrokerFault::InvalidRequest));
+        let mut old_version = request("d1");
+        old_version.schema_version = 2;
+        assert_eq!(old_version.validate(), Err(BrokerFault::InvalidRequest));
 
         let mut invalid_id = request("d1");
         invalid_id.request_id = "bad/id".into();
@@ -823,8 +845,8 @@ mod tests {
 
         let capabilities = CapabilityControlRequest {
             context: crate::capability_control_protocol::CapabilityControlContext {
-                provider_grant:
-                    crate::capability_control_protocol::ProviderGrantContext::test_context(),
+                ozmad_control_authorization:
+                    crate::capability_control_protocol::OzmadControlAuthorizationContext::test_context(),
             },
             operation: CapabilityControlOperation::Capabilities,
             ..request("d1")
@@ -837,34 +859,42 @@ mod tests {
 
     #[test]
     fn strict_payload_rejects_nested_duplicate_keys_and_unknown_envelope_fields() {
-        let grant = format!("pg1_{}", "A".repeat(43));
+        let grant = format!("ozc1_{}", "A".repeat(43));
         let duplicate = format!(
-            r#"{{"schema_version":2,"request_id":"r1","operation":"start","context":{{"provider_grant":{{"version":1,"grants":[{{"provider":{{"mesh":"test-mesh","id":"test-provider"}},"token":"{grant}"}}]}}}},"payload":{{"dispatch_id":"d1","dispatch_id":"d2"}}}}"#
+            r#"{{"schema_version":3,"request_id":"r1","operation":"start","context":{{"ozmad_control_authorization":{{"version":1,"grants":[{{"provider":{{"mesh":"test-mesh","id":"test-provider"}},"token":"{grant}"}}]}}}},"payload":{{"dispatch_id":"d1","dispatch_id":"d2"}}}}"#
         );
         assert!(serde_json::from_str::<CapabilityControlRequest>(&duplicate).is_err());
 
         let unknown = format!(
-            r#"{{"schema_version":2,"request_id":"r1","operation":"start","context":{{"provider_grant":{{"version":1,"grants":[{{"provider":{{"mesh":"test-mesh","id":"test-provider"}},"token":"{grant}"}}]}},"controller":"claimed"}},"payload":{{"dispatch_id":"d1"}}}}"#
+            r#"{{"schema_version":3,"request_id":"r1","operation":"start","context":{{"ozmad_control_authorization":{{"version":1,"grants":[{{"provider":{{"mesh":"test-mesh","id":"test-provider"}},"token":"{grant}"}}]}},"controller":"claimed"}},"payload":{{"dispatch_id":"d1"}}}}"#
         );
         assert!(serde_json::from_str::<CapabilityControlRequest>(&unknown).is_err());
 
         let claimed_readiness = format!(
-            r#"{{"schema_version":2,"request_id":"r1","operation":"readiness","context":{{"provider_grant":{{"version":1,"grants":[{{"provider":{{"mesh":"test-mesh","id":"test-provider"}},"token":"pg1_{}"}}]}}}},"payload":{{"dispatch_id":"d1"}}}}"#,
+            r#"{{"schema_version":3,"request_id":"r1","operation":"readiness","context":{{"ozmad_control_authorization":{{"version":1,"grants":[{{"provider":{{"mesh":"test-mesh","id":"test-provider"}},"token":"ozc1_{}"}}]}}}},"payload":{{"dispatch_id":"d1"}}}}"#,
             "A".repeat(43)
         );
         assert!(serde_json::from_str::<CapabilityControlRequest>(&claimed_readiness).is_err());
+
+        // O1 is unpublished: the old `provider_grant` field and token domain
+        // are rejected rather than treated as lifecycle authority.
+        let old_profile = format!(
+            r#"{{"schema_version":2,"request_id":"r1","operation":"start","context":{{"provider_grant":{{"version":1,"grants":[{{"provider":{{"mesh":"test-mesh","id":"test-provider"}},"token":"pg1_{}"}}]}}}},"payload":{{"dispatch_id":"d1"}}}}"#,
+            "A".repeat(43)
+        );
+        assert!(serde_json::from_str::<CapabilityControlRequest>(&old_profile).is_err());
     }
 
     #[test]
-    fn provider_grants_are_qualified_unique_and_selected_by_provider_identity() {
-        let context = ProviderGrantContext::test_context();
+    fn ozmad_control_authorizations_are_qualified_unique_and_selected_by_provider_identity() {
+        let context = OzmadControlAuthorizationContext::test_context();
         let provider = QualifiedRef {
             mesh: "test-mesh".into(),
             id: "test-provider".into(),
         };
         assert_eq!(
             context.token_for_provider(&provider).unwrap(),
-            format!("pg1_{}", "A".repeat(43))
+            format!("ozc1_{}", "A".repeat(43))
         );
         assert_eq!(
             context.token_for_provider(&QualifiedRef {
@@ -874,17 +904,19 @@ mod tests {
             Err(BrokerFault::Denied)
         );
 
-        let mut duplicate_provider = ProviderGrantContext::test_context();
-        duplicate_provider.grants.push(ProviderGrantEntry {
-            provider,
-            token: format!("pg1_{}", "B".repeat(43)),
-        });
+        let mut duplicate_provider = OzmadControlAuthorizationContext::test_context();
+        duplicate_provider
+            .grants
+            .push(OzmadControlAuthorizationEntry {
+                provider,
+                token: format!("ozc1_{}", "B".repeat(43)),
+            });
         assert_eq!(
             duplicate_provider.validate(),
             Err(BrokerFault::InvalidRequest)
         );
 
-        let mut unsupported_version = ProviderGrantContext::test_context();
+        let mut unsupported_version = OzmadControlAuthorizationContext::test_context();
         unsupported_version.version = 2;
         assert_eq!(
             unsupported_version.validate(),

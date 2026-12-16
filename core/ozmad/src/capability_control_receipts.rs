@@ -648,8 +648,8 @@ mod tests {
     fn control_request(request_id: &str, dispatch_id: &str) -> CapabilityControlRequest {
         CapabilityControlRequest {
             context: crate::capability_control_protocol::CapabilityControlContext {
-                provider_grant:
-                    crate::capability_control_protocol::ProviderGrantContext::test_context(),
+                ozmad_control_authorization:
+                    crate::capability_control_protocol::OzmadControlAuthorizationContext::test_context(),
             },
             schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
             request_id: request_id.into(),

@@ -2,10 +2,10 @@
 //!
 //! This module is compiled only for tests or the QEMU smoke feature. A caller
 //! must build `AuthorizedCapabilityLifecycle` after authenticating the O1
-//! socket peer, checking controller scope and provider grant, and resolving
-//! the workload authority from trusted state. Production controller identity,
-//! provider-grant verification, and endpoint receipt composition are not yet
-//! implemented.
+//! socket peer, checking controller scope and Ozmad control authorization,
+//! and resolving the workload authority from trusted state. Production
+//! controller identity, control-authorization verification, and endpoint
+//! receipt composition are not yet implemented.
 
 use crate::broker::{BrokerFault, StrictJson};
 use crate::capability_control_protocol::{

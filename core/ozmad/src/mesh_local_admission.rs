@@ -3294,8 +3294,8 @@ mod tests {
             .unwrap();
             let request = CapabilityControlRequest {
                 context: crate::capability_control_protocol::CapabilityControlContext {
-                    provider_grant:
-                        crate::capability_control_protocol::ProviderGrantContext::test_context(),
+                    ozmad_control_authorization:
+                        crate::capability_control_protocol::OzmadControlAuthorizationContext::test_context(),
                 },
                 schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
                 request_id,
@@ -3375,8 +3375,8 @@ mod tests {
             .unwrap();
             let request = CapabilityControlRequest {
                 context: crate::capability_control_protocol::CapabilityControlContext {
-                    provider_grant:
-                        crate::capability_control_protocol::ProviderGrantContext::test_context(),
+                    ozmad_control_authorization:
+                        crate::capability_control_protocol::OzmadControlAuthorizationContext::test_context(),
                 },
                 schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
                 request_id: "p2-native-observe-ready".into(),
@@ -3494,8 +3494,8 @@ mod tests {
             .unwrap();
             let request = CapabilityControlRequest {
                 context: crate::capability_control_protocol::CapabilityControlContext {
-                    provider_grant:
-                        crate::capability_control_protocol::ProviderGrantContext::test_context(),
+                    ozmad_control_authorization:
+                        crate::capability_control_protocol::OzmadControlAuthorizationContext::test_context(),
                 },
                 schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
                 request_id: stop_request_id,
