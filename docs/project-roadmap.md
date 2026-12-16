@@ -6087,3 +6087,23 @@ new journal format is greenfield v2; compatibility with unpublished v1
 development snapshots is not required. Focused O1 tests cover expiry and
 boot-revoked compaction, receipt retention, issue-key replay denial, and
 reopen.
+
+### Controller adapter restart-state candidate (2026-12-16)
+
+Controller branch `codex/controller-o1-backend` commit `9244974e7` adds a
+bounded, checksummed, atomic adapter-state journal for dispatch bindings and
+successful applied revisions. Its owner-only directory and nonblocking
+single-writer lock prevent concurrent adapter owners; corruption and a second
+writer fail closed, persistence errors poison the live backend, and O1 tokens
+and launch secrets are not stored. A local protocol-fixture test performs
+Prepare and Start, reopens the adapter, restores the binding/revision, and
+issues Reconcile. The controller workload package reports 33 passing tests,
+warnings-denied Clippy, formatting, and diff checks.
+
+This is a controller-side restart-state primitive, not joined P2 evidence: the
+test does not call Ozmad's authenticated owner endpoint, Supervisor still
+requires native PID/signal operations, and Ozmad same-owner worker adoption is
+unsupported. The next joint step is to connect the adapter to authenticated
+O1 issuance and Ozmad's single effectful owner/receipt path, then run the full
+admit/start/readiness/interrupted-reply/restart/reconcile/revoke/stop/cleanup
+fixture. Joined P2 remains open.
