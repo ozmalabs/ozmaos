@@ -402,7 +402,7 @@ struct ReadinessHandler {
     expected_gid: u32,
     expected_cgroup_leaf: String,
     closed: Arc<AtomicBool>,
-    result_tx: mpsc::Sender<(u32, bool, bool)>,
+    result_tx: mpsc::Sender<(u32, bool, bool, ReadinessEvidence)>,
 }
 
 impl CapabilityWorkerChannelHandler for ReadinessHandler {
@@ -458,7 +458,7 @@ impl CapabilityWorkerChannelHandler for ReadinessHandler {
             &self.request_id,
             &mut control,
         );
-        let (peer, mutation) = match result {
+        let (peer, evidence, mutation) = match result {
             Ok(value) => value,
             Err(error) => {
                 let _ = fs::write(
@@ -495,7 +495,7 @@ impl CapabilityWorkerChannelHandler for ReadinessHandler {
         drop(control);
         if self
             .result_tx
-            .send((peer.pid, mutation.replayed, status_is_valid))
+            .send((peer.pid, mutation.replayed, status_is_valid, evidence))
             .is_err()
         {
             return;
@@ -1724,7 +1724,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     let replay = control
         .record_readiness(
             &fixture_request(&fixture, "readiness_exact_retry"),
-            readiness.clone(),
+            ready.3.clone(),
         )
         .map_err(io::Error::other)?;
     if !replay.replayed {

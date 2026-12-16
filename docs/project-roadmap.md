@@ -5838,3 +5838,20 @@ anti-reuse persistence before handle delivery; it does not restore volatile
 handles or active worker sessions, implement same-owner worker adoption, or
 transfer leases atomically across journals. A4 kind-specific lease grants and
 exact manifest resource coverage also remain open.
+
+### QEMU P2 replay correction (2026-12-16)
+
+An actual cgroup-v2 QEMU guest run found that the readiness lost-reply retry
+used placeholder evidence rather than the exact worker-authenticated evidence.
+The receive path now returns the validated readiness record to the fixture,
+which replays that exact record after journal reopen. The corrected guest run
+passed with one live owner, one committed start effect, authenticated
+readiness, revoke/fence, late-readiness denial and cleanup. The development
+report is retained at
+[`evidence/capability-p2-qemu-2026-12-16.json`](evidence/capability-p2-qemu-2026-12-16.json)
+with its guest log. Report SHA-256:
+`43bf0ad6cc0349d9fdb5c282f13cb97388713def829a9913252e0c6cc9c439f4`;
+fixture SHA-256 remains
+`545bde19801149c67da641cdcbe1d743b6b202d5fd2308f2228e8dc6e6c1dfbc`.
+Qualification remains `none`; the run still uses synthetic authority and
+does not establish production O1 or joined controller P2.

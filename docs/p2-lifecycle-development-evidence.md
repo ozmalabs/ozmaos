@@ -310,6 +310,31 @@ does not run that adapter. The QEMU peer/grant authority and receipt scope
 remain synthetic, and actual Supervisor restart adoption, production O1
 composition, and joined P2 remain open.
 
+### P2 QEMU rerun with journaled launch and readiness replay (2026-12-16)
+
+The cgroup-v2 P2 guest was rerun against the local Ubuntu 6.8.0-155 kernel
+package and QEMU 8.2.2 after the launch-intent changes. The first attempt
+exposed a fixture bug: the post-reopen readiness retry used a placeholder OS
+resource lease ID instead of the worker's authenticated readiness record. The
+worker-channel receive path now returns the validated evidence, and the fixture
+retries those exact bytes. The native-process authenticated-worker selector
+passes, and the QEMU runner reports a valid development-only P2 result.
+
+The guest observed one owner and one committed start effect, hard cgroup
+containment, authenticated readiness, exact replay after reopening the
+dispatch journal, revoke/fence, denial of late readiness, and cleanup. The
+fixture digest remains
+`545bde19801149c67da641cdcbe1d743b6b202d5fd2308f2228e8dc6e6c1dfbc`;
+report SHA-256 is
+`43bf0ad6cc0349d9fdb5c282f13cb97388713def829a9913252e0c6cc9c439f4` and guest-log SHA-256 is
+`09f5b3a69a675b54c62d3ca7973ad8396a4445b353fe194927f6aa8840b68145`.
+The retained report and log are
+[`capability-p2-qemu-2026-12-16.json`](evidence/capability-p2-qemu-2026-12-16.json)
+and [`capability-p2-qemu-2026-12-16.log`](evidence/capability-p2-qemu-2026-12-16.log).
+Qualification remains `none`. Synthetic authority, missing production O1
+composition, unsupported same-owner process adoption, and the absent Kiro
+`WorkloadBackend` run mean the joined P2 gate remains open.
+
 ### A4.4 worker lease handoff (2026-12-16)
 
 The worker launch channel is version 2. Its authenticated welcome now returns

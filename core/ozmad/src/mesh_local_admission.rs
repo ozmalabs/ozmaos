@@ -2467,7 +2467,7 @@ mod tests {
             {
                 return;
             }
-            let (peer, mutation_reply) = {
+            let (peer, evidence, mutation_reply) = {
                 let Ok(mut control) =
                     crate::capability_worker_control::CapabilityWorkerControl::open(
                         &self.dispatch_path,
@@ -2492,7 +2492,7 @@ mod tests {
                 .ready_tx
                 .send(P2WorkerReadiness {
                     peer_pid: peer.pid,
-                    evidence: self.expected.clone(),
+                    evidence,
                     mutation_reply,
                 })
                 .is_err()

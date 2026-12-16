@@ -406,8 +406,8 @@ pub fn receive_and_record_readiness(
     expected_desired_revision: u64,
     request_id: &str,
     control: &mut CapabilityWorkerControl,
-) -> io::Result<(PeerCredentials, DispatchMutationReply)> {
-    let (peer, _evidence, reply) = receive_bound_readiness_with(
+) -> io::Result<(PeerCredentials, ReadinessEvidence, DispatchMutationReply)> {
+    let (peer, evidence, reply) = receive_bound_readiness_with(
         stream,
         timeout,
         registry,
@@ -419,7 +419,7 @@ pub fn receive_and_record_readiness(
                 .map_err(|error: CapabilityWorkerControlError| io::Error::other(error.to_string()))
         },
     )?;
-    Ok((peer, reply))
+    Ok((peer, evidence, reply))
 }
 
 #[cfg(test)]
