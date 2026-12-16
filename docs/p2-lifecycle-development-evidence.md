@@ -537,3 +537,34 @@ synthetic, production provider-effect grants are absent, process tree
 containment is Unsupported, process stop is best-effort, and same-owner
 adoption after an Ozmad restart remains fail-closed. Joined production P2
 remains open; this is not host containment evidence.
+
+### QEMU-feature reconnect owner and lost-acceptance retry (2026-12-17)
+
+Commit `4870a08` (integrated into main as `514fdbc`) adds an explicit
+`qemu-smoke` reconnect owner. It resolves a pidfd-held native recovery
+candidate to the durable dispatch and current membership/resource lease,
+authenticates the reconnect secret against the kernel peer PID, commits the
+adoption receipt, readmits the current lease, and transfers the same process
+into backend ownership. The worker handshake is version 6; this unpublished
+format has no legacy compatibility target. Launch and reconnect credentials
+remain separate.
+
+The socket-pair integration test forces the first acceptance reply to fail
+after adoption, then retries the exact reconnect. It passes with one adopted
+process, one durable receipt digest, one returned worker session, and no
+second launch. The test also covers expired membership, stale lease identity,
+no-owner denial, and response-write failure cleanup. Focused reconnect tests
+passed 4/4; receipt/reopen 1/1; adoption denial/positive path 1/1; launch
+handshake 1/1; `cargo fmt --check` and warnings-denied Clippy passed. The
+frame-read, owner-work, and response-write windows are separately bounded at
+the caller timeout, 30 seconds, and 2 seconds. Synchronous filesystem
+operations cannot be interrupted mid-call; over-budget results close the
+provisional session and require an exact retry.
+
+This is host-side QEMU-feature evidence using a socket pair and synthetic
+cgroup/recovery fixture, not a booted QEMU guest or an installed Supervisor
+restart path. The owner is not installed in production; trusted authority
+issuance, production listener composition, Kiro's `WorkloadBackend` adapter,
+provider grants/effect authorization, real cross-process Supervisor restart,
+and joined P2 acceptance remain open. Do not count this as A4 dispatch-to-
+workload or production O1 completion.

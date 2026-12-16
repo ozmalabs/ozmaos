@@ -6698,3 +6698,28 @@ suite itself retains the normal short, sticky `/tmp` ancestry required by its
 Unix socket and trusted-path checks. Focused `qemu-smoke` reconnect proof and
 receipt selectors also passed. These remain unit/selector evidence and do not
 establish actual restart adoption or joined P2.
+
+### QEMU-feature O1 reconnect adoption increment (2026-12-17)
+
+Commit `514fdbc` adds a QEMU-feature reconnect owner joining the pidfd-held
+native recovery candidate, durable dispatch record, current signed membership,
+resource-lease readmission, adoption receipt, backend ownership, and fresh
+worker session. Handshake schema 6 is greenfield; no unpublished v5 migration
+or compatibility path is required. Launch and reconnect credentials stay
+separate. The caller's hello-read window, owner work, and acceptance response
+have separate budgets: the caller-selected frame timeout, 30 seconds for owner
+work, and a fresh 2-second response timeout. Synchronous filesystem calls
+cannot be interrupted; late results close the provisional session and require
+an exact reconnect retry.
+
+Focused host tests pass for exact candidate proof/readmission and expiry
+denial, no-owner fail-closed behavior, launch handshake, and lost-acceptance
+retry over a Unix socket pair. The retry preserves one adopted process and
+the exact durable receipt while opening one new session. Formatting and
+warnings-denied Clippy pass. This is QEMU-feature host-side evidence with a
+synthetic recovery/cgroup fixture; it is not a booted guest or Supervisor
+restart. Production still does not install a trusted reconnect owner, and
+controller identity/authorization, provider-grant effect enforcement,
+production receipt policy, Kiro's backend adapter, hot-swap transfer, and
+joined P2 remain open. A4 dispatch-to-workload coverage is therefore still
+partial.
