@@ -15,7 +15,7 @@ use crate::controller_peer_policy::{ControllerPeerContext, VerifiedControllerPee
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -30,9 +30,10 @@ const TOKEN_PREFIX: &str = "ozc1_";
 const TOKEN_BYTES: usize = 32;
 const MAX_GRANTS: usize = 16_384;
 const MAX_REVOCATIONS: usize = 16_384;
+const MAX_ISSUE_TOMBSTONES: usize = 16_384;
 const MAX_JOURNAL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_GRANT_TTL_MS: u64 = 30_000;
-const JOURNAL_VERSION: u32 = 1;
+const JOURNAL_VERSION: u32 = 2;
 const TOKEN_HASH_DOMAIN: &[u8] = b"ozmaos.o1-control-grant.token-hash.v1\0";
 const JOURNAL_DOMAIN: &[u8] = b"ozmaos.o1-control-grant-journal.v1\0";
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -157,6 +158,19 @@ struct Snapshot {
     boot_epoch: String,
     grants: Vec<GrantRecord>,
     revocations: Vec<RevocationReceipt>,
+    issue_tombstones: Vec<IssueTombstone>,
+}
+
+/// Minimal durable replay marker retained after an expired grant is compacted.
+/// Rejecting reuse of this scoped request ID preserves issuance conflict
+/// behavior without keeping the token hash and full dispatch claims forever.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueTombstone {
+    controller_id: String,
+    dispatch_id: String,
+    operation: CapabilityControlOperation,
+    request_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +235,7 @@ pub struct O1ControlGrantRegistry<C: O1ControlClock = KernelO1ControlClock> {
     boot_epoch: String,
     grants: BTreeMap<[u8; 32], GrantRecord>,
     revocations: BTreeMap<String, RevocationReceipt>,
+    issue_tombstones: BTreeSet<IssueTombstone>,
     path: PathBuf,
     clock: C,
     #[cfg(unix)]
@@ -291,6 +306,7 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
                     .into_iter()
                     .map(|receipt| (receipt.request_id.clone(), receipt))
                     .collect(),
+                issue_tombstones: snapshot.issue_tombstones.into_iter().collect(),
                 path,
                 clock,
                 #[cfg(unix)]
@@ -305,6 +321,7 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
                 boot_epoch: boot_epoch.clone(),
                 grants: BTreeMap::new(),
                 revocations: BTreeMap::new(),
+                issue_tombstones: BTreeSet::new(),
                 path,
                 clock,
                 #[cfg(unix)]
@@ -361,9 +378,13 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
                 && record.claims.dispatch_id == claims.dispatch_id
                 && record.claims.operation == claims.operation
                 && record.claims.request_id == claims.request_id
-        }) {
+        }) || self.issue_tombstones.contains(&issue_tombstone(&claims))
+        {
             return Err(O1GrantStoreError::Conflict);
         }
+        // Reclaim expired claim rows before adding another grant so the
+        // bounded journal does not fail on stale, non-authorizing entries.
+        self.compact_expired()?;
         let mut secret = [0u8; TOKEN_BYTES];
         aws_lc_rs::rand::fill(&mut secret).map_err(|_| O1GrantStoreError::Unavailable)?;
         let encoded = Zeroizing::new(format!("{TOKEN_PREFIX}{}", base64url_encode(&secret)));
@@ -481,6 +502,55 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
         Ok(revision)
     }
 
+    /// Remove expired, unrevoked grant claims and token hashes while retaining
+    /// compact request-ID tombstones. This frees journal space without making
+    /// an old issuance request eligible for a fresh grant after compaction.
+    /// Revoked grants stay until receipt compaction has an explicit retry
+    /// horizon; revocation receipts are never discarded here.
+    pub(crate) fn compact_expired(&mut self) -> Result<usize, O1GrantStoreError> {
+        self.ensure_healthy()?;
+        let now_ms = self.checked_now()?;
+        let expired: Vec<_> = self
+            .grants
+            .iter()
+            .filter(|(_, record)| {
+                record.revoked_at_revision.is_none() && record.expires_at_ms <= now_ms
+            })
+            .map(|(hash, record)| (*hash, issue_tombstone(&record.claims)))
+            .collect();
+        if expired.is_empty() {
+            return Ok(0);
+        }
+        if self
+            .issue_tombstones
+            .len()
+            .checked_add(expired.len())
+            .is_none_or(|count| count > MAX_ISSUE_TOMBSTONES)
+        {
+            return Err(O1GrantStoreError::Full);
+        }
+        if expired
+            .iter()
+            .any(|(_, tombstone)| self.issue_tombstones.contains(tombstone))
+        {
+            return Err(O1GrantStoreError::Corrupt);
+        }
+        let mut removed = Vec::with_capacity(expired.len());
+        for (hash, tombstone) in &expired {
+            let record = self.grants.remove(hash).ok_or(O1GrantStoreError::Corrupt)?;
+            self.issue_tombstones.insert(tombstone.clone());
+            removed.push((*hash, record, tombstone.clone()));
+        }
+        if let Err(error) = self.persist() {
+            for (hash, record, tombstone) in removed {
+                self.grants.insert(hash, record);
+                self.issue_tombstones.remove(&tombstone);
+            }
+            return Err(error);
+        }
+        Ok(expired.len())
+    }
+
     fn checked_now(&self) -> Result<u64, O1GrantStoreError> {
         self.ensure_healthy()?;
         if self
@@ -505,7 +575,10 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
     }
 
     fn persist(&self) -> Result<(), O1GrantStoreError> {
-        if self.grants.len() > MAX_GRANTS || self.revocations.len() > MAX_REVOCATIONS {
+        if self.grants.len() > MAX_GRANTS
+            || self.revocations.len() > MAX_REVOCATIONS
+            || self.issue_tombstones.len() > MAX_ISSUE_TOMBSTONES
+        {
             return Err(O1GrantStoreError::Full);
         }
         let snapshot = Snapshot {
@@ -517,6 +590,7 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
             boot_epoch: self.boot_epoch.clone(),
             grants: self.grants.values().cloned().collect(),
             revocations: self.revocations.values().cloned().collect(),
+            issue_tombstones: self.issue_tombstones.iter().cloned().collect(),
         };
         let envelope = Envelope {
             format_version: JOURNAL_VERSION,
@@ -643,6 +717,15 @@ fn claims_for_intent(
         resource_lease_id: record.ozma_resource_lease_id.clone(),
         resource_fencing_epoch: record.ozma_resource_fencing_epoch,
     })
+}
+
+fn issue_tombstone(claims: &O1ControlGrantClaims) -> IssueTombstone {
+    IssueTombstone {
+        controller_id: claims.controller_id.clone(),
+        dispatch_id: claims.dispatch_id.clone(),
+        operation: claims.operation,
+        request_id: claims.request_id.clone(),
+    }
 }
 
 fn map_store_error(error: O1GrantStoreError) -> BrokerFault {
@@ -1053,6 +1136,7 @@ mod tests {
             boot_epoch: registry.boot_epoch.clone(),
             grants: registry.grants.values().cloned().collect(),
             revocations: registry.revocations.values().cloned().collect(),
+            issue_tombstones: registry.issue_tombstones.iter().cloned().collect(),
         };
         assert!(validate_snapshot_records(&snapshot).is_ok());
         snapshot.revocations[0].revision += 1;
@@ -1127,6 +1211,63 @@ mod tests {
         drop(token);
         fs::remove_dir_all(directory).unwrap();
     }
+
+    #[test]
+    fn expiry_compaction_preserves_issue_replay_denial_after_reopen() {
+        let (directory, path) = directory();
+        let (issuer, provider) = authorities();
+        let clock = FakeClock::new();
+        let mut registry = open(
+            path.clone(),
+            issuer.clone(),
+            provider.clone(),
+            clock.clone(),
+        );
+        let token = issue(&mut registry, "request-1");
+        let token_text = token.expose_for_delivery().to_owned();
+        clock.now_ms.set(6000);
+
+        assert_eq!(registry.compact_expired(), Ok(1));
+        assert!(registry.grants.is_empty());
+        assert_eq!(registry.issue_tombstones.len(), 1);
+        assert_eq!(
+            verify(
+                &mut registry,
+                "request-1",
+                &token_text,
+                &resolved(),
+                controller(CapabilityControlOperation::Start).controller(),
+            ),
+            Err(BrokerFault::Denied)
+        );
+        assert!(matches!(
+            registry.issue_for_control_intent(
+                &controller(CapabilityControlOperation::Start),
+                &resolved(),
+                "request-1",
+                5000,
+            ),
+            Err(O1GrantStoreError::Conflict)
+        ));
+        drop(registry);
+
+        let mut reopened = open(path, issuer, provider, clock);
+        assert_eq!(reopened.grants.len(), 0);
+        assert_eq!(reopened.issue_tombstones.len(), 1);
+        assert_eq!(reopened.compact_expired(), Ok(0));
+        assert!(matches!(
+            reopened.issue_for_control_intent(
+                &controller(CapabilityControlOperation::Start),
+                &resolved(),
+                "request-1",
+                5000,
+            ),
+            Err(O1GrantStoreError::Conflict)
+        ));
+        drop(reopened);
+        drop(token);
+        fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 fn checksum(snapshot: &Snapshot) -> Result<String, O1GrantStoreError> {
@@ -1175,6 +1316,7 @@ fn read_snapshot(
         || envelope.snapshot.policy_revision == 0
         || envelope.snapshot.grants.len() > MAX_GRANTS
         || envelope.snapshot.revocations.len() > MAX_REVOCATIONS
+        || envelope.snapshot.issue_tombstones.len() > MAX_ISSUE_TOMBSTONES
         || !constant_time_hex_eq(&envelope.checksum, &checksum(&envelope.snapshot)?)
     {
         return Err(O1GrantStoreError::Corrupt);
@@ -1185,6 +1327,7 @@ fn read_snapshot(
 
 fn validate_snapshot_records(snapshot: &Snapshot) -> Result<(), O1GrantStoreError> {
     let mut grants = BTreeMap::new();
+    let mut issue_keys = BTreeSet::new();
     for record in &snapshot.grants {
         if record.policy_revision == 0
             || record.policy_revision > snapshot.policy_revision
@@ -1193,10 +1336,22 @@ fn validate_snapshot_records(snapshot: &Snapshot) -> Result<(), O1GrantStoreErro
             || record.claims.issuer != snapshot.issuer
             || record.claims.provider != snapshot.provider
             || !valid_claims(&record.claims)
+            || !issue_keys.insert(issue_tombstone(&record.claims))
             || record
                 .revoked_at_revision
                 .is_some_and(|revision| revision == 0 || revision > snapshot.revocation_revision)
             || grants.insert(record.token_hash, record).is_some()
+        {
+            return Err(O1GrantStoreError::Corrupt);
+        }
+    }
+    let mut tombstones = BTreeSet::new();
+    for tombstone in &snapshot.issue_tombstones {
+        if !valid_id(&tombstone.controller_id)
+            || !valid_id(&tombstone.dispatch_id)
+            || !valid_id(&tombstone.request_id)
+            || !issue_keys.insert(tombstone.clone())
+            || !tombstones.insert(tombstone)
         {
             return Err(O1GrantStoreError::Corrupt);
         }
