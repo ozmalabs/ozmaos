@@ -1116,7 +1116,7 @@ mod tests {
             .1;
         let peer = crate::broker::peer_credentials(stream.as_raw_fd()).unwrap();
         registry
-            .authenticate(&handle, peer, &mut AllowWorker)
+            .authenticate(handle, peer, &mut AllowWorker)
             .unwrap()
     }
 
