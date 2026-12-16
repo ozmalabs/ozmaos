@@ -655,11 +655,20 @@ The P2 readiness audit found no controller `OzmadWorkloadBackend` adapter or
 joined runner in P1 (`ozma-p1`, `controller-migration/p1-grid`, `733d4ab04`)
 or B1 (`ozma-b1`, `controller-migration/b1-capability`, `ab753a4e5`). A
 separate controller candidate branch `codex/controller-o1-backend` now
-parameterizes `Supervisor` over `SupervisorBackend` (`8a9fda505`) and adds a
-focused injected-backend test (`43deeab5d`). That test wraps the native backend
-and proves the supervisor routes operations through the trait; it does not
-implement `OzmadWorkloadBackend`, call the O1 provider, or pass joined P2. B1
-still supplies only the conventional-host supervisor. The selector
+parameterizes `Supervisor` over `SupervisorBackend` (`8a9fda505`), tests that
+injected seam (`43deeab5d`), and adds a transport-backed `OzmadWorkloadBackend`
+client (`f56cd9afd`). It sends O1 schema-v3 requests over a peer-checked Unix
+socket, keeps `ozc1_` lifecycle authorization separate from A4 `pg1_` grants,
+uses deterministic effect request IDs and exact credential replay, omits the
+controller launch secret, reports unsupported enforcement until authenticated
+capabilities are returned, and requires fence/drain release before Stop
+succeeds. Its 30 package tests and focused 8-test O1 selector pass with
+warnings-denied Clippy. Those tests use a local protocol fixture, not the
+OzmaOS endpoint. The candidate remains separate from `Supervisor`: B1's
+`SupervisorBackend` still requires native PID/signal/termination operations,
+and the production O1 listener, trusted credential issuer and joined fixture
+are absent. The injected-backend test alone does not prove controller-to-O1
+execution. B1 still supplies the conventional-host supervisor. The selector
 `p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup` in
 `mesh_local_admission.rs` remains a fake-backend coordinator check. Its native
 process companion and the QEMU probe cover the worker channel and development

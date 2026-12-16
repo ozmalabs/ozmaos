@@ -123,7 +123,7 @@ pub fn register_worker_leases<
     let binding = {
         let state = registry
             .lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "worker registry lock poisoned"))?;
+            .map_err(|_| io::Error::other("worker registry lock poisoned"))?;
         require_active_worker_session(stream, &state, session)?;
         session.binding().clone()
     };
@@ -162,7 +162,7 @@ pub fn register_worker_leases<
     };
     let mut state = registry
         .lock()
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "worker registry lock poisoned"))?;
+        .map_err(|_| io::Error::other("worker registry lock poisoned"))?;
     let peer = broker::peer_credentials(stream.as_raw_fd())?;
     state
         .with_active_session(session, peer, |current| {
