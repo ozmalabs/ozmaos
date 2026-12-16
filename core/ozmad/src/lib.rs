@@ -127,6 +127,7 @@ pub mod status_profile;
 pub mod status_wire_model;
 pub mod storage_io_rates;
 pub mod storage_reachability;
+pub mod tpm_nv_boot_authority;
 pub mod trusted_launcher;
 pub mod update_transaction;
 pub mod workload;

@@ -10,9 +10,11 @@
 //! qualified platform adapter exists, so production update/boot metadata still
 //! cannot use this scaffold or claim anti-rollback enforcement.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GenerationReference {
     /// Monotonic rollback index bound by the signed generation statement.
     pub rollback_index: u64,
@@ -39,7 +41,7 @@ impl GenerationReference {
         Ok(())
     }
 
-    fn validate(&self) -> Result<(), PlatformUpdateError> {
+    pub(crate) fn validate(&self) -> Result<(), PlatformUpdateError> {
         if self.rollback_index == 0
             || !valid_token(&self.generation_id)
             || !valid_token(&self.boot_entry_id)
@@ -66,7 +68,8 @@ impl GenerationReference {
 /// Protected floor state. Its identity binds the counter to the generation
 /// accepted at that floor; same-index replacement with another digest is not
 /// considered equivalent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RollbackFloorState {
     pub rollback_index: u64,
     pub generation_id: String,
@@ -74,7 +77,7 @@ pub struct RollbackFloorState {
 }
 
 impl RollbackFloorState {
-    fn validate(&self) -> Result<(), PlatformUpdateError> {
+    pub(crate) fn validate(&self) -> Result<(), PlatformUpdateError> {
         if self.rollback_index == 0
             || !valid_token(&self.generation_id)
             || self.artifact_sha256.len() != 64
@@ -93,7 +96,8 @@ impl RollbackFloorState {
 /// During a trial, `active` remains the fallback and `trial_one_shot` selects
 /// `trial` for one attempt. Every entry is checked against the protected floor
 /// because any one of them may be selected by the platform.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BootMetadataState {
     pub active: GenerationReference,
     pub trial: Option<GenerationReference>,
@@ -102,7 +106,7 @@ pub struct BootMetadataState {
 }
 
 impl BootMetadataState {
-    fn validate(&self, floor: &RollbackFloorState) -> Result<(), PlatformUpdateError> {
+    pub(crate) fn validate(&self, floor: &RollbackFloorState) -> Result<(), PlatformUpdateError> {
         floor.validate()?;
         self.active.validate()?;
         self.recovery.validate()?;
@@ -120,7 +124,8 @@ impl BootMetadataState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BootMetadataSnapshot {
     pub revision: u64,
     pub state: BootMetadataState,
