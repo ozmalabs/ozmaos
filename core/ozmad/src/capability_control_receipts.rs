@@ -12,6 +12,7 @@
 //! before recording a terminal response.
 
 use crate::broker::{BrokerFault, StrictJson};
+use crate::capability_control_authority::AuthorizedCapabilityControl;
 use crate::capability_control_protocol::{
     CapabilityControlHandler, CapabilityControlRequest, CapabilityControlResponse,
     CAPABILITY_CONTROL_SCHEMA_VERSION, MAX_CAPABILITY_CONTROL_FRAME_BYTES,
@@ -42,6 +43,12 @@ pub enum O1ReceiptDisposition {
 /// Request JSON must never provide these bytes.
 pub trait O1ReceiptScope {
     fn o1_receipt_scope(&self) -> Result<Vec<u8>, BrokerFault>;
+}
+
+impl O1ReceiptScope for AuthorizedCapabilityControl {
+    fn o1_receipt_scope(&self) -> Result<Vec<u8>, BrokerFault> {
+        self.receipt_scope()
+    }
 }
 
 pub fn o1_receipt_scope_for_fields(fields: &[&[u8]]) -> Result<Vec<u8>, BrokerFault> {

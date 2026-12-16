@@ -6,12 +6,14 @@
 //! `O1ControlGrantVerifier` backed by Ozmad-owned trusted authority state.
 //! A4 provider grants are intentionally not accepted here.
 
-use crate::broker::{BrokerFault, PeerCredentials};
+use crate::broker::{BrokerFault, PeerCredentials, StrictJson};
 use crate::capability_control_protocol::{
-    CapabilityControlAuthorizer, CapabilityControlOperation, CapabilityControlRequest,
+    CapabilityControlAuthorizer, CapabilityControlHandler, CapabilityControlOperation,
+    CapabilityControlRequest,
 };
 use crate::capability_dispatch::{
-    CapabilityDispatchRecord, CapabilityDispatchStore, DispatchLifecycle, QualifiedRef,
+    CapabilityDispatchRecord, CapabilityDispatchStore, DispatchLifecycle, DispatchPhase,
+    QualifiedRef, SdkServiceDispatchLease,
 };
 use crate::controller_peer_policy::{ControllerPeerContext, ControllerPeerPolicy};
 
@@ -185,6 +187,117 @@ impl O1ControlGrantVerifier for DenyAllO1ControlGrantVerifier {
         _request: &CapabilityControlRequest,
     ) -> Result<(), BrokerFault> {
         Err(BrokerFault::Denied)
+    }
+}
+
+/// Identity and operation fields that a trusted lifecycle resolver must bind
+/// into its effect context. This prevents a resolver from silently changing
+/// the already-authorized controller, dispatch, or qualified service identity
+/// before handing the request to a lifecycle effect handler.
+pub struct O1LifecycleContextBinding<'a> {
+    pub controller_id: &'a str,
+    pub operation: CapabilityControlOperation,
+    pub dispatch_id: &'a str,
+    pub request_id: &'a str,
+    pub manifest_digest: &'a str,
+    pub template_id: &'a str,
+    pub principal: &'a QualifiedRef,
+    pub instance: &'a QualifiedRef,
+    pub session: &'a QualifiedRef,
+    pub sdk_leases: &'a [SdkServiceDispatchLease],
+    pub workload_id: &'a str,
+    pub resource_lease_id: &'a str,
+    pub resource_fencing_epoch: u64,
+    /// Some transitions (notably first Start) bind a new generation supplied
+    /// by trusted admission/launch state rather than by the dispatch record.
+    /// The resolver must source that value from trusted state.
+    pub generation: Option<u64>,
+}
+
+/// A resolver-produced context must expose the authority fields it will use
+/// for effects. Implementations should include all additional trusted
+/// membership, lease and generation evidence required by their backend.
+pub trait O1ResolvedLifecycleContext {
+    fn o1_binding(&self) -> O1LifecycleContextBinding<'_>;
+}
+
+/// Resolves the lifecycle-specific authority inputs that are not present in
+/// the controller-control grant itself, such as a verified membership
+/// credential, admission time, lease context, and trusted Prepare intent.
+/// Implementations must resolve these from trusted local state, never request
+/// JSON. There is intentionally no permissive default implementation.
+pub trait O1LifecycleContextResolver {
+    type Context: O1ResolvedLifecycleContext;
+
+    fn resolve(
+        &mut self,
+        authorized: &AuthorizedCapabilityControl,
+        request: &CapabilityControlRequest,
+    ) -> Result<Self::Context, BrokerFault>;
+}
+
+/// Bridges O1 controller authorization to a lifecycle effect handler while
+/// enforcing that the independently resolved lifecycle context names the
+/// exact same controller, operation, dispatch, manifest, principal, instance,
+/// session, SDK lease vector and OS resource lease tuple. When durable
+/// lifecycle state already fixes a generation, it must match too. Construct
+/// and invoke this on the serialized runtime owner. It does not supply the
+/// resolver or install lifecycle effects into production.
+pub struct AuthorizedO1LifecycleHandler<R, H> {
+    pub context_resolver: R,
+    pub effects: H,
+}
+
+impl<R, H> CapabilityControlHandler<AuthorizedCapabilityControl>
+    for AuthorizedO1LifecycleHandler<R, H>
+where
+    R: O1LifecycleContextResolver,
+    H: CapabilityControlHandler<R::Context>,
+{
+    fn handle(
+        &mut self,
+        authorized: &AuthorizedCapabilityControl,
+        request: &CapabilityControlRequest,
+    ) -> Result<StrictJson, BrokerFault> {
+        request.validate()?;
+        if authorized.controller.controller_id != authorized.dispatch.record.controller_id
+            || authorized.controller.operation != request.operation
+            || authorized.controller.dispatch_id != request.payload.dispatch_id
+            || authorized.dispatch.record.dispatch_id != request.payload.dispatch_id
+        {
+            return Err(BrokerFault::Denied);
+        }
+
+        let context = self.context_resolver.resolve(authorized, request)?;
+        let binding = context.o1_binding();
+        let record = &authorized.dispatch.record;
+        let persisted_generation = match &authorized.dispatch.lifecycle.phase {
+            DispatchPhase::LaunchIssued { generation, .. }
+            | DispatchPhase::StartIntent { generation, .. }
+            | DispatchPhase::ProcessObserved { generation, .. } => Some(*generation),
+            _ => None,
+        };
+        if binding.controller_id != authorized.controller.controller_id
+            || binding.operation != request.operation
+            || binding.dispatch_id != record.dispatch_id
+            || binding.request_id != request.request_id
+            || binding.manifest_digest != record.manifest_digest
+            || binding.template_id != record.template_id
+            || binding.principal != &record.principal
+            || binding.instance != &record.instance
+            || binding.session != &record.session
+            || binding.sdk_leases != record.sdk_leases
+            || binding.workload_id != record.ozma_workload_id
+            || binding.resource_lease_id != record.ozma_resource_lease_id
+            || binding.resource_fencing_epoch != record.ozma_resource_fencing_epoch
+            || persisted_generation.is_some_and(|expected| binding.generation != Some(expected))
+            || (request.operation == CapabilityControlOperation::Start
+                && binding.generation.is_none_or(|generation| generation == 0))
+        {
+            return Err(BrokerFault::Denied);
+        }
+
+        self.effects.handle(&context, request)
     }
 }
 
@@ -403,5 +516,190 @@ mod tests {
             Err(BrokerFault::Denied)
         );
         assert_eq!(authorizer.grant_verifier.calls, 0);
+    }
+
+    #[derive(Clone)]
+    struct LifecycleContext {
+        controller_id: String,
+        operation: CapabilityControlOperation,
+        dispatch_id: String,
+        request_id: String,
+        manifest_digest: String,
+        template_id: String,
+        principal: QualifiedRef,
+        instance: QualifiedRef,
+        session: QualifiedRef,
+        sdk_leases: Vec<SdkServiceDispatchLease>,
+        workload_id: String,
+        resource_lease_id: String,
+        resource_fencing_epoch: u64,
+        generation: Option<u64>,
+    }
+
+    impl O1ResolvedLifecycleContext for LifecycleContext {
+        fn o1_binding(&self) -> O1LifecycleContextBinding<'_> {
+            O1LifecycleContextBinding {
+                controller_id: &self.controller_id,
+                operation: self.operation,
+                dispatch_id: &self.dispatch_id,
+                request_id: &self.request_id,
+                manifest_digest: &self.manifest_digest,
+                template_id: &self.template_id,
+                principal: &self.principal,
+                instance: &self.instance,
+                session: &self.session,
+                sdk_leases: &self.sdk_leases,
+                workload_id: &self.workload_id,
+                resource_lease_id: &self.resource_lease_id,
+                resource_fencing_epoch: self.resource_fencing_epoch,
+                generation: self.generation,
+            }
+        }
+    }
+
+    struct LifecycleResolver {
+        alter_session: bool,
+        alter_manifest: bool,
+        alter_generation: bool,
+    }
+
+    impl O1LifecycleContextResolver for LifecycleResolver {
+        type Context = LifecycleContext;
+
+        fn resolve(
+            &mut self,
+            authorized: &AuthorizedCapabilityControl,
+            request: &CapabilityControlRequest,
+        ) -> Result<Self::Context, BrokerFault> {
+            let mut session = authorized.dispatch.record.session.clone();
+            if self.alter_session {
+                session.id.push_str("-wrong");
+            }
+            Ok(LifecycleContext {
+                controller_id: authorized.controller.controller_id.clone(),
+                operation: request.operation,
+                dispatch_id: authorized.dispatch.record.dispatch_id.clone(),
+                request_id: request.request_id.clone(),
+                manifest_digest: if self.alter_manifest {
+                    "b".repeat(64)
+                } else {
+                    authorized.dispatch.record.manifest_digest.clone()
+                },
+                template_id: authorized.dispatch.record.template_id.clone(),
+                principal: authorized.dispatch.record.principal.clone(),
+                instance: authorized.dispatch.record.instance.clone(),
+                session,
+                sdk_leases: authorized.dispatch.record.sdk_leases.clone(),
+                workload_id: authorized.dispatch.record.ozma_workload_id.clone(),
+                resource_lease_id: authorized.dispatch.record.ozma_resource_lease_id.clone(),
+                resource_fencing_epoch: authorized.dispatch.record.ozma_resource_fencing_epoch,
+                generation: (request.operation == CapabilityControlOperation::Start)
+                    .then_some(if self.alter_generation { 0 } else { 1 }),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct LifecycleEffects {
+        calls: usize,
+    }
+
+    impl CapabilityControlHandler<LifecycleContext> for LifecycleEffects {
+        fn handle(
+            &mut self,
+            _: &LifecycleContext,
+            _: &CapabilityControlRequest,
+        ) -> Result<StrictJson, BrokerFault> {
+            self.calls += 1;
+            Ok(StrictJson(serde_json::json!({"accepted": true})))
+        }
+    }
+
+    fn authorized_control(request: &CapabilityControlRequest) -> AuthorizedCapabilityControl {
+        let mut authorizer = authorizer(false);
+        authorizer.authorize(peer(), request).unwrap()
+    }
+
+    #[test]
+    fn lifecycle_bridge_executes_only_matching_trusted_context() {
+        let request = request(CapabilityControlOperation::Start);
+        let authorized = authorized_control(&request);
+        let mut bridge = AuthorizedO1LifecycleHandler {
+            context_resolver: LifecycleResolver {
+                alter_session: false,
+                alter_manifest: false,
+                alter_generation: false,
+            },
+            effects: LifecycleEffects::default(),
+        };
+        assert_eq!(
+            bridge.handle(&authorized, &request).unwrap(),
+            StrictJson(serde_json::json!({"accepted": true}))
+        );
+        assert_eq!(bridge.effects.calls, 1);
+    }
+
+    #[test]
+    fn lifecycle_bridge_rejects_misbound_session_before_effect() {
+        let request = request(CapabilityControlOperation::Start);
+        let authorized = authorized_control(&request);
+        let mut bridge = AuthorizedO1LifecycleHandler {
+            context_resolver: LifecycleResolver {
+                alter_session: true,
+                alter_manifest: false,
+                alter_generation: false,
+            },
+            effects: LifecycleEffects::default(),
+        };
+        assert_eq!(
+            bridge.handle(&authorized, &request),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(bridge.effects.calls, 0);
+    }
+
+    #[test]
+    fn lifecycle_bridge_rejects_wrong_manifest_and_empty_start_generation() {
+        let request = request(CapabilityControlOperation::Start);
+        let authorized = authorized_control(&request);
+        for (alter_manifest, alter_generation) in [(true, false), (false, true)] {
+            let mut bridge = AuthorizedO1LifecycleHandler {
+                context_resolver: LifecycleResolver {
+                    alter_session: false,
+                    alter_manifest,
+                    alter_generation,
+                },
+                effects: LifecycleEffects::default(),
+            };
+            assert_eq!(
+                bridge.handle(&authorized, &request),
+                Err(BrokerFault::Denied)
+            );
+            assert_eq!(bridge.effects.calls, 0);
+        }
+    }
+
+    #[test]
+    fn lifecycle_bridge_matches_generation_when_durable_phase_fixes_it() {
+        let request = request(CapabilityControlOperation::Start);
+        let mut authorized = authorized_control(&request);
+        authorized.dispatch.lifecycle.phase = DispatchPhase::StartIntent {
+            generation: 2,
+            resource_lease_id: authorized.dispatch.record.ozma_resource_lease_id.clone(),
+            resource_fencing_epoch: authorized.dispatch.record.ozma_resource_fencing_epoch,
+        };
+        let mut bridge = AuthorizedO1LifecycleHandler {
+            context_resolver: LifecycleResolver {
+                alter_session: false,
+                alter_manifest: false,
+                alter_generation: false,
+            },
+            effects: LifecycleEffects::default(),
+        };
+        assert_eq!(
+            bridge.handle(&authorized, &request),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(bridge.effects.calls, 0);
     }
 }

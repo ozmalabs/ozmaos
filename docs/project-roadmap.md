@@ -5897,15 +5897,27 @@ dispatches deny lifecycle operations except explicit reconcile, and receipt
 scope derives from authenticated controller/peer, dispatch, manifest and
 configured authority without including bearer tokens or mutable lifecycle
 revision. `CapabilityDispatchStore` now implements the resolver directly over
-its owner-held durable snapshot; four focused tests cover exact record and
+its owner-held durable snapshot; eight focused tests cover exact record and
 lifecycle resolution, the dual/triple gate, recovery denial, dispatch and peer
 mismatch. Cargo formatting, the focused selector and Clippy with warnings
 denied pass.
 
+`AuthorizedO1LifecycleHandler` now provides a typed bridge from this control
+authorization result to a separately trusted lifecycle-context resolver and
+effect handler. Before forwarding it checks controller, operation, request,
+dispatch, manifest/template, qualified principal/instance/session, exact SDK
+lease vector, OS workload/resource lease/fencing tuple, and any generation
+already fixed by durable lifecycle state. A first Start requires a nonzero
+generation from the trusted lifecycle resolver. Focused tests cover matching
+context and reject session/manifest and empty or stale generation bindings;
+`AuthorizedCapabilityControl` also supplies the authorized receipt scope.
+
 This does not supply the concrete trusted-time/revision control-grant issuer
-or verifier, production receipt-journal installation, handler effect
-implementation, or `main` composition. The resolver still needs to be installed
-inside the owner loop with stable trusted provider configuration.
+or verifier, concrete lifecycle-context resolver, production receipt-journal
+installation, handler effect implementation, or `main` composition. The
+resolver still needs to resolve membership, trusted Prepare intent and initial
+generation from local authority state and be installed inside the owner loop
+with stable trusted provider configuration.
 `DenyAllO1ControlGrantVerifier` is available to keep incomplete assemblies
 fail-closed. O1 and joined P2 remain open.
 
