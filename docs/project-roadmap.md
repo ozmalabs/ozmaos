@@ -6821,7 +6821,7 @@ only nonce+ciphertext for exact retry delivery. Exact request/body retries
 return the same live, unrevoked token across reopen; changed bodies conflict.
 Rotation selects a new active key while retaining old keys referenced by live
 grants, then removes unreferenced keys after expiry/compaction. It does not
-revoke grants. The unversioned-to-v3 journal transition is direct because this
+revoke grants. The v2-to-v3 journal transition is direct because this
 contract has not been deployed; no legacy reader or migration path is needed.
 
 Focused tests cover exact retry across reopen, changed-body conflict, tampered
