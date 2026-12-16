@@ -1233,7 +1233,14 @@ fn pin_sqlite_database_path_inner(
             .share_mode(sharing)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&directory)
-            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+            .map_err(|_error| {
+                #[cfg(test)]
+                log_settings_acl_rejection(format!(
+                    "pin component open path={} error={_error:?}",
+                    directory.display()
+                ));
+                PrivateSettingsBackendError::Denied
+            })?;
         let metadata = handle
             .metadata()
             .map_err(|_| PrivateSettingsBackendError::Denied)?;
@@ -1251,7 +1258,14 @@ fn pin_sqlite_database_path_inner(
             .map_err(|_| PrivateSettingsBackendError::Denied)?;
         // The no-delete-sharing handle keeps this path bound to its object
         // while Windows reads the owner's security descriptor by name.
-        validate_windows_object_security(&directory, &service_sid, true)?;
+        if let Err(error) = validate_windows_object_security(&directory, &service_sid, true) {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!(
+                "pin component security path={} error={error:?}",
+                directory.display()
+            ));
+            return Err(error);
+        }
         pinned_paths.push((directory, handle, true));
     }
 
@@ -1290,10 +1304,24 @@ fn pin_sqlite_database_path_inner(
                         .map_err(|_| PrivateSettingsBackendError::Denied)?;
                     (handle, true)
                 }
-                Err(_) => return Err(PrivateSettingsBackendError::Denied),
+                Err(_error) => {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "pin leaf create path={} error={_error:?}",
+                        leaf.display()
+                    ));
+                    return Err(PrivateSettingsBackendError::Denied);
+                }
             }
         }
-        Err(_) => return Err(PrivateSettingsBackendError::Denied),
+        Err(_error) => {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!(
+                "pin leaf open path={} error={_error:?}",
+                leaf.display()
+            ));
+            return Err(PrivateSettingsBackendError::Denied);
+        }
     };
     if existed == preflight.leaf_missing {
         // The leaf appeared after an absent preflight, or disappeared after a
@@ -1322,7 +1350,14 @@ fn pin_sqlite_database_path_inner(
         .map_err(|_| PrivateSettingsBackendError::Denied)?;
     // The no-delete-sharing leaf handle keeps the path stable during this
     // query; identity is checked again before the SQLite open.
-    validate_windows_object_security(&leaf, &service_sid, false)?;
+    if let Err(error) = validate_windows_object_security(&leaf, &service_sid, false) {
+        #[cfg(test)]
+        log_settings_acl_rejection(format!(
+            "pin leaf security path={} error={error:?}",
+            leaf.display()
+        ));
+        return Err(error);
+    }
     pinned_paths.push((leaf, leaf_handle, false));
 
     // Check that every path name still resolves to the object pinned by its
@@ -1445,7 +1480,14 @@ fn snapshot_settings_database_path_inner(
                 leaf_missing = true;
                 break;
             }
-            Err(_) => return Err(PrivateSettingsBackendError::Denied),
+            Err(_error) => {
+                #[cfg(test)]
+                log_settings_acl_rejection(format!(
+                    "snapshot open path={} error={_error:?}",
+                    candidate.display()
+                ));
+                return Err(PrivateSettingsBackendError::Denied);
+            }
         };
         let metadata = handle
             .metadata()
@@ -1461,7 +1503,14 @@ fn snapshot_settings_database_path_inner(
         {
             return Err(PrivateSettingsBackendError::Denied);
         }
-        validate_windows_object_security(&candidate, &service_sid, !is_leaf)?;
+        if let Err(error) = validate_windows_object_security(&candidate, &service_sid, !is_leaf) {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!(
+                "snapshot security path={} error={error:?}",
+                candidate.display()
+            ));
+            return Err(error);
+        }
         let mut current_options = OpenOptions::new();
         current_options.read(true).share_mode(sharing).custom_flags(
             FILE_FLAG_OPEN_REPARSE_POINT
@@ -1471,9 +1520,14 @@ fn snapshot_settings_database_path_inner(
                     FILE_FLAG_BACKUP_SEMANTICS
                 },
         );
-        let current = current_options
-            .open(&candidate)
-            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        let current = current_options.open(&candidate).map_err(|_error| {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!(
+                "snapshot reopen path={} error={_error:?}",
+                candidate.display()
+            ));
+            PrivateSettingsBackendError::Denied
+        })?;
         if !same_windows_file_object(&handle, &current) {
             return Err(PrivateSettingsBackendError::Denied);
         }
@@ -1501,7 +1555,14 @@ fn snapshot_settings_database_path_inner(
                 sidecars.push(None);
                 continue;
             }
-            Err(_) => return Err(PrivateSettingsBackendError::Denied),
+            Err(_error) => {
+                #[cfg(test)]
+                log_settings_acl_rejection(format!(
+                    "snapshot sidecar open path={} error={_error:?}",
+                    sidecar_path.display()
+                ));
+                return Err(PrivateSettingsBackendError::Denied);
+            }
         };
         let metadata = handle
             .metadata()
