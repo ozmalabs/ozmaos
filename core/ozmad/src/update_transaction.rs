@@ -17,10 +17,11 @@ use aws_lc_rs::signature::{
 #[cfg(test)]
 use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -310,6 +311,7 @@ impl UpdateTransaction {
         if fs::symlink_metadata(&path).is_ok() {
             return Err(UpdateError::UnsafeJournal);
         }
+        reclaim_orphan_temp_files(&path, owner_uid)?;
         verify(&active, &trust.generation_signer)?;
         verify(&recovery, &trust.generation_signer)?;
         if active.generation_id == recovery.generation_id {
@@ -371,6 +373,7 @@ impl UpdateTransaction {
         {
             return Err(UpdateError::InvalidJournal);
         }
+        reclaim_orphan_temp_files(&path, owner_uid)?;
         Ok(Self {
             path,
             owner_uid,
@@ -625,7 +628,8 @@ impl UpdateTransaction {
         }
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp = parent.join(format!(
-            ".ozma-update-{}-{sequence}.tmp",
+            "{}{}-{sequence}.tmp",
+            update_temp_prefix(&self.path),
             std::process::id()
         ));
         let mut options = OpenOptions::new();
@@ -660,6 +664,52 @@ impl UpdateTransaction {
             other => other,
         }
     }
+}
+
+fn update_temp_prefix(path: &Path) -> String {
+    let path_digest = Sha256::digest(path.as_os_str().as_bytes());
+    format!(".ozma-update-{}-", hex(&path_digest[..16]))
+}
+
+/// Remove only abandoned temporary publications for this exact journal. The
+/// journal's writer lock is held by both initialize/open callers, and the
+/// private parent prevents untrusted replacement while entries are checked.
+fn reclaim_orphan_temp_files(path: &Path, owner_uid: u32) -> Result<(), UpdateError> {
+    let parent = path.parent().ok_or(UpdateError::UnsafeJournal)?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    if !parent_metadata.is_dir()
+        || parent_metadata.file_type().is_symlink()
+        || parent_metadata.uid() != owner_uid
+        || parent_metadata.mode() & 0o077 != 0
+    {
+        return Err(UpdateError::UnsafeJournal);
+    }
+    let prefix = update_temp_prefix(path);
+    let mut removed = false;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with(&prefix) || !name.ends_with(".tmp") {
+            continue;
+        }
+        let candidate = entry.path();
+        let metadata = fs::symlink_metadata(&candidate)?;
+        if !metadata.file_type().is_file()
+            || metadata.uid() != owner_uid
+            || metadata.mode() & 0o077 != 0
+            || metadata.nlink() != 1
+        {
+            return Err(UpdateError::UnsafeJournal);
+        }
+        fs::remove_file(candidate)?;
+        removed = true;
+    }
+    if removed {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn verify(intent: &GenerationEnvelope, key: &GenerationTrustKey) -> Result<(), UpdateError> {
@@ -975,9 +1025,57 @@ mod tests {
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .filter(|name| name.ends_with(".tmp"))
                 .collect();
-            assert_eq!(leftovers.is_empty(), published, "{boundary}: {leftovers:?}");
+            assert!(leftovers.is_empty(), "{boundary}: {leftovers:?}");
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn reopening_reclaims_only_orphan_temps_for_that_journal() {
+        let (path, dir, key) = setup("orphan-temp-reclaim");
+        let other_path = dir.join("other-journal.json");
+        let active = intent(&dir, "active", b"active", &key);
+        let recovery = intent(&dir, "recovery", b"recovery", &key);
+        let owner = unsafe { libc::geteuid() };
+        drop(
+            initialize(
+                &path,
+                owner,
+                key.verifying_key().to_bytes(),
+                active.clone(),
+                recovery.clone(),
+            )
+            .unwrap(),
+        );
+        drop(
+            initialize(
+                &other_path,
+                owner,
+                key.verifying_key().to_bytes(),
+                active,
+                recovery,
+            )
+            .unwrap(),
+        );
+
+        let orphan = dir.join(format!("{}stale-1.tmp", update_temp_prefix(&path)));
+        let other_orphan = dir.join(format!("{}stale-2.tmp", update_temp_prefix(&other_path)));
+        fs::write(&orphan, b"interrupted publication").unwrap();
+        fs::write(&other_orphan, b"another journal's publication").unwrap();
+        fs::set_permissions(&orphan, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&other_orphan, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let reopened = open(&path, owner, key.verifying_key().to_bytes()).unwrap();
+        assert_eq!(reopened.revision(), 1);
+        assert!(!orphan.exists());
+        assert!(other_orphan.exists());
+        drop(reopened);
+
+        let reopened_other = open(&other_path, owner, key.verifying_key().to_bytes()).unwrap();
+        assert_eq!(reopened_other.revision(), 1);
+        assert!(!other_orphan.exists());
+        drop(reopened_other);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[derive(Deserialize)]
