@@ -6289,3 +6289,21 @@ No trusted production issuer/bootstrap, time/revision/revocation source,
 concrete lifecycle context resolver, artifact verification, worker adoption,
 or joined P2 production lifecycle is established. Qualification remains
 `none`.
+
+### O1 serialized authorized owner-loop development fixture (2026-12-16)
+
+The forwarded O1 listener now has a socket/queue development fixture using
+`run_with_forwarded_capability_control`. It runs `TrustedCapabilityControlAuthorizer`
+on the serialized runtime owner with a test peer policy, a `CapabilityDispatchStore`
+containing the exact prepared dispatch, and a fixture grant verifier. The
+authorized context flows through `O1EndpointReceiptHandler` before the effect
+handler. A wrong peer is rejected by the same policy; unknown dispatch and
+wrong grant requests sent through the Unix socket are denied without receipt
+records or effect calls. A valid authenticated request creates one durable
+receipt and one effect call on the owner thread.
+
+This fixture uses an in-memory test grant verifier and test peer policy; it
+does not install those into production `main`, which remains deny-all. It does
+not establish production grant issuance/bootstrap, trusted time/revision or
+revocation state, concrete lifecycle/effect authority, worker creation,
+restart adoption, or joined P2. Qualification remains `none`.
