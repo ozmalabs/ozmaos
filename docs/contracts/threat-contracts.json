@@ -117,7 +117,7 @@
       "limitations": [
         "ML-DSA-65 is the only accepted runtime generation profile. The local caller-pinned key does not establish production signer authorization. Tests cover private staging and transaction integration, but EFI writing, boot metadata, anti-rollback, power-loss guarantees, production authority, and qualified boot appraisal remain open."
       ],
-      "normative_source_sha256": "b70f2f3052ec0ed245da4d2f5086e7fe95988a98677f567e44d6c92583c1b1fe"
+      "normative_source_sha256": "5119c20cb7479ec63ab8d92048ef9161b44bfab608e0cfe3f9a00229b73591a5"
     },
     {
       "id": "federated-placement-dispatch",
