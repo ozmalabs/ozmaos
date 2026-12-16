@@ -2503,6 +2503,13 @@ declared process-restart and simulated-cut boundaries. Test keys, a provisional
 kernel, and a synthetic health authority are allowed but must be labeled. Full
 power-loss durability and production authority remain separate.
 
+`UpdateTransaction` now also has subprocess crash-cut coverage after temp-file
+write, temp-file sync, journal rename, and parent-directory sync. Reopen selects
+the prior revision before rename and the published revision after rename; the
+test records orphan temp files left by abrupt pre-rename process death. This is
+process-crash development evidence only and does not qualify physical power loss
+or the complete persistence matrix.
+
 The bounded 3B pass is the local joined app/status/settings/generation path with
 fallback recovery and a test-signed boot claim, in one repeatable run. Full 3B
 remains blocked until 2B forced-kernel transport and 2C native Windows provider

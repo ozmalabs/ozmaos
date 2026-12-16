@@ -586,7 +586,28 @@ impl UpdateTransaction {
 
     fn persist_with_boundary_hook(
         &self,
+        boundary_hook: impl FnMut(PersistBoundary) -> io::Result<()>,
+        sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(), UpdateError> {
+        self.persist_with_hooks(boundary_hook, |_| {}, sync_parent)
+    }
+
+    #[cfg(test)]
+    fn persist_with_crash_hook(
+        &self,
+        crash_hook: impl FnMut(PersistBoundary),
+    ) -> Result<(), UpdateError> {
+        self.persist_with_hooks(
+            |_| Ok(()),
+            crash_hook,
+            |parent| File::open(parent)?.sync_all(),
+        )
+    }
+
+    fn persist_with_hooks(
+        &self,
         mut boundary_hook: impl FnMut(PersistBoundary) -> io::Result<()>,
+        mut crash_hook: impl FnMut(PersistBoundary),
         sync_parent: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<(), UpdateError> {
         let bytes = serde_json::to_vec(&self.journal).map_err(|_| UpdateError::InvalidJournal)?;
@@ -618,13 +639,17 @@ impl UpdateTransaction {
             let mut file = options.open(&temp)?;
             boundary_hook(PersistBoundary::TempWrite)?;
             file.write_all(&bytes)?;
+            crash_hook(PersistBoundary::TempWrite);
             boundary_hook(PersistBoundary::TempSync)?;
             file.sync_all()?;
+            crash_hook(PersistBoundary::TempSync);
             boundary_hook(PersistBoundary::Rename)?;
             fs::rename(&temp, &self.path)?;
             renamed = true;
+            crash_hook(PersistBoundary::Rename);
             boundary_hook(PersistBoundary::ParentSync)?;
             sync_parent(parent)?;
+            crash_hook(PersistBoundary::ParentSync);
             Ok(())
         })();
         if result.is_err() {
@@ -865,6 +890,94 @@ mod tests {
         public_key: [u8; 32],
     ) -> Result<UpdateTransaction, UpdateError> {
         UpdateTransaction::open_with_trust(path, owner, test_trust(public_key))
+    }
+
+    const UPDATE_CRASH_CHILD_DIR: &str = "OZMA_UPDATE_CRASH_CHILD_DIR";
+    const UPDATE_CRASH_CHILD_BOUNDARY: &str = "OZMA_UPDATE_CRASH_CHILD_BOUNDARY";
+
+    #[test]
+    fn update_transaction_crash_child() {
+        let Some(dir) = std::env::var_os(UPDATE_CRASH_CHILD_DIR) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let boundary = std::env::var(UPDATE_CRASH_CHILD_BOUNDARY).unwrap();
+        let path = dir.join("journal.json");
+        let owner = unsafe { libc::geteuid() };
+        let key = SigningKey::from_bytes(&[19; 32]);
+        let candidate = intent(&dir, "candidate", b"candidate", &key);
+        let mut transaction = open(&path, owner, key.verifying_key().to_bytes()).unwrap();
+        let result = transaction.mutate_with(
+            |journal| journal.trial = Some(candidate),
+            |transaction| {
+                transaction.persist_with_crash_hook(|cut| {
+                    if format!("{cut:?}") == boundary {
+                        // Skip Rust cleanup and file-handle destructors to model
+                        // abrupt process death at a publication boundary.
+                        unsafe { libc::_exit(77) }
+                    }
+                })
+            },
+        );
+        panic!("crash child reached normal completion: {result:?}");
+    }
+
+    #[test]
+    fn subprocess_crash_cuts_reopen_old_or_published_journal() {
+        use std::process::Command;
+
+        for (boundary, published) in [
+            ("TempWrite", false),
+            ("TempSync", false),
+            ("Rename", true),
+            ("ParentSync", true),
+        ] {
+            let (path, dir, key) = setup(boundary);
+            let active = intent(&dir, "active", b"active", &key);
+            let recovery = intent(&dir, "recovery", b"recovery", &key);
+            let owner = unsafe { libc::geteuid() };
+            drop(
+                initialize(
+                    &path,
+                    owner,
+                    key.verifying_key().to_bytes(),
+                    active,
+                    recovery,
+                )
+                .unwrap(),
+            );
+
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("update_transaction::tests::update_transaction_crash_child")
+                .env(UPDATE_CRASH_CHILD_DIR, &dir)
+                .env(UPDATE_CRASH_CHILD_BOUNDARY, boundary)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(77), "{boundary}: {status}");
+
+            let reopened = open(&path, owner, key.verifying_key().to_bytes()).unwrap();
+            assert_eq!(
+                reopened.revision(),
+                if published { 2 } else { 1 },
+                "{boundary}"
+            );
+            assert_eq!(
+                reopened.trial_generation(),
+                published.then_some("candidate"),
+                "{boundary}"
+            );
+            drop(reopened);
+
+            let leftovers: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".tmp"))
+                .collect();
+            assert_eq!(leftovers.is_empty(), published, "{boundary}: {leftovers:?}");
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[derive(Deserialize)]

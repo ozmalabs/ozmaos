@@ -1488,7 +1488,8 @@
         "ref-1b-private-settings",
         "ref-0c-generation-management",
         "ref-1d-disk-unlock",
-        "ref-2a-qemu-secureboot"
+        "ref-2a-qemu-secureboot",
+        "Subprocess crash-cut coverage was added for UpdateTransaction publication after temp write, temp-file sync, rename, and parent-directory sync. `cargo test --manifest-path ozmad/Cargo.toml --features qemu-smoke update_transaction::tests:: -- --nocapture` passed (16 tests); warnings-denied Clippy passed. The first two cuts reopened the prior revision with no trial and left an orphan temp file; the rename and parent-sync cuts reopened the published candidate at revision 2. This is abrupt process-crash development evidence only; it does not establish physical power-loss durability or complete persistence qualification. The first build attempt hit a full root filesystem; the successful run used TMPDIR=/applications/data/projects/ozma-wt/tmp-3a-recovery."
       ],
       "evidence_paths": [
         "docs/reference-build-tasks.md",
