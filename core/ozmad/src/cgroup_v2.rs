@@ -381,6 +381,40 @@ impl CgroupManager {
         }
         Ok(WorkloadCgroup { path })
     }
+
+    /// Reopen an existing private workload leaf without changing its
+    /// membership. This is reserved for same-owner recovery after the old
+    /// backend's single-writer lock has been acquired and the caller has
+    /// verified the journaled process identity.
+    pub fn open_existing(&self, workload_id: &str) -> io::Result<WorkloadCgroup> {
+        if workload_id.is_empty()
+            || workload_id.len() > 80
+            || !workload_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid workload cgroup ID",
+            ));
+        }
+        let path = self.root.join(workload_id);
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != self.manager_uid
+            || metadata.mode() & 0o022 != 0
+            || !path.join("cgroup.procs").is_file()
+            || !path.join("cgroup.events").is_file()
+            || !path.join("cgroup.kill").is_file()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "unsafe workload cgroup",
+            ));
+        }
+        Ok(WorkloadCgroup { path })
+    }
 }
 
 /// Bootstrap for a PID1 init process. Must run before starting workloads:
@@ -483,6 +517,20 @@ impl WorkloadCgroup {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "missing cgroup populated event")
             })
+    }
+
+    /// Return the direct members currently listed by the kernel. A caller
+    /// must still bind each PID to a pidfd and process-start identity.
+    pub fn process_ids(&self) -> io::Result<Vec<u32>> {
+        read_trim(self.path.join("cgroup.procs"))?
+            .lines()
+            .map(|line| {
+                line.parse::<u32>()
+                    .ok()
+                    .filter(|pid| *pid != 0)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid cgroup PID"))
+            })
+            .collect()
     }
 
     pub fn wait_empty(&self, timeout: std::time::Duration) -> io::Result<()> {

@@ -34,6 +34,18 @@ pub trait LocalLeaseBackend {
         Err("backend does not support capability launch cancellation".into())
     }
 
+    /// Record trusted dispatch/generation/fence metadata for the next exact
+    /// workload launch. Backends without recovery support may ignore it.
+    fn bind_adoption_context(
+        &mut self,
+        _id: &WorkloadId,
+        _dispatch_id: &str,
+        _generation: u64,
+        _fencing_epoch: u64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Must be idempotent for the same durable lease ID and token. An error is
     /// ambiguous: the start may have taken effect, so its reservation remains.
     fn start(&mut self, lease: &ResourceLease) -> Result<(), String>;
@@ -97,6 +109,23 @@ impl LocalLeaseBackend for NativeProcessLeaseBackend<'_> {
         self.backend
             .cancel_launch(id)
             .map_err(|error| error.to_string())
+    }
+
+    fn bind_adoption_context(
+        &mut self,
+        id: &WorkloadId,
+        dispatch_id: &str,
+        generation: u64,
+        fencing_epoch: u64,
+    ) -> Result<(), String> {
+        WorkloadBackend::bind_adoption_context(
+            self.backend,
+            id,
+            dispatch_id,
+            generation,
+            fencing_epoch,
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn start(&mut self, lease: &ResourceLease) -> Result<(), String> {

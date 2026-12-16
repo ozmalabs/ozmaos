@@ -1102,6 +1102,19 @@ pub trait WorkloadBackend {
     }
     fn inspect(&mut self, id: &WorkloadId) -> Result<WorkloadObserved, WorkloadError>;
 
+    /// Bind a new process launch to trusted lifecycle identity for later
+    /// same-owner recovery. Backends without an adoption path may ignore this;
+    /// that leaves recovery fail-closed and cannot activate a worker session.
+    fn bind_adoption_context(
+        &mut self,
+        _id: &WorkloadId,
+        _dispatch_id: &str,
+        _generation: u64,
+        _fencing_epoch: u64,
+    ) -> Result<(), WorkloadError> {
+        Ok(())
+    }
+
     /// Attach one-shot launch authority to the next start of `id`. Backends
     /// that cannot deliver capability launch authority fail closed by default.
     fn prepare_launch(
