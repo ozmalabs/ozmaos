@@ -2456,6 +2456,7 @@ mod tests {
             signature_algorithm: "ml-dsa-65-v1".into(),
             signer_key_id: String::new(),
             generation_id: "boot-pqc-1".into(),
+            rollback_index: 1,
             artifact_path: artifact.display().to_string(),
             artifact_sha256: format!("{:x}", sha2::Sha256::digest(artifact_bytes)),
             signature_hex: String::new(),

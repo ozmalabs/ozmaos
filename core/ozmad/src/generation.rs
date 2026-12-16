@@ -23,7 +23,8 @@ pub const ML_DSA_65_PROFILE_ID: &str = "core-generation-v2";
 
 /// Version 2 generation envelope using the sibling Ozma `ml-dsa-65-v1`
 /// signature profile. Runtime descriptors require all algorithm and signer
-/// fields; v1 data is retained only as raw rejection-test evidence.
+/// fields and a signed nonzero rollback index; v1 data is retained only as raw
+/// rejection-test evidence.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PqcGenerationIntent {
@@ -31,6 +32,8 @@ pub struct PqcGenerationIntent {
     pub signature_algorithm: String,
     pub signer_key_id: String,
     pub generation_id: String,
+    /// Monotonic image version covered by the Core-generation signature.
+    pub rollback_index: u64,
     pub artifact_path: String,
     pub artifact_sha256: String,
     pub signature_hex: String,
@@ -42,6 +45,8 @@ pub struct PqcGenerationIntent {
 pub struct GenerationEnvelope {
     pub version: u32,
     pub generation_id: String,
+    /// Signed monotonic image version used for platform-floor comparison.
+    pub rollback_index: u64,
     pub artifact_path: String,
     pub artifact_sha256: String,
     pub signature_hex: String,
@@ -73,6 +78,7 @@ impl GenerationEnvelope {
             signature_algorithm: self.signature_algorithm.clone(),
             signer_key_id: self.signer_key_id.clone(),
             generation_id: self.generation_id.clone(),
+            rollback_index: self.rollback_index,
             artifact_path: self.artifact_path.clone(),
             artifact_sha256: self.artifact_sha256.clone(),
             signature_hex: self.signature_hex.clone(),
@@ -85,6 +91,7 @@ impl From<PqcGenerationIntent> for GenerationEnvelope {
         Self {
             version: value.version,
             generation_id: value.generation_id,
+            rollback_index: value.rollback_index,
             artifact_path: value.artifact_path,
             artifact_sha256: value.artifact_sha256,
             signature_hex: value.signature_hex,
@@ -153,6 +160,9 @@ impl PqcGenerationIntent {
         if !token(&self.generation_id) || !token(&self.signer_key_id) {
             return Err(IntentError::InvalidField("generation_id or signer_key_id"));
         }
+        if self.rollback_index == 0 {
+            return Err(IntentError::InvalidField("rollback_index"));
+        }
         let artifact = read_checked_artifact(&self.artifact_path, &self.artifact_sha256)?;
         let mut message = b"OZMAOS-CORE-GENERATION\0v2\0".to_vec();
         message.push(2); // Shared Ozma signing profile suite byte: ML-DSA-65.
@@ -163,6 +173,7 @@ impl PqcGenerationIntent {
         message.extend_from_slice(&self.version.to_be_bytes());
         message.extend_from_slice(&(self.generation_id.len() as u32).to_be_bytes());
         message.extend_from_slice(self.generation_id.as_bytes());
+        message.extend_from_slice(&self.rollback_index.to_be_bytes());
         message.extend_from_slice(&Sha256::digest(&artifact));
         Ok(message)
     }
@@ -297,12 +308,22 @@ mod tests {
         artifact_hex: String,
         artifact_sha256: String,
         public_key_hex: String,
-        intent: PqcGenerationIntent,
+        intent: serde_json::Value,
         expected_signed_message_sha256: String,
     }
 
+    #[derive(Deserialize)]
+    struct HistoricalCoreGenerationIntent {
+        version: u32,
+        signature_algorithm: String,
+        signer_key_id: String,
+        generation_id: String,
+        artifact_sha256: String,
+        signature_hex: String,
+    }
+
     #[test]
-    fn shared_ml_dsa_core_generation_a6_vector_verifies_and_is_domain_separated() {
+    fn shared_ml_dsa_core_generation_a6_vector_is_preserved_as_historical_evidence() {
         let vector: CoreGenerationA6Vector = serde_json::from_str(include_str!(
             "../../../docs/test-vectors/core-generation-ml-dsa-65-v2.json"
         ))
@@ -319,28 +340,32 @@ mod tests {
             format!("{:x}", Sha256::digest(&artifact)),
             vector.artifact_sha256
         );
-        assert_eq!(vector.intent.artifact_sha256, vector.artifact_sha256);
-        assert_eq!(vector.intent.signature_algorithm, vector.algorithm);
+        assert_eq!(vector.intent["artifact_sha256"], vector.artifact_sha256);
+        assert_eq!(vector.intent["signature_algorithm"], vector.algorithm);
+        assert!(vector.intent.get("rollback_index").is_none());
+        assert!(serde_json::from_value::<PqcGenerationIntent>(vector.intent.clone()).is_err());
+        let intent: HistoricalCoreGenerationIntent = serde_json::from_value(vector.intent).unwrap();
         let path = temp_file("a6-vector", &artifact);
-        let mut intent = vector.intent;
-        intent.artifact_path = path.display().to_string();
         let public_key = decode_hex(&vector.public_key_hex).unwrap();
-        let report = intent.verify_with_pinned_key(&public_key).unwrap();
-        assert_eq!(report.digest, vector.expected_signed_message_sha256);
-
-        let mut tampered = intent.clone();
-        tampered.generation_id.push_str("-tampered");
-        assert!(matches!(
-            tampered.verify_with_pinned_key(&public_key),
-            Err(IntentError::InvalidSignature)
-        ));
-
-        let message = intent.signing_message().unwrap();
+        assert_eq!(intent.version, 2);
+        assert_eq!(intent.signature_algorithm, vector.algorithm);
+        assert_eq!(
+            intent.signer_key_id,
+            PqcGenerationIntent::signer_key_id(&public_key)
+        );
+        let message = historical_core_generation_message(&intent, &artifact);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&message)),
+            vector.expected_signed_message_sha256
+        );
+        let signature = decode_hex(&intent.signature_hex).unwrap();
+        UnparsedPublicKey::new(&ML_DSA_65, &public_key)
+            .verify(&message, &signature)
+            .unwrap();
         let domain = b"OZMAOS-CORE-GENERATION\0v2\0";
         assert!(message.starts_with(domain));
         let mut wrong_domain_message = b"OZMAOS-TRIAL-OUTCOME\0v2\0".to_vec();
         wrong_domain_message.extend_from_slice(&message[domain.len()..]);
-        let signature = decode_hex(&intent.signature_hex).unwrap();
         assert!(UnparsedPublicKey::new(&ML_DSA_65, &public_key)
             .verify(&wrong_domain_message, &signature)
             .is_err());
@@ -350,6 +375,27 @@ mod tests {
             .verify(&publisher_domain_message, &signature)
             .is_err());
         fs::remove_file(path).unwrap();
+    }
+
+    fn historical_core_generation_message(
+        intent: &HistoricalCoreGenerationIntent,
+        artifact: &[u8],
+    ) -> Vec<u8> {
+        assert_eq!(
+            format!("{:x}", Sha256::digest(artifact)),
+            intent.artifact_sha256
+        );
+        let mut message = b"OZMAOS-CORE-GENERATION\0v2\0".to_vec();
+        message.push(2);
+        message.extend_from_slice(&(intent.signer_key_id.len() as u32).to_be_bytes());
+        message.extend_from_slice(intent.signer_key_id.as_bytes());
+        message.extend_from_slice(&(ML_DSA_65_PROFILE_ID.len() as u32).to_be_bytes());
+        message.extend_from_slice(ML_DSA_65_PROFILE_ID.as_bytes());
+        message.extend_from_slice(&intent.version.to_be_bytes());
+        message.extend_from_slice(&(intent.generation_id.len() as u32).to_be_bytes());
+        message.extend_from_slice(intent.generation_id.as_bytes());
+        message.extend_from_slice(&Sha256::digest(artifact));
+        message
     }
 
     #[test]
@@ -373,6 +419,7 @@ mod tests {
             signature_algorithm: "ml-dsa-65-v1".into(),
             signer_key_id: String::new(),
             generation_id: "pqc-trial-1".into(),
+            rollback_index: 1,
             artifact_path: artifact.display().to_string(),
             artifact_sha256: format!("{:x}", Sha256::digest(b"provisional image bytes")),
             signature_hex: String::new(),
@@ -381,6 +428,19 @@ mod tests {
         assert_eq!(public_key.len(), ML_DSA_65_PUBLIC_KEY_BYTES);
         assert_eq!(intent.signature_hex.len(), ML_DSA_65_SIGNATURE_BYTES * 2);
         assert!(intent.verify_with_pinned_key(&public_key).unwrap().valid);
+
+        intent.rollback_index += 1;
+        assert!(matches!(
+            intent.verify_with_pinned_key(&public_key),
+            Err(IntentError::InvalidSignature)
+        ));
+        intent.rollback_index -= 1;
+        let mut zero_index = intent.clone();
+        zero_index.rollback_index = 0;
+        assert!(matches!(
+            zero_index.sign_with_seed(&seed),
+            Err(IntentError::InvalidField("rollback_index"))
+        ));
 
         let wrong_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[0x36; 32]).unwrap();
         assert!(matches!(
@@ -413,6 +473,7 @@ mod tests {
             signature_algorithm: "ml-dsa-65-v1".into(),
             signer_key_id: PqcGenerationIntent::signer_key_id(public.public_key().as_ref()),
             generation_id: "g1".into(),
+            rollback_index: 1,
             artifact_path: artifact.display().to_string(),
             artifact_sha256: "0".repeat(64),
             signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES * 2),

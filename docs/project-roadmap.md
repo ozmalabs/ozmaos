@@ -6412,6 +6412,23 @@ only ML-DSA-65. Production provisioning/rotation, rollback floors, durable boot
 metadata publication, platform selection/appraisal, and qualification remain
 open; see [`pqc-alignment.md`](pqc-alignment.md).
 
+### Signed Core-generation rollback index (2026-12-17)
+
+The unpublished ML-DSA Core-generation envelope now requires a nonzero
+`rollback_index`, included in the canonical generation signature. The
+development selector requires a platform floor read and checks the signed
+active, trial, and recovery candidates, rejecting below-floor entries and
+same-index identity substitutions. A missing floor fails before writing the
+loader default or one-shot trial variable. The retained Core-generation A6
+vector is unchanged and exercised as historical evidence for the prior
+unsigned-index statement; descriptors without `rollback_index` are rejected.
+
+The selector's floor read and ESP/efivar write are not one atomic platform
+transaction. No qualified TPM/NVRAM authority adapter is available or wired;
+production selection, atomic metadata publication, and anti-rollback remain
+open. This is API/test evidence only, not boot qualification. See
+[`pqc-alignment.md`](pqc-alignment.md) and the `signed-update-metadata` ledger.
+
 ### A6 portable-app greenfield runtime signer gate (2026-12-16)
 
 The OzmaOS-owned portable-app runtime trust boundary now accepts only

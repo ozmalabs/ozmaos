@@ -5,10 +5,10 @@
 //! operations to independently protected platform state. The explicit
 //! unavailable implementations fail closed until that platform exists.
 //!
-//! The generation format currently does not sign a rollback index. This
-//! scaffold therefore is not wired into `UpdateTransaction` or boot selection;
-//! a future integration must add the index to the signed generation statement
-//! and qualify the platform adapter before making an anti-rollback claim.
+//! The ML-DSA generation envelope now signs a rollback index and the
+//! development selector checks candidates against this floor interface. No
+//! qualified platform adapter exists, so production update/boot metadata still
+//! cannot use this scaffold or claim anti-rollback enforcement.
 
 use std::fmt;
 
@@ -23,6 +23,22 @@ pub struct GenerationReference {
 }
 
 impl GenerationReference {
+    /// Reject a generation that is below the protected floor or changes the
+    /// generation/digest identity at the same floor index.
+    pub fn validate_against_floor(
+        &self,
+        floor: &RollbackFloorState,
+    ) -> Result<(), PlatformUpdateError> {
+        floor.validate()?;
+        self.validate()?;
+        if self.rollback_index < floor.rollback_index
+            || (self.rollback_index == floor.rollback_index && !self.matches_floor(floor))
+        {
+            return Err(PlatformUpdateError::RollbackDenied);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), PlatformUpdateError> {
         if self.rollback_index == 0
             || !valid_token(&self.generation_id)
@@ -98,12 +114,7 @@ impl BootMetadataState {
             .chain(self.trial.iter())
         {
             candidate.validate()?;
-            if candidate.rollback_index < floor.rollback_index
-                || (candidate.rollback_index == floor.rollback_index
-                    && !candidate.matches_floor(floor))
-            {
-                return Err(PlatformUpdateError::RollbackDenied);
-            }
+            candidate.validate_against_floor(floor)?;
         }
         Ok(())
     }

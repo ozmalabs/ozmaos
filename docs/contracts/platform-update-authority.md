@@ -17,10 +17,13 @@ Callers verify the readback and treat any mismatch or unavailable readback as
 an unknown outcome. A failed or unavailable floor read blocks boot-metadata
 staging.
 
-The current signed generation statement has no rollback index. The new
-`GenerationReference` is therefore only a candidate API shape; no runtime
-caller may populate it from an unsigned source and claim rollback resistance.
-This slice does not migrate or wire the generation envelope.
+The ML-DSA `PqcGenerationIntent` and persisted `GenerationEnvelope` now require
+a nonzero `rollback_index`, and the canonical generation signature covers it.
+The development selector checks the signed index against `read_floor`, but no
+qualified platform adapter exists. `GenerationReference` and selector checks
+do not establish trustworthy monotonic state or production rollback
+resistance. The platform metadata transaction remains unwired into production
+boot/update paths.
 
 ## Boot metadata transaction
 
@@ -52,6 +55,7 @@ denial, unsafe active/recovery/trial entries, metadata revision races,
 compare-and-advance, readback mismatch, uncertain metadata commit
 reconciliation, and unavailable production authorities. They verify API
 ordering only. No test establishes hardware or firmware protection, EFI
-durability, measured boot, health appraisal, power-loss behavior, or
-anti-rollback. The API is not wired into `UpdateTransaction`,
-`development_selector`, or production `main`.
+durability, measured boot, health appraisal, power-loss behavior, or production
+anti-rollback. The development selector checks through `ProtectedRollbackFloor`
+but no qualified adapter is supplied; atomic boot-metadata commit/advance is
+not wired into `UpdateTransaction` or production `main`.

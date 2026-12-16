@@ -11,7 +11,10 @@ historical implementation evidence, not a reason to add a fallback reader.
 Core generation descriptors use ML-DSA-65 v2, using AWS-LC-RS and the FIPS
 204 parameter set. The signed statement binds the generation domain, profile
 ID, suite byte, public-key-derived signer key ID, generation ID, and SHA-256
-artifact digest. Public keys are 1,952 bytes and signatures are 3,309 bytes.
+artifact digest. It now also binds a required, nonzero `rollback_index`; the
+existing generation vector remains preserved as historical v2 evidence for
+the prior unsigned-index contract and is rejected as a runtime envelope.
+Public keys are 1,952 bytes and signatures are 3,309 bytes.
 
 The undeployed Core-generation and A/B update runtime is ML-DSA-65 only.
 `GenerationTrustKey` accepts only tagged `ml-dsa-65-v1` envelopes;
@@ -25,8 +28,10 @@ been removed; callers must use the signed-envelope API with ML-DSA trust.
 
 Focused tests pass for root-policy load/rejection, ML-DSA journal initialize,
 trial, approval/reopen, distinct generation and trial-outcome trust, rejection
-of v1 journal descriptors and outcomes, and ML-DSA slot staging. The QEMU
-selector helper and joined 3B Supervisor/app path now select only ML-DSA-65.
+of v1 journal descriptors and outcomes, and ML-DSA slot staging. Prior QEMU
+selector and joined 3B runs exercised ML-DSA-65 signatures but predate the
+signed rollback index and are retained as historical evidence. The selector
+helper now fails closed because its QEMU image has no platform floor adapter.
 The bootcount runner also requires `OZMA_BOOTCOUNT_GENERATION_ALGORITHM` and
 accepts only `ml-dsa-65-v1`. Earlier hosted Ed25519 QEMU reports remain
 historical evidence; they do not define an accepted profile for the new
@@ -44,8 +49,12 @@ and `core-gen-<sha256(public-key)>` ID. Update journal initialization/reopen
 can load that policy while requiring a separately configured trial-outcome
 trust key. This is a policy/API contract and a QEMU development integration;
 no production update orchestrator provisions or rotates trust, enforces an
-anti-rollback floor, publishes boot metadata, or performs platform boot
-selection/appraisal. These remain production gaps.
+anti-rollback floor or publishes boot metadata. The development selector now
+requires a `ProtectedRollbackFloor` read and checks signed active/trial/
+recovery indexes, rejecting below-floor and equal-index identity mismatches.
+Read failure blocks loader and one-shot writes. The read and ESP write are not
+one atomic platform transaction, and no qualified platform adapter is wired;
+production boot selection and rollback enforcement remain open.
 
 Portable-app publisher envelopes now have a separate ML-DSA-65 v3 signing
 domain and profile (`OZMAOS-PORTABLE-APP-MANIFEST`,
