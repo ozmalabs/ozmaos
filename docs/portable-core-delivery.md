@@ -2393,3 +2393,25 @@ Datacenter build 26100 report has SHA-256
 `4736ad5571ec8eafec1b0da0700a424b61b31ed51ecd984fdd1dd36bb95030b5`,
 cleanup=passed, failure non-null, and qualification=none. Keep 2C in progress;
 the successful Core/QEMU result does not close the full Windows matrix.
+
+Hosted run `49716217886` on `a37f5e1` passed Core local conformance and every
+Core QEMU step except the independent QUIC peer exchange. The 3B and
+provisional 2K report/module/image/QUIC-to-UKI slices passed. The peer logs
+showed Go had completed its exchange while the kernel client returned
+`Transport endpoint is not connected` before receiving the final stream reply.
+The final client ACK now uses a newly opened bidirectional stream (the original
+stream had already sent FIN); Go returns FIN on that stream and waits for the
+client endpoint to close. Both peers compile against the run's pinned QUIC
+helper/UAPI, and the exact candidate pair passed local QEMU four times. The
+hosted rerun is pending; qualification remains none.
+
+The same run's native Windows host suite passed 225 tests (5 ignored), while
+SCM again timed out stopping the service at
+`wait_before_restore_file_entry_read_grant` (PID 1652, service remained Running
+for 30 seconds). The strict report is Windows Server 2025 Datacenter build
+26100, SHA-256
+`39a7cbfcef7d40edd67e70331c97670cd76ea96e9c43df2af55c560000b6a09c`, cleanup
+passed, failure non-null, qualification none. The final-instance trace contains
+idle pipe accept timeouts but no STOP/shutdown markers. Commit `8118ecd` adds
+PID-tagged diagnostic events without changing lifecycle behavior; its hosted
+verification is pending. Keep 2C in progress.

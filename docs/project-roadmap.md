@@ -5709,3 +5709,26 @@ later lifecycle cases were not reached. The report is from Windows Server
 `4736ad5571ec8eafec1b0da0700a424b61b31ed51ecd984fdd1dd36bb95030b5`; cleanup
 passed, failure is non-null, and qualification is none. This is an intermittent
 SCM stop-responsiveness failure on a later revision; keep 2C in progress.
+
+Hosted run `49716217886` on `a37f5e1` passed Core local conformance and all Core
+QEMU steps except the independent QUIC peer exchange. The 3B and provisional
+2K slices, including module-loader, kernel-enabled image and QUIC-to-UKI
+linkage, passed. The peer failure trace showed the server logged success and
+closed while the client still awaited its final stream confirmation; the
+kernel client reported `Transport endpoint is not connected`. I changed the
+final exchange to use a newly opened bidi stream because the client's first
+stream was already FIN-closed, and now hold both endpoints through reciprocal
+FIN. Go and C peers compile against the pinned helper/UAPI; the exact candidate
+kernel/initramfs pair passed local QEMU four times (one first run plus three
+repeats). Hosted verification is pending. No QUIC or kernel qualification is
+claimed.
+
+The same run's native Windows host suite passed 225 tests (5 ignored), but
+SCM lifecycle again timed out at `wait_before_restore_file_entry_read_grant`
+with service Running after 30 seconds (PID 1652). Its Windows Server 2025
+Datacenter build 26100 report SHA-256 is
+`39a7cbfcef7d40edd67e70331c97670cd76ea96e9c43df2af55c560000b6a09c`; cleanup
+passed, failure is non-null, qualification is none. The trace ends with idle
+pipe-listener timeouts and no STOP/shutdown event for the final instance. PID
+and elapsed-time diagnostic tracing was added in `8118ecd`; hosted capture is
+pending. Keep 2C in progress.

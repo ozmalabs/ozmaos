@@ -43,13 +43,22 @@ int main(void) {
 	deadline += 10000;
 	int datagram_seen = 0;
 	int completion_seen = 0;
+	int server_ack_seen = 0;
 	int acknowledged = 0;
+	int64_t completion_sid = -1;
 	for (;;) {
 		long long now = monotonic_milliseconds();
 		if (now < 0) { perror("clock_gettime"); return 8; }
 		if (now >= deadline) break;
 		memset(buf, 0, sizeof(buf)); sid = 0; flags = MSG_DONTWAIT;
 		n = quic_recvmsg(fd, buf, sizeof(buf), &sid, &flags);
+		if (n == 0 && !(flags & MSG_QUIC_DATAGRAM)) {
+			if (server_ack_seen && sid == completion_sid) {
+				acknowledged = 1;
+				break;
+			}
+			continue;
+		}
 		if (n > 0) {
 			if (flags & MSG_QUIC_DATAGRAM) {
 				if (n != 10 || memcmp(buf, "PONG-DGRAM", 10) != 0) {
@@ -60,8 +69,19 @@ int main(void) {
 				if (quic_sendmsg(fd, "ACK-DGRAM", 9, sid, MSG_QUIC_DATAGRAM) != 9) { perror("datagram acknowledgement send"); return 10; }
 			} else {
 				if (n == 10 && memcmp(buf, "SERVER-ACK", 10) == 0) {
-					acknowledged = 1;
-					break;
+					struct quic_stream_info completion_stream = { .stream_id = -1 };
+					socklen_t completion_stream_len = sizeof(completion_stream);
+					if (getsockopt(fd, SOL_QUIC, QUIC_SOCKOPT_STREAM_OPEN, &completion_stream, &completion_stream_len) < 0) {
+						perror("completion stream open");
+						return 12;
+					}
+					completion_sid = completion_stream.stream_id;
+					if (quic_sendmsg(fd, "CLIENT-ACK", 10, completion_sid, MSG_QUIC_STREAM_FIN) != 10) {
+						perror("stream completion acknowledgement send");
+						return 12;
+					}
+					server_ack_seen = 1;
+					continue;
 				}
 				if (n == 11 && memcmp(buf, "SERVER-DONE", 11) == 0) {
 					completion_seen = 1;

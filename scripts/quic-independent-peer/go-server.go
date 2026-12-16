@@ -136,7 +136,29 @@ func main() {
 				if err := stream.Close(); err != nil {
 					log.Fatal(err)
 				}
+				completionStream, err := connection.AcceptStream(ctx)
+				if err != nil {
+					log.Fatal(err)
+				}
+				clientAck := make([]byte, len("CLIENT-ACK"))
+				if _, err := io.ReadFull(completionStream, clientAck); err != nil {
+					log.Fatal(err)
+				}
+				if string(clientAck) != "CLIENT-ACK" {
+					log.Fatalf("unexpected stream completion acknowledgement %q", clientAck)
+				}
+				if err := completionStream.Close(); err != nil {
+					log.Fatal(err)
+				}
 				fmt.Println("go_server_datagram=passed")
+				// Keep the connection open until the peer has received our stream
+				// FIN and closes its endpoint. Closing immediately after Write could
+				// turn a queued SERVER-ACK into ENOTCONN at the kernel peer.
+				select {
+				case <-connection.Context().Done():
+				case <-ctx.Done():
+					log.Fatal(ctx.Err())
+				}
 				return
 			}
 		default:
