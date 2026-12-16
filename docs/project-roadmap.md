@@ -4718,12 +4718,21 @@ acknowledgement is committed; then deliver the next epoch's authority.
 The current A44-QREF draft defines `mesh` as the mesh ID of the authority
 that authenticated a principal. OzmaOS recommends preserving that stable mesh
 namespace across key rotation. Cross-mesh node principal qualification remains
-open. The negotiated-new-minor approach is acceptable: emit qualified forms
-there; on older connections only project local-mesh IDs and deny foreign-mesh
-principals before effects. Preserve rejection vectors for equal local IDs on
-different meshes, ambiguous text, and P1's `legacy:<sub>` shim principal. This
-proposal concerns capability-wire context; it does not alter the qualified
-lease scopes already supported by pinned `service-dispatch/1` at `549db9b`.
+open. Because this contract is unpublished and undeployed, define the qualified
+forms as the initial wire contract and reject unsupported schema versions;
+do not add an older-connection projection or legacy-text fallback. Preserve
+rejection vectors for equal local IDs on different meshes, ambiguous text, and
+P1's `legacy:<sub>` shim principal. This proposal concerns capability-wire
+context; it does not alter the qualified lease scopes already supported by
+pinned `service-dispatch/1` at `549db9b`.
+
+One modeling gap surfaced in the field-map review: SDK principal/session can be
+absent for anonymous, system, or host-native flows, while Ozmad's current
+`CapabilityDispatchRecord` requires both. Keep authenticated controller and
+dispatch identity distinct from optional end-user principal/session; if those
+flows are supported, represent the caller class explicitly and bind the
+presence or absence into the provider grant. Do not substitute a fake user
+identity.
 
 A44-PROVIDER-GRANT is directionally acceptable, but its sketch (provider,
 grant ID, operations, optional objects, expiry) is not yet effect authority.
@@ -5301,26 +5310,40 @@ the collector preserves its artifact contract when no matching events exist.
 This validates the collector correction but remains native development
 evidence; 2C and overall project acceptance remain open.
 
-**O1 trust-composition audit:** `CapabilityControlAuthorizer` is still only a
-trait contract. Its docs require binding Unix peer credentials to a trusted
-controller and resolving authority from trusted state, while
-`CapabilityControlHandler` requires effectful implementations to enforce both
-controller scope and provider grant. The development lifecycle context is
-constructible only through an internal verified-policy constructor, but there
-is no production resolver that parses the candidate ABI 1.1 identity and
-`context.provider_grant`, verifies the grant issuer/audience/bindings, and
-produces a handler context. The receipt wrapper is correctly downstream of
-authorization and cannot fill that gap; its opaque scope bytes are caller
-supplied. `main` still leaves `mesh_workloads` unset and has no O1 listener.
-SDK candidate `89695df` now defines the unpublished ABI 1.1
-`context.provider_grant` envelope and its opaque provider-minted token shape.
-Historical pins remain evidence only; there is no compatibility fallback.
-That resolves the wire-shape question. The new provider-local journal
-prototype persists token hashes, provider-derived claims, revocation revision,
-and effect admission/results with process-reopen recovery and a supplied boot
-epoch; it does not qualify host power-loss durability. Trusted
-controller-to-provider issuance and peer mapping, deployment-owned time and
-freshness source, and production composition remain open.
+**O1 trust-composition audit:** `TrustedCapabilityControlAuthorizer` now
+concretely composes root-owned UID/GID-to-controller policy, exact dispatch
+resolution from `CapabilityDispatchStore`, and an injected
+`O1ControlGrantVerifier`. Only the peer policy and dispatch resolver have
+production-shaped implementations; the only included verifier is deny-all.
+`AuthorizedO1LifecycleHandler` bridges the authorization result to an injected
+lifecycle context resolver and effect handler, validating controller,
+operation/request, dispatch, manifest/template, qualified identity, SDK lease,
+OS resource lease/fence, and persisted-generation bindings. This is a typed
+fail-closed seam, not a concrete lifecycle resolver or effect implementation.
+The verifier still has no trusted O1 token issuer/store, current revision and
+time source, or revocation policy. A4 `pg1_` provider grants cannot fill this
+gap: O1 `ozc1_` lifecycle authority has a separate audience and token domain.
+
+The trusted lifecycle resolver also lacks authoritative sources for signed
+membership credentials and current revocation state, initial Prepare intent,
+artifact/manifest policy, and the generation for first Start. The dispatch
+record preserves identity and lease mappings but does not contain those
+credentials or policy decisions. The O1 request queue and forwarded transport
+are implemented, but `main` does not construct the O1 listener, poll its queue
+from the workload owner, load the dispatch store or peer policy, or install a
+receipt-wrapped effect handler. Production `main` still sets
+`mesh_workloads: None`; lifecycle/worker effect modules remain test/QEMU gated.
+Installing only the queue or dispatch resolver would either deny all requests
+or create a second owner, so production remains fail-closed.
+
+SDK candidate `89695df` defines the unpublished ABI 1.1
+`context.provider_grant` envelope and opaque provider-minted token shape.
+Historical pins remain evidence only; old wire forms stay rejected. The
+provider-local journal persists token hashes, provider-derived claims,
+revocation revision, and effect admission/results with process-reopen recovery
+and a supplied boot epoch; it does not qualify host power-loss durability.
+Trusted controller-to-provider issuance, peer mapping, deployment-owned time
+and freshness, and production composition remain open.
 
 The production sequence is now concrete: (1) complete durable grant journal
 conformance and provider freshness/issuance policy; (2) define a root-owned
@@ -5968,20 +5991,27 @@ fail-closed. O1 and joined P2 remain open.
 
 ### A4 ABI 1.1 lease delivery validation (2026-12-16)
 
-Added `capability_lease_delivery::validate_delivery` as an OzmaOS boundary
-validator for the SDK candidate's kind-specific `register.leases` shape. It
-requires exactly one delivered entry for every caller-supplied manifest
-resource, with no duplicate or extra IDs, matching lease kinds, exactly the
-kind's data field (`path`, `name`, `handle`, `address`, or `egress`), and a
-positive epoch exactly for exclusive leases. It covers all eight kinds and
-rejects unknown JSON fields, malformed values, invalid port addresses, and
-empty/invalid egress lists. Four focused tests pass.
+`register_worker_leases` now resolves and validates an exact delivery against
+the authenticated launch binding, then sends the SDK candidate's bounded
+ABI 1.1 `lifecycle/register` frame over the live worker session. The lookup is
+bound to dispatch, generation, stable request ID, manifest digest and the full
+SDK lease vector; the resolver result must echo those fields and cover each
+resource exactly once. The worker response must match protocol and request ID.
+The live session gate is held through resolution, write and reply; raw grant
+bytes are zeroized after transmission, opaque handles use zeroized storage and
+redacted debug output, and grants are not persisted. All eight lease kinds and
+exclusive/shared epoch shape are validated. Six validator/resolver tests and
+two authenticated-channel tests pass; the full Ozmad library suite passes
+716/716, and warnings-denied Clippy plus the QEMU feature check pass.
 
-This is validation scaffolding only: Ozmad does not yet authenticate/load the
-manifest projection, resolve or mint provider grants, send the records in a
-worker `register` frame, or enforce each grant through a kind-specific provider
-adapter. Resource fencing enforcement and hot-swap epoch transfer remain open.
-No compatibility path was added for the unpublished contract.
+This path is still inside the test/QEMU-gated worker channel and is not
+installed in the production listener. It is the worker delivery transport,
+not a production grant resolver: the only resolver implementation is a test
+fixture; no authenticated signed manifest/grant provider, monotonic SDK epoch
+issuer or effect-side epoch enforcement is installed. Mesh `shareWithin`
+membership still belongs to trusted admission, and hot-swap epoch transfer
+remains open. These unpublished records use no legacy handshake or wire
+compatibility path.
 
 ### A4.4 exclusive lease hot-swap handoff audit (2026-12-16)
 
