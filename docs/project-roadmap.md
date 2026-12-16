@@ -6758,9 +6758,12 @@ Reviewed the pending map in SDK candidate `controller-migration/a44-contract`
 against the OzmaOS dispatch, provider-grant, and O1 records. Keep the historical
 SDK pins `549db9b` and `cb78be1` as evidence only; they differ on lease
 identity, so the selected draft representation must be recorded as the new
-contract decision rather than inferred from either historical pin. These contracts are unpublished, so the project
-does not need ABI 1.0 negotiation, legacy identity fallback, or an old-reader
-compatibility matrix; use one direct qualified-reference contract.
+contract decision rather than inferred from either historical pin. For this
+draft, session and principal references use qualified `{mesh,id}` references;
+the current SDK lease-scope union uses a mesh ID string for mesh scope and the
+instance ID for exclusive scope. These contracts are unpublished, so record
+this as one direct contract without ABI negotiation or legacy identity
+fallback.
 
 The map's `{mesh,id}` session reference and `{kind,ref:{mesh,id}}` principal
 reference preserve authority and identity boundaries. Its provider grant is a
@@ -6799,7 +6802,7 @@ token for the same issue request after a lost response or process restart. It
 does not sign grants or authorize requests. Do not reuse node identity, A4
 provider-grant, or A6 signing keys.
 
-### O1 grant issuance retry: key material blocker (2026-12-17)
+### O1 grant issuance retry: keyring primitive; production issuer open (2026-12-17)
 
 O1 uses an O1-only wrapping key solely to recover the exact original bearer
 token when the same issuance request is retried after a lost reply or process
