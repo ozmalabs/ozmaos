@@ -5491,6 +5491,28 @@ This is native development evidence only; full 2C remains open for the wider
 provider, concurrency, retention, other Windows editions, and physical
 durability matrix.
 
+### SCM delayed-recovery fixture rerun (2026-12-16)
+
+Hosted run `49764084722` on candidate `142cd33` passed the native Windows SCM
+lifecycle and strict report/event validation. The report records 40 cases, 60
+stages, cleanup passed, and qualification `none`; its SHA-256 is
+`80590aac798540a82e574b777a862f0b84915d3ae41c872a366974f5e2b43bac`. The
+event artifact contains 108 SCM events (SHA-256
+`de6d709d1878921786ccb31ecc2e93de16b100baa9fce674721692b9bab3b521`). The
+fixture's actual installed recovery policy was queried at install and before
+each staged start/stop and showed 1-hour restart actions. At
+`stop_before_restore_file_entry_read_grant`, PID 1428 stopped cleanly after
+11.554 seconds; the explicit restore start followed with no intervening
+service turnover or 7031 recovery event. The event stream does record earlier
+7031 events that queued 1-hour recovery actions during injected crashes, away
+from this stop/start interval. The earlier successful run `49755746977` had a
+60-second recovery action due at the target transition, consistent with a
+delayed-recovery race. This rerun's non-recurrence supports that as the likely
+explanation, but cannot prove it because the failed run `49751364584` has no
+SCM event history and the fixture change also added policy verification.
+Production recovery policy is unchanged. Keep 2C in progress and
+qualification `none` pending the broader matrix.
+
 ### SDK A4 candidate conformance correction (2026-12-16)
 
 SDK Core draft conformance runs `49678863384` and `49680125323` failed only
