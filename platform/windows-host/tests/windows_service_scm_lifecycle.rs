@@ -24,7 +24,9 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows_service::service::{ServiceAccess, ServiceState};
+use windows_service::service::{
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceFailureResetPeriod, ServiceState,
+};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE,
@@ -50,6 +52,8 @@ use windows_sys::Win32::System::Threading::{
 const SERVICE_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-service");
 const JOB_KEEPER_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-job-keeper");
 const WORKLOAD_FIXTURE_SOURCE: &str = include_str!("fixtures/windows_workload_fixture.c");
+const SCM_TEST_RECOVERY_DELAY: Duration = Duration::from_secs(60 * 60);
+const SCM_TEST_STOP_START_WINDOW: Duration = Duration::from_secs(20 * 60);
 const LEGACY_LOG_RECEIPT_CAP: i64 = 4096;
 const SETTINGS_RECEIPT_CAPACITY: u64 = 4096;
 const WORKLOAD_RECEIPT_CAPACITY: u64 = 4096;
@@ -497,6 +501,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         fixture.installed_or_attempted = true;
         set_stage(&mut evidence, "install");
         run_service_cli(fixture, "install")?;
+        let recovery_policy =
+            verify_scm_recovery_actions_are_outside_test_window(&fixture.service_name)?;
+        eprintln!("SCM installed recovery policy verified: {recovery_policy}");
         evidence.cases.insert("install".into(), json!("passed"));
 
         set_stage(&mut evidence, "service_account_acl_setup");
@@ -4441,8 +4448,8 @@ fn create_fixture_with_ace_crash(
                 "reset_period_seconds": 86400,
                 "restart_on_non_crash_failures": true,
                 "actions": [
-                    {"action":"restart","delay_millis":60000},
-                    {"action":"restart","delay_millis":2000},
+                    {"action":"restart","delay_millis":3600000},
+                    {"action":"restart","delay_millis":3600000},
                     {"action":"none","delay_millis":0}
                 ]
             }
@@ -5346,6 +5353,11 @@ fn run_service_cli_at_stage(
     command: &str,
     stage: &str,
 ) -> Result<String, String> {
+    if matches!(command, "start" | "stop") {
+        let policy = verify_scm_recovery_actions_are_outside_test_window(&fixture.service_name)
+            .map_err(|error| format!("SCM substage {stage}: {error}"))?;
+        eprintln!("SCM recovery policy verified before {command} at {stage}: {policy}");
+    }
     let output = run_service_cli_output(fixture, command).map_err(|error| {
         format!(
             "SCM substage {stage}: {error}; {}",
@@ -5367,6 +5379,54 @@ fn run_service_cli_at_stage(
         )
     })?;
     Ok(cli_evidence)
+}
+
+fn verify_scm_recovery_actions_are_outside_test_window(name: &OsStr) -> Result<String, String> {
+    let manager = ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT)
+        .map_err(|error| format!("connect to SCM to inspect recovery policy: {error}"))?;
+    let service = manager
+        .open_service(name, ServiceAccess::QUERY_CONFIG)
+        .map_err(|error| format!("open SCM service recovery policy: {error}"))?;
+    let policy = service
+        .get_failure_actions()
+        .map_err(|error| format!("query installed SCM recovery actions: {error}"))?;
+    let expected_actions = vec![
+        ServiceAction {
+            action_type: ServiceActionType::Restart,
+            delay: SCM_TEST_RECOVERY_DELAY,
+        },
+        ServiceAction {
+            action_type: ServiceActionType::Restart,
+            delay: SCM_TEST_RECOVERY_DELAY,
+        },
+        ServiceAction {
+            action_type: ServiceActionType::None,
+            delay: Duration::ZERO,
+        },
+    ];
+    if policy.reset_period != ServiceFailureResetPeriod::After(Duration::from_secs(86_400))
+        || policy.actions.as_ref() != Some(&expected_actions)
+        || !service
+            .get_failure_actions_on_non_crash_failures()
+            .map_err(|error| format!("query SCM non-crash recovery flag: {error}"))?
+    {
+        return Err(format!(
+            "installed SCM recovery policy does not match the bounded test window: {policy:?}"
+        ));
+    }
+    if expected_actions.iter().any(|action| {
+        action.action_type == ServiceActionType::Restart
+            && action.delay <= SCM_TEST_STOP_START_WINDOW
+    }) {
+        return Err(format!(
+            "SCM recovery delay must exceed the test stop/start window of {:?}",
+            SCM_TEST_STOP_START_WINDOW
+        ));
+    }
+    Ok(format!(
+        "actions={:?}; reset_period={:?}; restart_on_non_crash_failures=true; stop_start_window={:?}",
+        policy.actions, policy.reset_period, SCM_TEST_STOP_START_WINDOW
+    ))
 }
 
 fn scm_failure_context(fixture: &Fixture) -> String {
