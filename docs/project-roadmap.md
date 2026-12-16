@@ -5560,3 +5560,9 @@ Verification: `cargo check -p ozmad --features qemu-smoke`,
 (1 passed). The P2 fixture result is synthetic development evidence; it does
 not prove production peer-policy loading, live dispatch resolution, provider
 grants, owner-loop installation, or joined P2 acceptance.
+
+The lifecycle handler now also checks the stored controller ID before every
+non-capabilities operation. A mismatched controller is denied before replay,
+observation, start, stop, or revoke; Prepare may create a record only when the
+trusted prepare intent binds the same controller ID. The P2 lifecycle fixture
+still passes through this guard.

@@ -218,6 +218,12 @@ impl CapabilityWorkerControl {
         self.dispatches.lifecycle(dispatch_id)
     }
 
+    pub(crate) fn dispatch_controller_id(&self, dispatch_id: &str) -> Option<&str> {
+        self.dispatches
+            .get(dispatch_id)
+            .map(|record| record.controller_id.as_str())
+    }
+
     /// Observe the persisted provider mapping, process state and distinct
     /// application-readiness evidence for one dispatch without making an
     /// effect. Callers must authorize access before exposing this observation.

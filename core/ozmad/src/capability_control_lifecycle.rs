@@ -165,6 +165,14 @@ impl<B: LocalLeaseBackend> CapabilityControlHandler<AuthorizedCapabilityLifecycl
         {
             return Err(BrokerFault::Denied);
         }
+        if authorized.operation != CapabilityControlOperation::Capabilities {
+            match self.control.dispatch_controller_id(&authorized.dispatch_id) {
+                Some(controller_id) if controller_id == authorized.controller_id => {}
+                Some(_) => return Err(BrokerFault::Denied),
+                None if authorized.operation == CapabilityControlOperation::Prepare => {}
+                None => return Err(BrokerFault::NotFound),
+            }
+        }
         match authorized.operation {
             CapabilityControlOperation::Capabilities => self.capabilities(),
             CapabilityControlOperation::Prepare => self.prepare(authorized),
