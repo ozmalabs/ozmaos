@@ -5699,6 +5699,40 @@ lease identity; the candidate has no compatibility requirement because this
 contract is unpublished. This is a candidate review, not promotion or
 production grant-verifier evidence.
 
+**A4/A6 focused consumer follow-up:** OzmaOS now parses the candidate ABI 1.1
+`context.provider_grant` envelope as a separate provider-effect credential:
+version 1 only, 1–64 unique qualified provider selectors, and canonical
+32-byte `pg1_` tokens. Selection returns only the provider-local token; it does
+not authorize an effect. The parser is checked against the acceptance and
+rejection cases copied from SDK `89695df`
+(`capability-wire-v1.json` SHA-256
+`b26726a82ccca94cb7d0c36e82f0030f11b277bbb41a25a98966371b7f9ce6bd`); the
+local vector is `docs/test-vectors/a4-provider-grant-context-v1.json`.
+Historical O1 `pg1_` context parsing is not reused: O1 lifecycle requests use
+only `ozmad_control_authorization` / `ozc1_`, and domain-provider effects use
+only `provider_grant` / `pg1_`. Dispatch-to-workload mapping already persists
+the qualified principal, instance and session; per-resource SDK lease identity
+and scope; workload ID; Ozma resource-lease ID; and fencing epoch. Worker
+handshake v3 carries the full SDK lease vector independently from the OS
+lease/fence. The new parser only selects an opaque provider token; it does not
+resolve that token against those dispatch fields. The missing production join
+is a trusted resolver that derives every `ProviderGrantClaims` field from
+authenticated controller identity, durable dispatch/manifest/session/lease
+state, policy revision, and provider time, then requires both route
+authorization and `ProviderGrantRegistry::admit_effect` before an effect. No
+provider effect is currently composed with the controller O1 endpoint.
+
+Publisher evidence remains aligned to A6's domain boundaries. OzmaOS accepts
+the shared portable-app publisher ML-DSA-65 vector, rejects its sibling OS
+domain signatures, rejects exact challenge replay after durable replay-journal
+reopen, and accepts the unchanged publisher signature once against a fresh
+host challenge after reopen. SDK candidate `f8182c5` independently passes its
+portable-app shared-vector and SDK-only cross-domain tests, including the
+`controller-capability` domain; that domain uses its own `algorithm-id-v1`
+framing and receives no portable-app publisher trust. These are separate
+candidate tests, not joint promotion or a controller-capability codec in
+OzmaOS.
+
 The SDK A6 suite keeps six independent domains: component releases, device
 updates, portable-app publishers, core generations, trial outcomes, and
 controller capabilities. OzmaOS maps `ml-dsa-65-v1` and the suite byte

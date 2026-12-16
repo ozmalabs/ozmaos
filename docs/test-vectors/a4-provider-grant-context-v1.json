@@ -1,0 +1,191 @@
+{
+  "vector": "a4-provider-grant-context-v1",
+  "contract": "ozma.service-dispatch/1; controller-capability ABI 1.1 candidate",
+  "source_sdk_commit": "89695df",
+  "source_file": "conformance/golden/capability-wire-v1.json#revision_5.provider_grant_cases",
+  "source_sha256": "b26726a82ccca94cb7d0c36e82f0030f11b277bbb41a25a98966371b7f9ce6bd",
+  "cases": {
+    "provider": {
+      "mesh": "mesh-west",
+      "id": "storage"
+    },
+    "valid": {
+      "version": 1,
+      "grants": [
+        {
+          "provider": {
+            "mesh": "mesh-east",
+            "id": "catalog"
+          },
+          "token": "pg1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "provider": {
+            "mesh": "mesh-west",
+            "id": "storage"
+          },
+          "token": "pg1_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+        }
+      ]
+    },
+    "invalid": [
+      {
+        "name": "missing audience",
+        "grant": {
+          "version": 1,
+          "grants": [
+            {
+              "provider": {
+                "mesh": "mesh-east",
+                "id": "catalog"
+              },
+              "token": "pg1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            }
+          ]
+        }
+      },
+      {
+        "name": "duplicate audience",
+        "grant": {
+          "version": 1,
+          "grants": [
+            {
+              "provider": {
+                "mesh": "mesh-west",
+                "id": "storage"
+              },
+              "token": "pg1_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+            },
+            {
+              "provider": {
+                "mesh": "mesh-west",
+                "id": "storage"
+              },
+              "token": "pg1_AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"
+            }
+          ]
+        }
+      },
+      {
+        "name": "unsupported version",
+        "grant": {
+          "version": 2,
+          "grants": []
+        }
+      },
+      {
+        "name": "short token",
+        "grant": {
+          "version": 1,
+          "grants": [
+            {
+              "provider": {
+                "mesh": "mesh-west",
+                "id": "storage"
+              },
+              "token": "pg1_short"
+            }
+          ]
+        }
+      },
+      {
+        "name": "wrong audience",
+        "grant": {
+          "version": 1,
+          "grants": [
+            {
+              "provider": {
+                "mesh": "mesh-east",
+                "id": "storage"
+              },
+              "token": "pg1_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+            }
+          ]
+        }
+      },
+      {
+        "name": "empty grants",
+        "grant": {
+          "version": 1,
+          "grants": []
+        }
+      },
+      {
+        "name": "noncanonical token encoding",
+        "grant": {
+          "version": 1,
+          "grants": [
+            {
+              "provider": {
+                "mesh": "mesh-west",
+                "id": "storage"
+              },
+              "token": "pg1_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+            }
+          ]
+        }
+      }
+    ],
+    "event_delivery": {
+      "publisher": "core",
+      "seq": 17,
+      "delivery_id": "deliver-42"
+    },
+    "effect_rules": [
+      {
+        "name": "same effect retry",
+        "same_key_and_content": "replay"
+      },
+      {
+        "name": "same key changed payload digest",
+        "same_key_changed_content": "conflict"
+      },
+      {
+        "name": "expired or revoked receipt replay",
+        "expected": "denied"
+      },
+      {
+        "name": "unknown pending after crash",
+        "expected": "uncertain_no_automatic_retry"
+      },
+      {
+        "name": "stream frame direct effect",
+        "expected": "unsupported"
+      },
+      {
+        "name": "grant issuance fails before effect admission",
+        "expected": "denied_or_unavailable_no_effect"
+      },
+      {
+        "name": "freshness fails before effect admission",
+        "expected": "denied_or_unavailable_no_effect"
+      },
+      {
+        "name": "provider outage before admission is known",
+        "expected": "unavailable_no_effect"
+      },
+      {
+        "name": "provider admission may have occurred but status is lost",
+        "expected": "uncertain"
+      },
+      {
+        "name": "admission persisted but effect reply is lost",
+        "expected": "uncertain"
+      }
+    ],
+    "event_identity_cases": [
+      {
+        "name": "delivery context and envelope identity match",
+        "request_id": "deliver-42",
+        "delivery_id": "deliver-42",
+        "expected": "accept"
+      },
+      {
+        "name": "different delivery identity is rejected",
+        "request_id": "deliver-42",
+        "delivery_id": "deliver-43",
+        "expected": "invalid_request"
+      }
+    ]
+  }
+}

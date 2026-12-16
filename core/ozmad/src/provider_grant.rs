@@ -174,6 +174,17 @@ impl ProviderGrantToken {
     }
 }
 
+impl<'de> Deserialize<'de> for ProviderGrantToken {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let token = String::deserialize(deserializer)?;
+        token_hash(&token).map_err(|_| serde::de::Error::custom("invalid provider grant token"))?;
+        Ok(Self(token))
+    }
+}
+
 impl fmt::Debug for ProviderGrantToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ProviderGrantToken([REDACTED])")
@@ -183,6 +194,88 @@ impl fmt::Debug for ProviderGrantToken {
 impl Drop for ProviderGrantToken {
     fn drop(&mut self) {
         self.0.zeroize();
+    }
+}
+
+/// ABI 1.1 A4 `context.provider_grant` input value. It deliberately has no
+/// `Serialize` implementation, so a provider cannot accidentally echo bearer
+/// credentials back over a response path. Provider selectors are
+/// routing data only; `ProviderGrantRegistry` must verify the selected token
+/// against provider-local trusted claims at the effect boundary.
+///
+/// ```compile_fail
+/// let context: ozmad::provider_grant::ProviderGrantContext =
+///     serde_json::from_str(r#"{"version":1,"grants":[{"provider":{"mesh":"m","id":"p"},"token":"pg1_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"}]}"#).unwrap();
+/// serde_json::to_string(&context).unwrap();
+/// ```
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderGrantContext {
+    version: u8,
+    grants: Vec<ProviderGrantEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProviderGrantEntry {
+    provider: QualifiedId,
+    token: ProviderGrantToken,
+}
+
+impl fmt::Debug for ProviderGrantContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderGrantContext")
+            .field("version", &self.version)
+            .field("grants", &self.grants)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ProviderGrantEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderGrantEntry")
+            .field("provider", &self.provider)
+            .field("token", &self.token)
+            .finish()
+    }
+}
+
+impl ProviderGrantContext {
+    /// Validate the candidate wire constraints before provider selection:
+    /// supported version, a nonempty bounded list, valid selectors and no
+    /// repeated provider identities.
+    pub fn validate(&self) -> Result<(), GrantError> {
+        if self.version != 1 || self.grants.is_empty() || self.grants.len() > 64 {
+            return Err(GrantError::Invalid);
+        }
+        let mut providers = std::collections::BTreeSet::new();
+        for grant in &self.grants {
+            if !valid_qualified(&grant.provider)
+                || !providers.insert((&grant.provider.mesh, &grant.provider.id))
+            {
+                return Err(GrantError::Invalid);
+            }
+            // Deserialize validates the token encoding; recompute here to
+            // ensure callers cannot bypass validation through future internal
+            // constructors.
+            token_hash(grant.token.expose_for_delivery())?;
+        }
+        Ok(())
+    }
+
+    /// Select the single grant addressed to this provider. The caller must
+    /// still resolve and verify the token in this provider's local registry.
+    pub fn token_for_provider(&self, provider: &QualifiedId) -> Result<&str, GrantError> {
+        self.validate()?;
+        let mut matches = self
+            .grants
+            .iter()
+            .filter(|grant| &grant.provider == provider);
+        let token = matches.next().ok_or(GrantError::Denied)?;
+        if matches.next().is_some() {
+            return Err(GrantError::Denied);
+        }
+        Ok(token.token.expose_for_delivery())
     }
 }
 
@@ -1275,6 +1368,61 @@ mod tests {
             registry.resolve_claims(token.expose_for_delivery(), 8, 150),
             Err(GrantError::Denied)
         );
+    }
+
+    #[test]
+    fn a44_provider_grant_wire_selection_matches_candidate_golden_cases() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/a4-provider-grant-context-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["source_sdk_commit"], "89695df");
+        let cases = &vector["cases"];
+        let context: ProviderGrantContext = serde_json::from_value(cases["valid"].clone()).unwrap();
+        context.validate().unwrap();
+        let provider: QualifiedId = serde_json::from_value(cases["provider"].clone()).unwrap();
+        let token = context.token_for_provider(&provider).unwrap();
+        assert_eq!(token, "pg1_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE");
+        assert!(!format!("{context:?}").contains(token));
+        assert!(serde_json::from_value::<ProviderGrantContext>(serde_json::Value::Null).is_err());
+
+        let mut wrong_domain_token = cases["valid"].clone();
+        wrong_domain_token["grants"][1]["token"] =
+            serde_json::Value::String("ozc1_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into());
+        assert!(serde_json::from_value::<ProviderGrantContext>(wrong_domain_token).is_err());
+
+        // The candidate token and provider selector are only a transport
+        // shape. Without provider-local trusted journal state they grant no
+        // effect authority.
+        let empty = ProviderGrantRegistry::new(provider.clone(), 7);
+        assert_eq!(empty.resolve_claims(token, 7, 100), Err(GrantError::Denied));
+
+        for case in cases["invalid"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let grant = case["grant"].clone();
+            match name {
+                "unsupported version" | "empty grants" | "duplicate audience" => {
+                    let parsed: ProviderGrantContext = serde_json::from_value(grant).unwrap();
+                    assert_eq!(parsed.validate(), Err(GrantError::Invalid), "{name}");
+                }
+                "short token" | "noncanonical token encoding" => {
+                    assert!(
+                        serde_json::from_value::<ProviderGrantContext>(grant).is_err(),
+                        "{name}"
+                    );
+                }
+                "missing audience" | "wrong audience" => {
+                    let parsed: ProviderGrantContext = serde_json::from_value(grant).unwrap();
+                    assert!(parsed.validate().is_ok(), "{name}");
+                    assert_eq!(
+                        parsed.token_for_provider(&provider),
+                        Err(GrantError::Denied),
+                        "{name}"
+                    );
+                }
+                other => panic!("unreviewed A44 vector case {other}"),
+            }
+        }
     }
 
     #[test]
