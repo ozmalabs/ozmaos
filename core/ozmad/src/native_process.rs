@@ -4296,12 +4296,24 @@ exec /bin/sleep "$@" 2>> "$log"
             .unwrap());
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !diagnostics.exists() && Instant::now() < deadline {
+        let socket_marker = "capability_socket=/run/ozmad/capability.sock";
+        let handle_marker = "capability_handle=generation-handle-secret";
+        let mut output = String::new();
+        while Instant::now() < deadline {
+            output = child_diagnostics(&diagnostics);
+            if output.contains(socket_marker) && output.contains(handle_marker) {
+                break;
+            }
             thread::sleep(Duration::from_millis(5));
         }
-        let output = child_diagnostics(&diagnostics);
-        assert!(output.contains("capability_socket=/run/ozmad/capability.sock"));
-        assert!(output.contains("capability_handle=generation-handle-secret"));
+        assert!(
+            output.contains(socket_marker),
+            "child diagnostics: {output:?}"
+        );
+        assert!(
+            output.contains(handle_marker),
+            "child diagnostics: {output:?}"
+        );
         assert!(!backend.pending_launches.contains_key(&running.id));
         assert!(!fs::read_to_string(&journal).unwrap().contains(handle));
 
