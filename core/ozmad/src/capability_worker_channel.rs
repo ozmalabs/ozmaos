@@ -36,6 +36,7 @@ const MAX_HANDSHAKE_FRAME_BYTES: usize = 4096;
 /// Proof produced only after the reconnect token and kernel socket peer have
 /// both been checked against a trusted, pidfd-held adoption candidate.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // Consumed by the production O1 reconnect owner when composed.
 pub struct AuthenticatedWorkerReconnect {
     pub(crate) binding: CapabilityLaunchBinding,
     pub(crate) peer_pid: u32,
@@ -329,13 +330,13 @@ impl CapabilityWorkerPeerPolicy for NativeProcessWorkerPeerPolicy {
 }
 
 /// Closes the registry session on every worker-task exit, including unwind.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, feature = "qemu-smoke"))]
 pub(crate) struct WorkerSessionGuard {
     registry: Arc<Mutex<CapabilityLaunchRegistry>>,
     session: CapabilityWorkerSession,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, feature = "qemu-smoke"))]
 impl WorkerSessionGuard {
     pub(crate) fn new(
         registry: Arc<Mutex<CapabilityLaunchRegistry>>,
@@ -349,7 +350,7 @@ impl WorkerSessionGuard {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, feature = "qemu-smoke"))]
 impl Drop for WorkerSessionGuard {
     fn drop(&mut self) {
         let mut registry = self
