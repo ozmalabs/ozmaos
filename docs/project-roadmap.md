@@ -5746,3 +5746,50 @@ Datacenter build 26100. SCM report SHA-256 is
 Stop timeout did not reproduce on this instrumented run. These are
 host-specific development results; 2C's full provider/edition matrix remains
 open and no qualification is claimed. The QUIC/2K artifacts remain provisional.
+
+### A4/O1 trust and lease reconciliation (2026-12-16)
+
+The SDK A4 candidate at `controller-migration/a44-contract` (`89695df`)
+matches OzmaOS's qualified `{mesh,id}` principal/session references and the
+qualified SDK lease scopes. Principal/session/instance lease scopes are checked
+against their corresponding qualified references. O1's authenticated
+controller/dispatch identity is separate from the optional end-user identity
+that a worker request context may carry; anonymous or system dispatches need an
+explicit representation rather than inventing an end-user principal. The
+candidate's ABI 1.1 identity rules are greenfield; pins `549db9b` and
+`cb78be1` remain evidence only, and no compatibility path is required.
+
+The matching `provider_grant` JSON envelope does not make its authority
+interchangeable. A4's grant is issued by a domain provider to authorize a
+capability's provider-backed effects, bound to route/method, principal/session,
+capability generation, dispatch, request and policy. OzmaOS's O1 request carries
+a similarly shaped token for the controller-to-Ozmad lifecycle call. The O1
+fixture currently uses synthetic grant context; production issuer, audience,
+claim binding, freshness and revocation verification are absent. Keep the two
+profiles' audiences and decisions separate; neither publisher trust nor an A4
+effect grant authorizes O1 lifecycle operations. Require both controller scope
+and Ozmad's own provider authorization for each O1 effect.
+
+Dispatch-to-workload coverage for A4 is partial: `CapabilityDispatchRecord`
+persists qualified principal, instance and session, SDK lease identity/scope,
+Ozma workload/resource-lease identity and fencing epoch; the v2 worker handshake
+delivers and readiness echoes the SDK lease binding separately from the OS
+resource lease/fence. Ozmad's durable resource-graph lease journal persists
+resource reservations and next fencing epochs, and its coordinator fences and
+drains before release. Gaps: the dispatch mapping is singular rather than
+per-resource for multi-lease manifests; no durable cross-journal hot-swap saga
+transfers a lease to a successor; and launch handles, active worker sessions,
+and the per-dispatch generation/epoch anti-reuse guard are not adopted after
+Supervisor restart. Restart therefore fails closed but does not provide
+same-owner adoption. The A4.4 SDK delivery/epoch slice is implemented; generic
+hot-swap handoff and joined P2 adoption remain open.
+
+The smallest production O1 step remains a fail-closed owner-loop resolver:
+authenticate kernel peer to controller, resolve the exact dispatch from
+durable state, resolve provider authorization from its configured authority,
+then scope receipts from that trusted result and forward work to the existing
+single mutable runtime owner. The O1 listener/queue and owner-loop poll hook
+exist as primitives, but `main` does not compose them, load the dispatch store
+or controller policy, or supply trusted provider time/revision. No production
+effect path should be enabled until these inputs and the joined controller
+adapter lifecycle prove the dual authorization gate.
