@@ -5675,10 +5675,12 @@ worker channel binding already provide reusable OS-side records. Commit
 through the v2 worker welcome/readiness exchange, alongside the separate OS
 resource lease ID and fencing epoch. Dispatch readiness is persisted in
 snapshot envelope v4, and a replacement generation must advance the epoch
-within the live launch registry. Focused tests and preflight pass. This closes
-the bounded lease-delivery slice only: epoch history is volatile across
-Supervisor restart, and durable lease adoption plus hot-swap reservation and
-transfer remain open.
+within the live launch registry. Focused tests and preflight pass. Resource
+lease records and fencing-token allocation are durable across reopen; the
+live launch registry's active handles, worker sessions, and per-dispatch
+generation/epoch anti-reuse guard are volatile across Supervisor restart.
+Restart therefore fails closed without same-owner worker adoption. Durable
+hot-swap reservation and transfer remain open.
 
 Hosted run `49708538876` on `c520950` passed the joined 3B settings/fallback
 slice, provisional 2K source-report linkage, module-loader QEMU exercise,
