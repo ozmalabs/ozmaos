@@ -567,7 +567,7 @@ impl SignedManifestEnvelope {
         replay_guard: &mut ReplayGuard,
     ) -> Result<NegotiatedCapabilities, ManifestError> {
         #[cfg(test)]
-        let supported_version = matches!(self.envelope_version, 1 | 2 | 3);
+        let supported_version = matches!(self.envelope_version, 1..=3);
         #[cfg(not(test))]
         let supported_version = self.envelope_version == 3;
         if !supported_version {
