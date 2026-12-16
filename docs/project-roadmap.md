@@ -6607,3 +6607,15 @@ idempotency/reconciliation is not implemented. Therefore the candidate review
 is positive on the proposed wire semantics and incomplete on the OzmaOS
 consumer proof; provider effects remain fail-closed in production. The separate
 O1 `ozc1_` control authority and A6 signing domains remain independent.
+
+### A6 controller-capability vector manifest reconstruction (2026-12-16)
+
+The OzmaOS controller-capability fixture test now rebuilds the vector's
+canonical manifest bytes from its JSON object and compares them with both the
+fixture's UTF-8 and hex encodings before checking the signed message digest and
+ML-DSA signature. The manifest uses strings, integers, arrays and objects; this
+is a concrete-vector check against the SDK candidate fixture, not a general
+RFC 8785 implementation or an OzmaOS controller-capability trust path. The
+test retains explicit rejection under the portable-app publisher,
+core-generation and trial-outcome domain prefixes. No SDK pin or trust policy
+changes.

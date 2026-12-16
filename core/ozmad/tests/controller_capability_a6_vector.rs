@@ -16,6 +16,8 @@ struct ControllerCapabilityVector {
     algorithm: String,
     key_id: String,
     public_key_hex: String,
+    manifest: serde_json::Value,
+    canonical_manifest_utf8: String,
     canonical_manifest_hex: String,
     signed_message_hex: String,
     signed_message_sha256: String,
@@ -47,7 +49,16 @@ fn controller_capability_a6_vector_is_rejected_by_ozmaos_signing_domains() {
     assert_eq!(vector.framing, "algorithm-id-v1");
     assert_eq!(vector.algorithm, "ml-dsa-65");
 
+    // This fixture's manifest contains only strings, integers, arrays and
+    // objects, so serde_json's compact sorted-key encoding matches the
+    // candidate SDK's RFC 8785 canonical bytes for this concrete vector.
+    let canonical_manifest = serde_json::to_vec(&vector.manifest).unwrap();
+    assert_eq!(
+        canonical_manifest,
+        vector.canonical_manifest_utf8.as_bytes()
+    );
     let manifest = unhex(&vector.canonical_manifest_hex);
+    assert_eq!(canonical_manifest, manifest);
     let mut controller_message = vector.signing_domain.as_bytes().to_vec();
     controller_message.push(0);
     append_len_prefixed(&mut controller_message, vector.algorithm.as_bytes());
