@@ -5400,3 +5400,15 @@ query error, workload startup/shutdown trace, and recent SCM System events in
 the hosted artifact. The Windows GNU test binary compiles without warnings;
 the diagnostic change still needs a native Windows rerun before attributing
 the cause or accepting the SCM gate.
+
+### SDK A4 candidate conformance correction (2026-12-16)
+
+SDK Core draft conformance runs `49678863384` and `49680125323` failed only
+because `test_dropping_adapter_fails_reject` required source recovery to pass
+for every dialect. The intentionally lossy adapter drops Zigbee's optional
+opaque `future_extension`, so byte-exact source recovery correctly fails for
+`zigbee-ir/1`; the reject vectors still fail as required. SDK candidate commit
+`c5ba0b6` now pins that one expected source-recovery failure and retains every
+reject assertion. Focused tests passed 2/2, and hosted Core draft conformance
+`49681328938` plus Protocol compatibility `49681328964` passed. This changes
+conformance expectations only and adds no A4 legacy-wire compatibility path.
