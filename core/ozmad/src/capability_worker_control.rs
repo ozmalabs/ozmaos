@@ -196,9 +196,9 @@ pub struct CapabilityDispatchIntent {
     pub sdk_leases: Vec<SdkServiceDispatchLease>,
 }
 
-/// In-process O1 development coordinator. It owns the dispatch journal; the
-/// workload service and backend are passed per operation so they remain under
-/// the caller's existing supervisor lifetime and lock ownership.
+/// In-process O1 control and dispatch-journal owner. Production authorization
+/// currently uses its read-only resolver view; lifecycle methods remain
+/// explicit compositions that require trusted workload service/backend inputs.
 pub struct CapabilityWorkerControl {
     dispatches: CapabilityDispatchStore,
 }
@@ -300,8 +300,8 @@ impl CapabilityWorkerControl {
 
     /// Resolve the exact persisted dispatch snapshot for serialized O1
     /// authorization. The returned value is immutable and contains no
-    /// request-supplied identities.
-    #[cfg(feature = "qemu-smoke")]
+    /// request-supplied identities. Production authorization uses this same
+    /// owner rather than opening a second dispatch store.
     pub(crate) fn resolved_dispatch(
         &self,
         dispatch_id: &str,
@@ -1036,6 +1036,19 @@ fn terminal_stop_reply(
     })
 }
 
+impl crate::capability_control_authority::CapabilityDispatchResolver for CapabilityWorkerControl {
+    fn resolve(
+        &mut self,
+        dispatch_id: &str,
+    ) -> Result<
+        crate::capability_control_authority::ResolvedCapabilityDispatch,
+        crate::broker::BrokerFault,
+    > {
+        self.resolved_dispatch(dispatch_id)
+            .ok_or(crate::broker::BrokerFault::Denied)
+    }
+}
+
 fn ensure_startable(
     dispatches: &CapabilityDispatchStore,
     dispatch_id: &str,
@@ -1173,6 +1186,27 @@ mod tests {
             ensure_startable(&control.dispatches, "dispatch-1"),
             Err(CapabilityWorkerControlError::RecoveryRequired)
         ));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn production_authorization_resolves_from_the_control_owners_dispatch_store() {
+        use crate::capability_control_authority::CapabilityDispatchResolver;
+
+        let directory = private_dir();
+        let path = directory.join("dispatch.json");
+        let mut control = CapabilityWorkerControl::open(&path).unwrap();
+        let committed = record();
+        control
+            .dispatches
+            .prepare("prepare-1", committed.clone())
+            .unwrap();
+
+        let resolved = CapabilityDispatchResolver::resolve(&mut control, "dispatch-1").unwrap();
+        assert_eq!(resolved.record, committed);
+        assert_eq!(resolved.lifecycle.phase, DispatchPhase::Prepared);
+        assert!(!resolved.recovery_required);
+
         fs::remove_dir_all(directory).unwrap();
     }
 }

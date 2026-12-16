@@ -13,7 +13,8 @@ use crate::capability_control_protocol::{
     CapabilityControlAuthorizer, CapabilityControlHandler, CapabilityControlRequest,
 };
 use crate::capability_control_receipts::{O1EndpointReceiptHandler, O1EndpointReceiptJournal};
-use crate::capability_dispatch::{CapabilityDispatchStore, QualifiedRef};
+use crate::capability_dispatch::QualifiedRef;
+use crate::capability_worker_control::CapabilityWorkerControl;
 use crate::controller_peer_policy::ControllerPeerPolicy;
 use crate::o1_control_grants::O1ControlGrantRegistry;
 use serde::Deserialize;
@@ -34,7 +35,7 @@ struct O1RuntimeConfig {
 }
 
 pub type ProductionO1Authorizer =
-    TrustedCapabilityControlAuthorizer<CapabilityDispatchStore, O1ControlGrantRegistry>;
+    TrustedCapabilityControlAuthorizer<CapabilityWorkerControl, O1ControlGrantRegistry>;
 
 /// One concrete owner-loop authorizer type for configured and fail-closed
 /// startup. Missing trust state never changes to a permissive default.
@@ -203,7 +204,11 @@ pub fn load_root_owned(config_path: &Path, state_dir: &Path) -> io::Result<Produ
     }
 
     let peer_policy = ControllerPeerPolicy::load_root_owned(&config.controller_peer_policy)?;
-    let dispatches = CapabilityDispatchStore::open(state_dir.join("o1-dispatches.json"))
+    // CapabilityWorkerControl is the sole owner of `o1-dispatches.json` for
+    // this authorization/read scaffold. The separate no-effect endpoint
+    // handler does not receive this control value; lifecycle integration still
+    // requires an explicit combined-owner access/transfer path.
+    let dispatches = CapabilityWorkerControl::open(state_dir.join("o1-dispatches.json"))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid O1 dispatch store"))?;
     let grant_verifier = O1ControlGrantRegistry::open_root_owned(
         state_dir.join("o1-control-grants.json"),
@@ -240,6 +245,87 @@ pub fn load_root_owned(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability_control_authority::ResolvedCapabilityDispatch;
+    use crate::capability_control_protocol::{
+        CapabilityControlContext, CapabilityControlOperation, CapabilityDispatchTarget,
+        OzmadControlAuthorizationContext,
+    };
+    use crate::capability_dispatch::{
+        CapabilityDispatchRecord, DispatchLifecycle, SdkLeaseScope, SdkLeaseScopeKind, SdkLeaseUse,
+        SdkServiceDispatchLease,
+    };
+    use crate::controller_peer_policy::ControllerPeerContext;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+    fn authorized_context() -> AuthorizedCapabilityControl {
+        let principal = QualifiedRef {
+            mesh: "mesh-a".into(),
+            id: "user-1".into(),
+        };
+        let instance = QualifiedRef {
+            mesh: "mesh-a".into(),
+            id: "instance-1".into(),
+        };
+        let session = QualifiedRef {
+            mesh: "mesh-a".into(),
+            id: "session-1".into(),
+        };
+        AuthorizedCapabilityControl {
+            controller: ControllerPeerContext {
+                controller_id: "controller-1".into(),
+                peer_uid: 1,
+                peer_gid: 1,
+                operation: CapabilityControlOperation::Capabilities,
+                dispatch_id: "dispatch-1".into(),
+            },
+            dispatch: ResolvedCapabilityDispatch {
+                record: CapabilityDispatchRecord {
+                    schema_version: 6,
+                    controller_id: "controller-1".into(),
+                    dispatch_id: "dispatch-1".into(),
+                    manifest_digest: "a".repeat(64),
+                    template_id: "grid.read".into(),
+                    principal: principal.clone(),
+                    instance,
+                    session: session.clone(),
+                    sdk_leases: vec![SdkServiceDispatchLease {
+                        resource_id: "pty".into(),
+                        lease_id: "lease-1".into(),
+                        use_kind: SdkLeaseUse::Exclusive,
+                        epoch: Some(1),
+                        scope_kind: SdkLeaseScopeKind::Session,
+                        scope: SdkLeaseScope::Qualified(session),
+                    }],
+                    ozma_workload_id: "workload-1".into(),
+                    ozma_resource_lease_id: "resource-lease-1".into(),
+                    ozma_resource_fencing_epoch: 1,
+                },
+                lifecycle: DispatchLifecycle::default(),
+                recovery_required: false,
+            },
+            authorization_provider: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "ozmad".into(),
+            },
+        }
+    }
+
+    fn request() -> CapabilityControlRequest {
+        CapabilityControlRequest {
+            schema_version: crate::capability_control_protocol::CAPABILITY_CONTROL_SCHEMA_VERSION,
+            request_id: "deny-no-effect".into(),
+            operation: CapabilityControlOperation::Capabilities,
+            context: CapabilityControlContext {
+                ozmad_control_authorization: OzmadControlAuthorizationContext::test_context(),
+            },
+            payload: CapabilityDispatchTarget {
+                dispatch_id: "dispatch-1".into(),
+            },
+        }
+    }
 
     #[test]
     fn config_contract_is_strict_and_undeployed_shape_is_single_version() {
@@ -250,5 +336,30 @@ mod tests {
 
         let with_unknown_field = br#"{"format":1,"issuer":{"mesh":"ozma","id":"controller"},"authorization_provider":{"mesh":"ozma","id":"ozmad"},"controller_peer_policy":"/etc/ozma/controller-peers.json","legacy_path":"/tmp/old.json"}"#;
         assert!(serde_json::from_slice::<O1RuntimeConfig>(with_unknown_field).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn authorized_o1_endpoint_records_denial_without_enabling_effects() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sequence = TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-o1-runtime-authority-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let receipts = O1EndpointReceiptJournal::open(directory.join("receipts.json")).unwrap();
+        let mut handler = RuntimeO1Handler::authorized(receipts);
+        let context = authorized_context();
+        let request = request();
+
+        assert_eq!(handler.handle(&context, &request), Err(BrokerFault::Denied));
+        // The same terminal denial is replayed from the durable receipt; the
+        // no-effect handler is never replaced with an effectful backend here.
+        assert_eq!(handler.handle(&context, &request), Err(BrokerFault::Denied));
+
+        fs::remove_dir_all(directory).unwrap();
     }
 }

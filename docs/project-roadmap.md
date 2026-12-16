@@ -7142,3 +7142,19 @@ the graph clock and resets across Supervisor restart. Keep observation
 ingestion blocked until capacity accounting and observation/lease clocks share
 one explicit owner and time model. No signed observation or resource graph
 owner was added by this audit; O1 effects remain disabled.
+
+### O1 single-dispatch-owner read scaffold (2026-12-17)
+
+Production O1 authorization now opens `o1-dispatches.json` through one
+`CapabilityWorkerControl` and resolves the selected record through that same
+object. Focused tests verify the resolver sees the record committed through
+that owner and that the authorized endpoint still records and replays a denied
+response without enabling lifecycle effects.
+
+This is an authorization/read scaffold only. The separately stored
+`RuntimeO1Handler` does not receive the `CapabilityWorkerControl`, so it cannot
+run `CapabilityLifecycleHandler` against that owner. A combined serialized
+authorize/handle owner path remains open, as do trusted membership and capacity
+inputs, shared workload admission, backend adoption, and joined P2. The single
+open removes the duplicate dispatch journal; it does not close the O1 owner
+composition gate.

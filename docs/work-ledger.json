@@ -3513,6 +3513,27 @@
         "Current timestamp domains are incompatible: signed resource observations store wall-clock milliseconds in ResourceBudgetObservation, while RootPinnedMeshWorkloadPolicy supplies process-local Instant milliseconds to resource graph freshness and lease operations. A persisted wall-time observation is future relative to that clock and the lease clock resets on Supervisor restart. No graph, observation, or effect was created. Unify workload reservation ownership and time semantics before enabling signed observation; O1 effects remain disabled.",
         "Documentation-only audit validation: `scripts/preflight.sh` passed, including all 9 mesh Phase 0 contract selectors. No new code, resource observation, or lifecycle effect was exercised."
       ]
+    },
+    {
+      "id": "o1-single-dispatch-owner-read-scaffold",
+      "stage": 3,
+      "owner": "ozmad-runtime",
+      "status": "blocked",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "o1-production-membership-owner-audit"
+      ],
+      "evidence_paths": [
+        "core/ozmad/src/o1_runtime_authority.rs",
+        "core/ozmad/src/capability_worker_control.rs",
+        "core/ozmad/src/capability_control_authority.rs",
+        "core/ozmad/src/capability_control_receipts.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "Production O1 authorization now opens o1-dispatches.json once through CapabilityWorkerControl and resolves dispatch state through that same object. The focused owner-view test proves a record committed in the control object's store is the record returned by its authorization resolver. The endpoint's authorized response is durably denied and replayed; no lifecycle effect is enabled.",
+        "This remains an authorization/read scaffold. RuntimeO1Handler is a separate no-effect handler and does not receive the CapabilityWorkerControl, so a combined serialized authorize/handle owner transfer/access path is still required before CapabilityLifecycleHandler can use this control. Trusted membership/revocation and shared capacity/workload owners, backend adoption, and joined controller P2 remain open."
+      ]
     }
   ]
 }
