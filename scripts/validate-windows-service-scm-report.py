@@ -1823,7 +1823,7 @@ def validate_workload_stop_receipt_capacity(
     stop_replay = value.get("stop_replay_after_restart")
     overflow_id = _workload_request_id("workload_submit", {
         "workload_id": "lifecycle-stop-cap-overflow",
-        "expected_store_revision": 6,
+        "expected_store_revision": 10,
         "backend": "native_process",
         "artifact_digest": launch_artifact_sha256,
     })
@@ -1835,7 +1835,7 @@ def validate_workload_stop_receipt_capacity(
     })
     expected_hard_submit_id = _workload_request_id("workload_submit", {
         "workload_id": "lifecycle-hard-crash",
-        "expected_store_revision": 4,
+        "expected_store_revision": 8,
         "backend": "native_process",
         "artifact_digest": launch_artifact_sha256,
     })
@@ -1872,7 +1872,7 @@ def validate_workload_stop_receipt_capacity(
         or value.get("record_count_at_submit_capacity") != record_count
         or value.get("record_count_after_overflow") != record_count
         or value.get("record_count_after_seed_cleanup") != record_count
-        or type(seed_store) is not int or seed_store != 5
+        or type(seed_store) is not int or seed_store != 9
         or value.get("receipt_seed_rows_removed_after_case") != added
         or value.get("receipt_count_after_seed_cleanup") != before + 1
         or any(type(pid) is not int or pid <= 0 for pid in pids)

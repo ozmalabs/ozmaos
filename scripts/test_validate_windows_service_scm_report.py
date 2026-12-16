@@ -961,14 +961,14 @@ _ping_submit_request_id = VALIDATOR._workload_request_id("workload_submit", {
     "backend": "native_process", "artifact_digest": HASH,
 })
 _hard_crash_submit_request_id = VALIDATOR._workload_request_id("workload_submit", {
-    "workload_id": "lifecycle-hard-crash", "expected_store_revision": 4,
+    "workload_id": "lifecycle-hard-crash", "expected_store_revision": 8,
     "backend": "native_process", "artifact_digest": HASH,
 })
 _hard_crash_stop_request_id = VALIDATOR._workload_request_id("workload_stop", {
     "workload_id": "lifecycle-hard-crash", "expected_workload_revision": 1,
 })
 _stop_overflow_request_id = VALIDATOR._workload_request_id("workload_submit", {
-    "workload_id": "lifecycle-stop-cap-overflow", "expected_store_revision": 6,
+    "workload_id": "lifecycle-stop-cap-overflow", "expected_store_revision": 10,
     "backend": "native_process", "artifact_digest": HASH,
 })
 CASES["workload_stop_receipt_capacity"] = {
@@ -987,7 +987,7 @@ CASES["workload_stop_receipt_capacity"] = {
     "receipt_count_at_submit_capacity": 4096,
     "record_count_before_seed": 3,
     "record_count_at_submit_capacity": 3,
-    "store_revision_before_seed": 5,
+    "store_revision_before_seed": 9,
     "preserved_lifecycle_ping": {
         "workload_id": "lifecycle-ping",
         "receipt": {"request_id": _ping_submit_request_id, "operation": "submit", "store_revision": 1, "workload_revision": 1, "request_hash_sha256": HASH},

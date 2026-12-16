@@ -6932,3 +6932,19 @@ exclusive-write epoch enforcement or an old/new dispatch hot-swap saga. A4.4
 still needs worker lease delivery, provider enforcement of SDK epochs, and a
 durable handoff/recovery record. Joined P2, production O1, A4 ingress, and A4.4
 handoff remain open; keep ledger qualification `none`.
+
+
+### Native Windows active-workload admission cap evidence (2026-12-17)
+
+Hosted Windows Server 2025 SCM lifecycle on candidate `15513af` completed 41
+cases and 61 stages. The native report records `failure=null`, cleanup passed,
+and the active-admission capacity case passed: the trusted service cap rejected
+a third Submit without mutation or launch, concurrent Start admitted one
+winner, a racing Submit did not use a slot before Stop committed, and a later
+replacement was admitted. Report SHA-256
+`058d6762315510b3d1d35b73f6ff4a51ca76e2501f968ca6315bb121e0aa8d9e`.
+The workflow's strict validator used stale revisions for the later Stop-capacity
+case; it expected 4/5/6 while the report records 8/9/10. The validator and
+synthetic fixture now match the current ordered lifecycle, all 88 unit tests
+pass, and the retained report validates locally with that correction. A hosted
+rerun is pending; keep 2C `in_progress` and qualification `none`.
