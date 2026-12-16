@@ -1247,4 +1247,286 @@ mod tests {
         server.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn forwarded_o1_authorized_fixture_uses_one_owner_for_peer_dispatch_grant_receipt_and_effect() {
+        use crate::capability_control_authority::{
+            O1ControlGrantVerifier, ResolvedCapabilityDispatch, TrustedCapabilityControlAuthorizer,
+        };
+        use crate::capability_control_protocol::{
+            bounded_runtime_forwarder, CapabilityControlAuthorizer, CapabilityControlContext,
+            CapabilityControlHandler, CapabilityControlOperation, CapabilityControlRequest,
+            CapabilityControlResponse, CapabilityDispatchTarget, OzmadControlAuthorizationContext,
+            OzmadControlAuthorizationEntry, CAPABILITY_CONTROL_SCHEMA_VERSION,
+        };
+        use crate::capability_control_receipts::{
+            O1EndpointReceiptHandler, O1EndpointReceiptJournal,
+        };
+        use crate::capability_dispatch::{
+            CapabilityDispatchRecord, CapabilityDispatchStore, QualifiedRef, SdkLeaseScope,
+            SdkLeaseScopeKind, SdkServiceDispatchLease,
+        };
+        use crate::controller_peer_policy::{ControllerPeerContext, ControllerPeerPolicy};
+        use std::sync::atomic::AtomicUsize;
+
+        const PROVIDER_MESH: &str = "dev-ozma";
+        const PROVIDER_ID: &str = "owner-loop-fixture";
+        const TOKEN: &str = "ozc1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        const DISPATCH: &str = "owner-loop-dispatch";
+
+        struct GrantVerifier(Arc<AtomicUsize>);
+
+        impl O1ControlGrantVerifier for GrantVerifier {
+            fn verify(
+                &mut self,
+                provider: &QualifiedRef,
+                token: &str,
+                controller: &ControllerPeerContext,
+                dispatch: &ResolvedCapabilityDispatch,
+                request: &CapabilityControlRequest,
+            ) -> Result<(), BrokerFault> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                if provider.mesh == PROVIDER_MESH
+                    && provider.id == PROVIDER_ID
+                    && token == TOKEN
+                    && controller.controller_id == dispatch.record.controller_id
+                    && controller.dispatch_id == dispatch.record.dispatch_id
+                    && request.operation == CapabilityControlOperation::Start
+                {
+                    Ok(())
+                } else {
+                    Err(BrokerFault::Denied)
+                }
+            }
+        }
+
+        struct Effect(Arc<AtomicUsize>);
+
+        impl
+            CapabilityControlHandler<
+                crate::capability_control_authority::AuthorizedCapabilityControl,
+            > for Effect
+        {
+            fn handle(
+                &mut self,
+                _context: &crate::capability_control_authority::AuthorizedCapabilityControl,
+                _request: &CapabilityControlRequest,
+            ) -> Result<crate::broker::StrictJson, BrokerFault> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                Ok(crate::broker::StrictJson(json!({"effect": "started"})))
+            }
+        }
+
+        struct ReceiptEffect {
+            journal: Arc<std::sync::Mutex<O1EndpointReceiptJournal>>,
+            effect: Effect,
+        }
+
+        impl
+            CapabilityControlHandler<
+                crate::capability_control_authority::AuthorizedCapabilityControl,
+            > for ReceiptEffect
+        {
+            fn handle(
+                &mut self,
+                context: &crate::capability_control_authority::AuthorizedCapabilityControl,
+                request: &CapabilityControlRequest,
+            ) -> Result<crate::broker::StrictJson, BrokerFault> {
+                let mut journal = self.journal.lock().unwrap();
+                O1EndpointReceiptHandler::new(&mut self.effect, &mut journal)
+                    .handle(context, request)
+            }
+        }
+
+        fn request(
+            dispatch_id: &str,
+            token: &str,
+            provider_id: &str,
+            request_id: &str,
+        ) -> CapabilityControlRequest {
+            CapabilityControlRequest {
+                schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+                request_id: request_id.into(),
+                operation: CapabilityControlOperation::Start,
+                context: CapabilityControlContext {
+                    ozmad_control_authorization: OzmadControlAuthorizationContext {
+                        version: 1,
+                        grants: vec![OzmadControlAuthorizationEntry {
+                            provider: QualifiedRef {
+                                mesh: PROVIDER_MESH.into(),
+                                id: provider_id.into(),
+                            },
+                            token: token.into(),
+                        }],
+                    },
+                },
+                payload: CapabilityDispatchTarget {
+                    dispatch_id: dispatch_id.into(),
+                },
+            }
+        }
+
+        fn transact(path: &Path, request: &CapabilityControlRequest) -> CapabilityControlResponse {
+            let body = serde_json::to_vec(request).unwrap();
+            let mut client = UnixStream::connect(path).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            client
+                .write_all(&(body.len() as u32).to_be_bytes())
+                .unwrap();
+            client.write_all(&body).unwrap();
+            let mut prefix = [0; 4];
+            client.read_exact(&mut prefix).unwrap();
+            let mut response = vec![0; u32::from_be_bytes(prefix) as usize];
+            client.read_exact(&mut response).unwrap();
+            serde_json::from_slice(&response).unwrap()
+        }
+
+        let dir = private_dir("forwarded-o1-authorized-dev");
+        let broker = BrokerListener::bind(dir.join("broker.sock"), Duration::from_secs(1)).unwrap();
+        let control =
+            BrokerListener::bind(dir.join("control.sock"), Duration::from_secs(1)).unwrap();
+        let control_path = dir.join("control.sock");
+        let state_dir = dir.join("owner-state");
+        fs::create_dir(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut dispatch_store =
+            CapabilityDispatchStore::open(state_dir.join("dispatch.json")).unwrap();
+        let session = QualifiedRef {
+            mesh: "mesh-a".into(),
+            id: "session-1".into(),
+        };
+        let dispatch_record = CapabilityDispatchRecord {
+            schema_version: 5,
+            controller_id: "controller-east".into(),
+            dispatch_id: DISPATCH.into(),
+            manifest_digest: "a".repeat(64),
+            template_id: "grid.read".into(),
+            principal: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "principal-1".into(),
+            },
+            instance: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "instance-1".into(),
+            },
+            session: session.clone(),
+            sdk_leases: vec![SdkServiceDispatchLease {
+                resource_id: "grid".into(),
+                lease_id: "sdk-grid-lease".into(),
+                scope_kind: SdkLeaseScopeKind::Session,
+                scope: SdkLeaseScope::Qualified(session),
+            }],
+            ozma_workload_id: "mesh-workload-1".into(),
+            ozma_resource_lease_id: "resource-lease-1".into(),
+            ozma_resource_fencing_epoch: 1,
+        };
+        dispatch_store
+            .prepare("prepare-owner-loop", dispatch_record)
+            .unwrap();
+
+        // The wrong-peer denial is checked against the same peer policy used
+        // below by the actual listener. Kernel credentials on the socket are
+        // immutable, so a test-only forged peer exercises the negative case.
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let mut wrong_peer_policy = ControllerPeerPolicy::test_policy_for_peer(uid, gid);
+        assert_eq!(
+            wrong_peer_policy.preflight(crate::broker::test_authenticated_peer_credentials(
+                PeerCredentials {
+                    pid: 1,
+                    uid: uid.saturating_add(1),
+                    gid
+                },
+            )),
+            Err(BrokerFault::Denied)
+        );
+
+        let receipt_journal = Arc::new(std::sync::Mutex::new(
+            O1EndpointReceiptJournal::open(state_dir.join("receipts.json")).unwrap(),
+        ));
+        let effect_calls = Arc::new(AtomicUsize::new(0));
+        let grant_checks = Arc::new(AtomicUsize::new(0));
+        let policy = ControllerPeerPolicy::test_policy_for_peer(uid, gid);
+        let authorizer = TrustedCapabilityControlAuthorizer {
+            peer_policy: policy,
+            dispatches: dispatch_store,
+            grant_verifier: GrantVerifier(Arc::clone(&grant_checks)),
+            authorization_provider: QualifiedRef {
+                mesh: PROVIDER_MESH.into(),
+                id: PROVIDER_ID.into(),
+            },
+        };
+        let handler = ReceiptEffect {
+            journal: Arc::clone(&receipt_journal),
+            effect: Effect(Arc::clone(&effect_calls)),
+        };
+
+        assert_eq!(receipt_journal.lock().unwrap().record_count(), 0);
+        assert_eq!(effect_calls.load(Ordering::Acquire), 0);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_shutdown = Arc::clone(&shutdown);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (forwarder, owner) = bounded_runtime_forwarder(8).unwrap();
+        let server = thread::spawn(move || {
+            let mut broker_authorizer = Deny;
+            let mut broker_handler = MustNotRun;
+            broker.run_with_forwarded_capability_control(
+                &server_shutdown,
+                &mut broker_authorizer,
+                &mut broker_handler,
+                || {
+                    ready_tx
+                        .send(())
+                        .map_err(|_| io::Error::other("ready receiver closed"))
+                },
+                ForwardedCapabilityControlOwner {
+                    listener: control,
+                    forwarder,
+                    request_owner: owner,
+                    authorizer,
+                    handler,
+                },
+            )
+        });
+        ready_rx.recv().unwrap();
+
+        let bad_dispatch = request("missing-dispatch", TOKEN, PROVIDER_ID, "bad-dispatch");
+        assert_eq!(
+            transact(&control_path, &bad_dispatch).result,
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(receipt_journal.lock().unwrap().record_count(), 0);
+        assert_eq!(effect_calls.load(Ordering::Acquire), 0);
+
+        let bad_grant = request(
+            DISPATCH,
+            "ozc1_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            PROVIDER_ID,
+            "bad-grant",
+        );
+        assert_eq!(
+            transact(&control_path, &bad_grant).result,
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(receipt_journal.lock().unwrap().record_count(), 0);
+        assert_eq!(effect_calls.load(Ordering::Acquire), 0);
+
+        let accepted = request(DISPATCH, TOKEN, PROVIDER_ID, "authorized-start");
+        let response = transact(&control_path, &accepted);
+        assert_eq!(response.request_id, accepted.request_id);
+        assert_eq!(
+            response.result,
+            Ok(crate::broker::StrictJson(json!({"effect": "started"})))
+        );
+        assert_eq!(receipt_journal.lock().unwrap().record_count(), 1);
+        assert_eq!(effect_calls.load(Ordering::Acquire), 1);
+        assert_eq!(grant_checks.load(Ordering::Acquire), 2);
+
+        shutdown.store(true, Ordering::Release);
+        server.join().unwrap().unwrap();
+        drop(receipt_journal);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

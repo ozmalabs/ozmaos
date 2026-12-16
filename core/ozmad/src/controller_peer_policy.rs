@@ -78,11 +78,16 @@ impl VerifiedControllerPeerContext {
 impl ControllerPeerPolicy {
     #[cfg(test)]
     pub(crate) fn test_policy() -> Self {
+        Self::test_policy_for_peer(41001, 41001)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_policy_for_peer(uid: u32, gid: u32) -> Self {
         Self::from_policy_file(PolicyFile {
             format: 1,
             bindings: vec![PolicyBinding {
-                uid: 41001,
-                gid: 41001,
+                uid,
+                gid,
                 controller_id: "controller-east".into(),
                 operations: BTreeSet::from([
                     CapabilityControlOperation::Capabilities,
