@@ -194,11 +194,10 @@ fn signed_ml_dsa_intent(
         signature_algorithm: "ml-dsa-65-v1".into(),
         signer_key_id: String::new(),
         generation_id: generation.into(),
-        rollback_index: if generation == "active-A" || generation == "recovery-A" {
-            1
-        } else {
-            2
-        },
+        // The floor binds index 1 to the active identity. Give the synthetic
+        // recovery entry a newer index so it remains selectable without
+        // claiming an alternate image at the protected floor identity.
+        rollback_index: if generation == "active-A" { 1 } else { 2 },
         artifact_path: path.display().to_string(),
         artifact_sha256: format!("{:x}", Sha256::digest(&bytes)),
         signature_hex: String::new(),
