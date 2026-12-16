@@ -6405,3 +6405,12 @@ ozmad --lib --bin sign-portable-app`, shell syntax, formatting and diff checks
 passed. A generated CLI envelope was v3 with `ml-dsa-65-v1` and a 3309-byte
 signature. This is development/test evidence; production publisher
 enrollment, key custody/rotation and anti-rollback remain open.
+
+On merged `b042cc3`, the portable-app catalog QEMU smoke passed with a
+provisional kernel and static BusyBox. It verified the ML-DSA-65 v3 catalog and
+autostarted the app. Retained report SHA-256
+`2f80eb3ab21be1c2b8acc55f9e35ade7c18c82b006fdf8e51df34e096d139d78` and guest
+log SHA-256
+`e7331b5e43351323eccf23013fcb38df9cf6eaa91d2adbefc75b120e2212ba75` are in
+[`docs/evidence/portable-app-ml-dsa-catalog-2026-12-16`](evidence/portable-app-ml-dsa-catalog-2026-12-16).
+Qualification remains `none`.

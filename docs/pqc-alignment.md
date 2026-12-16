@@ -69,6 +69,18 @@ registered `portable-app-publisher` prefix/profile; the SDK
 `portable_app_a6_vector` test passes 1/1. The SDK branch is not a promoted pin,
 and this does not transfer controller-capability trust to the app catalog.
 
+The root-owned app-catalog QEMU smoke also passed on `b042cc3` using a
+provisional Linux 6.8 kernel and static BusyBox. The guest validated the
+ML-DSA v3 catalog and launched the configured app; the retained report records
+`qualification=none`. Report SHA-256
+`2f80eb3ab21be1c2b8acc55f9e35ade7c18c82b006fdf8e51df34e096d139d78`, guest
+log SHA-256
+`e7331b5e43351323eccf23013fcb38df9cf6eaa91d2adbefc75b120e2212ba75`.
+Evidence is in
+[`docs/evidence/portable-app-ml-dsa-catalog-2026-12-16`](evidence/portable-app-ml-dsa-catalog-2026-12-16).
+This verifies catalog consumption and autostart in the development guest; it
+does not qualify production publisher custody, enrollment, or runtime policy.
+
 The separate A6 component-release/distribution domain has no OzmaOS signer,
 envelope parser, distribution verifier, or runtime trust callsite in this
 revision. It remains a controller-owned domain; portable-app publisher trust

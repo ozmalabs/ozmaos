@@ -1,0 +1,30 @@
+{
+  "app_id": "org.ozmaos.qemu-app-host-smoke",
+  "classification": "development-only",
+  "expected_launch_marker": "ozmad-app-host: catalog validation passed; autostart launch returned success",
+  "guest_log": {
+    "path": "qemu-app-catalog.log",
+    "sha256": "e7331b5e43351323eccf23013fcb38df9cf6eaa91d2adbefc75b120e2212ba75",
+    "size_bytes": 28298
+  },
+  "inputs": {
+    "busybox_sha256": "dbac288c29ba568459550a2da9e7ae0ded6b1fc728ee9fad3044c44e62d6ac14",
+    "catalog_sha256": "14fa5fd81e8cd9fc0a3dcddecbad305022f06bcfe2f49c16d52f9e635a88009f",
+    "initramfs_sha256": "d4b607552efc4c93277c33a77eb72a2e0ac7800a167583047893e99587aed62b",
+    "kernel_sha256": "83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd",
+    "ozmad_sha256": "c5401472069497d3cfd59fd996cdd81a1492cdb39575bd9e1cbead9878082881"
+  },
+  "observation_timeout_seconds": 30,
+  "qemu": {
+    "cpus": "2",
+    "memory_mib": "1024",
+    "path": "/usr/bin/qemu-system-x86_64",
+    "sha256": "8d2c592a87347b64383f01c531c6a1a13775e85396373d9377593cec1b748a99",
+    "version": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.16)"
+  },
+  "qemu_exit_status": 124,
+  "qualification": "none",
+  "report_version": 1,
+  "result": "passed",
+  "runner_sha256": "1b3c7db822dd764e4896c6682ec2d0922bf3657c43cd26da411ceee96e170fb4"
+}
