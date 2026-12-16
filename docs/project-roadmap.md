@@ -6872,3 +6872,63 @@ and validator Python compilation. One existing Wine launch lifecycle selector
 failed during process setup with `Unavailable`; Wine launch execution is not
 claimed. Native SCM hosted proof of the new cap fixture remains pending. Keep
 2C `in_progress` and qualification `none`.
+
+### Controller/OzmaOS joint A4, A6 and P2 review (2026-12-17)
+
+Reviewed the SDK A44 draft at `controller-migration/a44-contract` (`89695df`),
+the A6 shared-crates baseline `92d81b1` and later vector candidate `7d96569`,
+and current OzmaOS dispatch, grant, lease, and workload records. Preserve the
+SDK pins `549db9b` and `cb78be1` as historical evidence; they differ on lease
+identity and neither pin is silently moved. Candidate contracts are undeployed,
+so consumers should adopt one selected shape directly without old-frame
+negotiation or legacy identity fallback.
+
+The A44 normative direction is a qualified `{mesh,id}` session, a qualified
+`{kind,ref:{mesh,id}}` principal, and a distinct `context.provider_grant`
+selector carrying `pg1_` tokens. The provider must intersect that grant with
+controller route authorization before an effect. Two conflicts keep this from
+being an agreed consumer contract: SDK prose still shows a node principal as
+`{kind,id}`, and the controller migration plan's A4 field map still describes
+text principal/session identities and no provider grant. The SDK candidate
+also leaves exclusive lease scope as an unqualified instance ID while OzmaOS
+stores it as `QualifiedRef`; recommend making exclusive scope a qualified
+instance reference in the direct candidate and vectors, alongside the already
+qualified principal/session/mesh identities. Keep SDK lease ID, OzmaOS resource
+lease ID, SDK lease epoch, and OzmaOS fencing epoch distinct. The candidate is
+not jointly frozen until these conflicts and vectors are resolved.
+
+OzmaOS `CapabilityDispatchRecord` currently drops SDK principal `kind` and
+does not preserve the `on_behalf_of` request-to-capability/generation mapping.
+Production A4 ingress, trusted provider issuer/allowlist, policy freshness and
+revocation source, revocation serialized with effect admission, event
+`request_id == delivery_id`, stable effect identity, and downstream recovery
+for `Pending` effects remain open. Existing `pg1_` parsing, claim journal and
+test/QEMU effect gate are development seams, not production ingress. Keep
+provider-grant effects separate from O1 `ozc1_` lifecycle authorization and
+from every A6 signing domain.
+
+A6 evidence at the reviewed candidate preserves six separate domains:
+component releases, device updates, portable-app publishers, core generations,
+trial outcomes, and controller capabilities. The OzmaOS consumer vector at
+`docs/test-vectors/controller-capability-ml-dsa-65-a6-v1.json` checks the
+candidate bytes and cross-domain rejection without adding controller-capability
+trust to OzmaOS. Do not reuse publisher trust. Production platform rollback
+floor enforcement and atomic floor/boot-metadata publication remain open; the
+A6 signature vector does not establish them. Enrollment, membership,
+revocation, status, and peer-wire formats remain outside this signing review.
+
+For O1 ownership, OzmaOS builds the trusted resolver/issuer and single-owner
+runtime composition; Kiro builds the controller `OzmadWorkloadBackend` adapter
+and joined P2 fixture. The adapter surface is the authenticated schema-v3
+CapabilityControl protocol over the local peer-credential-checked Unix socket,
+forwarded through `BrokerListener::run_capability_control_forwarded` into the
+serialized broker owner queue. Do not expose the QEMU-only development endpoint
+as production or create another workload owner. Existing resource lease and
+fence records are reusable for per-lease stop/revoke: `ResourceLease`,
+`FenceCommand`, and `FenceAcknowledgement` in
+`core/ozmad/src/model/resource_graph_lease.rs` keep the OS fencing epoch and
+require drained effects before releasing capacity. They do not implement SDK
+exclusive-write epoch enforcement or an old/new dispatch hot-swap saga. A4.4
+still needs worker lease delivery, provider enforcement of SDK epochs, and a
+durable handoff/recovery record. Joined P2, production O1, A4 ingress, and A4.4
+handoff remain open; keep ledger qualification `none`.
