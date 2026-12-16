@@ -5414,6 +5414,9 @@ diagnostics were not needed to explain this rerun. The artifact contained the
 validated lifecycle report but omitted the event file because the collector
 matched no events. Commit `460dc9c` now guarantees an explicit JSON `[]` file
 for that case; hosted validation of that collector change remains pending.
+The full Rust Core run completed successfully with all 17 jobs passing,
+including Core/QEMU, native Windows SCM and the signed-app matrix. This result
+is tied to `0100883`, before the empty-event-file correction.
 This is native development evidence only; full 2C remains open for the wider
 provider, concurrency, retention, other Windows editions, and physical
 durability matrix.
