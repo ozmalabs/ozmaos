@@ -6622,6 +6622,14 @@ changes.
 
 ### Restart adoption proof and receipt foundation (2026-12-16)
 
+**Pre-deployment contract steering:** this O1/controller integration has not
+been deployed. Backward compatibility with earlier development schemas,
+journal formats, or wire drafts is not a requirement or gate. Prefer one
+coherent versioned contract and migrate development fixtures/journals as
+needed; keep the SDK revisions `549db9b` and `cb78be1` as historical evidence
+pins only. This does not relax identity, authorization, fencing, replay, or
+separate-signing-domain requirements.
+
 Native launch now issues a distinct reconnect handle alongside the one-shot
 launch handle and journals only its digest with the pre-exec identity. The
 worker-channel seam can authenticate a reconnect attempt against a trusted
