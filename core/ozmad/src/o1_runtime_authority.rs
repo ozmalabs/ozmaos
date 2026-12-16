@@ -40,7 +40,7 @@ pub type ProductionO1Authorizer =
 /// startup. Missing trust state never changes to a permissive default.
 pub enum RuntimeO1Authorizer {
     DenyAll(DenyAllCapabilityControlAuthorizer),
-    Trusted(ProductionO1Authorizer),
+    Trusted(Box<ProductionO1Authorizer>),
 }
 
 impl CapabilityControlAuthorizer for RuntimeO1Authorizer {
@@ -118,7 +118,7 @@ pub fn load_runtime_owner(state_dir: &Path) -> io::Result<(RuntimeO1Authorizer, 
     let receipts = O1EndpointReceiptJournal::open(state_dir.join("o1-endpoint-receipts.json"))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "O1 receipts unavailable"))?;
     Ok((
-        RuntimeO1Authorizer::Trusted(authorizer),
+        RuntimeO1Authorizer::Trusted(Box::new(authorizer)),
         RuntimeO1Handler::authorized(receipts),
     ))
 }

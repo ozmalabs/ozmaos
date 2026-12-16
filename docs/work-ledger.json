@@ -3420,7 +3420,7 @@
       "stage": 3,
       "owner": "ozmad-runtime",
       "status": "in_progress",
-      "evidence": "local-unit-tested",
+      "evidence": "model-tested",
       "prerequisites": [],
       "evidence_paths": [
         "core/ozmad/src/o1_runtime_authority.rs",
