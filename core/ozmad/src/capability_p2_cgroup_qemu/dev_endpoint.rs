@@ -450,6 +450,8 @@ fn run(options: Options) -> io::Result<()> {
         sdk_leases: vec![SdkServiceDispatchLease {
             resource_id: "grid".into(),
             lease_id: "sdk-lease-p2-grid".into(),
+            use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+            epoch: Some(1),
             scope_kind: SdkLeaseScopeKind::Session,
             scope: crate::capability_dispatch::SdkLeaseScope::Qualified(QualifiedRef {
                 mesh: "mesh-a".into(),
@@ -692,6 +694,8 @@ fn run_native(options: Options) -> io::Result<()> {
         sdk_leases: vec![SdkServiceDispatchLease {
             resource_id: "grid".into(),
             lease_id: "sdk-lease-p2-grid".into(),
+            use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+            epoch: Some(1),
             scope_kind: SdkLeaseScopeKind::Session,
             scope: crate::capability_dispatch::SdkLeaseScope::Qualified(QualifiedRef {
                 mesh: "mesh-a".into(),
@@ -732,6 +736,8 @@ fn run_native(options: Options) -> io::Result<()> {
         sdk_leases: vec![SdkServiceDispatchLease {
             resource_id: "grid".into(),
             lease_id: "sdk-lease-p2-grid".into(),
+            use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+            epoch: Some(1),
             scope_kind: SdkLeaseScopeKind::Session,
             scope: crate::capability_dispatch::SdkLeaseScope::Qualified(QualifiedRef {
                 mesh: "mesh-a".into(),
