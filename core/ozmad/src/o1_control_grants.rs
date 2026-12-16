@@ -12,6 +12,8 @@ use crate::capability_control_authority::{O1ControlGrantVerifier, ResolvedCapabi
 use crate::capability_control_protocol::{CapabilityControlOperation, CapabilityControlRequest};
 use crate::capability_dispatch::{QualifiedRef, SdkServiceDispatchLease};
 use crate::controller_peer_policy::{ControllerPeerContext, VerifiedControllerPeerContext};
+use crate::o1_token_keyring::{KeyringError, O1TokenKeyring};
+use aws_lc_rs::aead;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
@@ -28,13 +30,15 @@ use zeroize::{Zeroize, Zeroizing};
 
 const TOKEN_PREFIX: &str = "ozc1_";
 const TOKEN_BYTES: usize = 32;
+const SEALED_TOKEN_CIPHERTEXT_BYTES: usize = 64;
 const MAX_GRANTS: usize = 16_384;
 const MAX_REVOCATIONS: usize = 16_384;
 const MAX_ISSUE_TOMBSTONES: usize = 16_384;
 const MAX_JOURNAL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_GRANT_TTL_MS: u64 = 30_000;
-const JOURNAL_VERSION: u32 = 2;
+const JOURNAL_VERSION: u32 = 3;
 const TOKEN_HASH_DOMAIN: &[u8] = b"ozmaos.o1-control-grant.token-hash.v1\0";
+const TOKEN_WRAP_AAD_DOMAIN: &[u8] = b"ozmaos.o1-control-token-wrap.v1\0";
 const JOURNAL_DOMAIN: &[u8] = b"ozmaos.o1-control-grant-journal.v1\0";
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -133,10 +137,20 @@ pub struct O1ControlGrantClaims {
 struct GrantRecord {
     token_hash: [u8; 32],
     claims: O1ControlGrantClaims,
+    requested_ttl_ms: u64,
     issued_at_ms: u64,
     expires_at_ms: u64,
     policy_revision: u64,
     revoked_at_revision: Option<u64>,
+    sealed_token: SealedToken,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealedToken {
+    key_id: String,
+    nonce: [u8; 12],
+    ciphertext: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +252,7 @@ pub struct O1ControlGrantRegistry<C: O1ControlClock = KernelO1ControlClock> {
     issue_tombstones: BTreeSet<IssueTombstone>,
     path: PathBuf,
     clock: C,
+    keyring: O1TokenKeyring,
     #[cfg(unix)]
     _lock: File,
     poisoned: Cell<bool>,
@@ -250,18 +265,28 @@ impl O1ControlGrantRegistry<KernelO1ControlClock> {
     #[cfg(unix)]
     pub fn open_root_owned(
         path: impl Into<PathBuf>,
+        keyring_path: impl Into<PathBuf>,
         issuer: QualifiedRef,
         provider: QualifiedRef,
     ) -> Result<Self, O1GrantStoreError> {
         if unsafe { libc::geteuid() } != 0 {
             return Err(O1GrantStoreError::Unsafe);
         }
-        Self::open_with_owner(path.into(), issuer, provider, KernelO1ControlClock, 0)
+        let keyring = O1TokenKeyring::open_root_owned(keyring_path).map_err(map_keyring_error)?;
+        Self::open_with_owner(
+            path.into(),
+            issuer,
+            provider,
+            KernelO1ControlClock,
+            0,
+            keyring,
+        )
     }
 
     #[cfg(not(unix))]
     pub fn open_root_owned(
         _path: impl Into<PathBuf>,
+        _keyring_path: impl Into<PathBuf>,
         _issuer: QualifiedRef,
         _provider: QualifiedRef,
     ) -> Result<Self, O1GrantStoreError> {
@@ -276,6 +301,7 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
         provider: QualifiedRef,
         clock: C,
         owner_uid: u32,
+        keyring: O1TokenKeyring,
     ) -> Result<Self, O1GrantStoreError> {
         if !valid_qualified(&issuer) || !valid_qualified(&provider) {
             return Err(O1GrantStoreError::Corrupt);
@@ -309,6 +335,7 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
                 issue_tombstones: snapshot.issue_tombstones.into_iter().collect(),
                 path,
                 clock,
+                keyring,
                 #[cfg(unix)]
                 _lock: lock,
                 poisoned: Cell::new(false),
@@ -324,6 +351,7 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
                 issue_tombstones: BTreeSet::new(),
                 path,
                 clock,
+                keyring,
                 #[cfg(unix)]
                 _lock: lock,
                 poisoned: Cell::new(false),
@@ -350,6 +378,17 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
         } else if !registry.path.exists() {
             registry.persist()?;
         }
+        let now_ms = registry.checked_now()?;
+        for record in registry.grants.values().filter(|record| {
+            record.revoked_at_revision.is_none()
+                && record.policy_revision == registry.policy_revision
+                && record.expires_at_ms > now_ms
+        }) {
+            registry
+                .keyring
+                .key(&record.sealed_token.key_id)
+                .map_err(map_keyring_error)?;
+        }
         Ok(registry)
     }
 
@@ -373,14 +412,28 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
             dispatch,
             request_id,
         )?;
-        if self.grants.values().any(|record| {
-            record.claims.controller_id == claims.controller_id
-                && record.claims.dispatch_id == claims.dispatch_id
-                && record.claims.operation == claims.operation
-                && record.claims.request_id == claims.request_id
-        }) || self.issue_tombstones.contains(&issue_tombstone(&claims))
-        {
+        if self.issue_tombstones.contains(&issue_tombstone(&claims)) {
             return Err(O1GrantStoreError::Conflict);
+        }
+        if let Some(record) = self
+            .grants
+            .values()
+            .find(|record| same_issue_key(&record.claims, &claims))
+        {
+            if record.claims != claims || record.requested_ttl_ms != ttl_ms {
+                return Err(O1GrantStoreError::Conflict);
+            }
+            if record.revoked_at_revision.is_some()
+                || record.policy_revision != self.policy_revision
+                || record.issued_at_ms > now_ms
+                || record.expires_at_ms <= now_ms
+            {
+                return Err(O1GrantStoreError::Conflict);
+            }
+            let token = self.unseal_token(record).inspect_err(|_| {
+                self.poisoned.set(true);
+            })?;
+            return Ok(O1ControlGrantToken(token));
         }
         // Reclaim expired claim rows before adding another grant so the
         // bounded journal does not fail on stale, non-authorizing entries.
@@ -400,13 +453,23 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
         let expires_at_ms = now_ms
             .checked_add(ttl_ms)
             .ok_or(O1GrantStoreError::Denied)?;
+        let sealed_token = self.seal_token(
+            encoded.as_str(),
+            &claims,
+            ttl_ms,
+            now_ms,
+            expires_at_ms,
+            self.policy_revision,
+        )?;
         let record = GrantRecord {
             token_hash,
             claims,
+            requested_ttl_ms: ttl_ms,
             issued_at_ms: now_ms,
             expires_at_ms,
             policy_revision: self.policy_revision,
             revoked_at_revision: None,
+            sealed_token,
         };
         if self.grants.len() >= MAX_GRANTS {
             return Err(O1GrantStoreError::Full);
@@ -417,6 +480,115 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
             return Err(error);
         }
         Ok(O1ControlGrantToken(encoded))
+    }
+
+    #[allow(clippy::explicit_auto_deref)] // AEAD append-tag API requires Vec's Extend impl.
+    fn seal_token(
+        &mut self,
+        token: &str,
+        claims: &O1ControlGrantClaims,
+        requested_ttl_ms: u64,
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+        policy_revision: u64,
+    ) -> Result<SealedToken, O1GrantStoreError> {
+        let key_id = self.keyring.active_key_id().to_owned();
+        let mut nonce = [0u8; 12];
+        let mut unique = false;
+        for _ in 0..8 {
+            nonce = self.keyring.allocate_nonce().map_err(map_keyring_error)?;
+            if !self.grants.values().any(|record| {
+                record.sealed_token.key_id == key_id && record.sealed_token.nonce == nonce
+            }) {
+                unique = true;
+                break;
+            }
+        }
+        if !unique {
+            return Err(O1GrantStoreError::Unavailable);
+        }
+        let key_bytes = self.keyring.key(&key_id).map_err(map_keyring_error)?;
+        let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, key_bytes)
+            .map_err(|_| O1GrantStoreError::Unavailable)?;
+        let key = aead::LessSafeKey::new(unbound);
+        let aad = token_aad(
+            &key_id,
+            claims,
+            requested_ttl_ms,
+            issued_at_ms,
+            expires_at_ms,
+            policy_revision,
+        )?;
+        let mut ciphertext = Zeroizing::new(token.as_bytes().to_vec());
+        key.seal_in_place_append_tag(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(aad.as_slice()),
+            &mut *ciphertext,
+        )
+        .map_err(|_| O1GrantStoreError::Unavailable)?;
+        Ok(SealedToken {
+            key_id,
+            nonce,
+            ciphertext: std::mem::take(&mut *ciphertext),
+        })
+    }
+
+    fn unseal_token(&self, record: &GrantRecord) -> Result<Zeroizing<String>, O1GrantStoreError> {
+        if record.sealed_token.ciphertext.len() > 128 || record.sealed_token.ciphertext.len() < 16 {
+            return Err(O1GrantStoreError::Corrupt);
+        }
+        let key_bytes = self
+            .keyring
+            .key(&record.sealed_token.key_id)
+            .map_err(map_keyring_error)?;
+        let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, key_bytes)
+            .map_err(|_| O1GrantStoreError::Unavailable)?;
+        let key = aead::LessSafeKey::new(unbound);
+        let aad = token_aad(
+            &record.sealed_token.key_id,
+            &record.claims,
+            record.requested_ttl_ms,
+            record.issued_at_ms,
+            record.expires_at_ms,
+            record.policy_revision,
+        )?;
+        let mut ciphertext = Zeroizing::new(record.sealed_token.ciphertext.clone());
+        let plaintext = key
+            .open_in_place(
+                aead::Nonce::assume_unique_for_key(record.sealed_token.nonce),
+                aead::Aad::from(aad.as_slice()),
+                ciphertext.as_mut(),
+            )
+            .map_err(|_| O1GrantStoreError::Corrupt)?;
+        let token = std::str::from_utf8(plaintext).map_err(|_| O1GrantStoreError::Corrupt)?;
+        let hash = token_hash(token).ok_or(O1GrantStoreError::Corrupt)?;
+        if !constant_time_eq(&hash, &record.token_hash) {
+            return Err(O1GrantStoreError::Corrupt);
+        }
+        Ok(Zeroizing::new(token.to_owned()))
+    }
+
+    /// Retire wrapping keys only when no current, unrevoked grant can require
+    /// token replay under them. Expired grants are first compacted to permanent
+    /// issue tombstones; explicitly revoked receipts remain, but those records
+    /// cannot be replayed and do not require decryption keys.
+    #[allow(dead_code)] // Used by the trusted owner when it compacts expired grants.
+    pub(crate) fn retire_unused_token_keys(&mut self) -> Result<Vec<String>, O1GrantStoreError> {
+        self.compact_expired()?;
+        let now_ms = self.checked_now()?;
+        let referenced = self
+            .grants
+            .values()
+            .filter(|record| {
+                record.revoked_at_revision.is_none()
+                    && record.policy_revision == self.policy_revision
+                    && record.expires_at_ms > now_ms
+            })
+            .map(|record| record.sealed_token.key_id.clone())
+            .collect();
+        self.keyring
+            .retain_keys(&referenced)
+            .map_err(map_keyring_error)
     }
 
     /// Revoke a grant durably before returning. Exact request replay returns
@@ -724,6 +896,60 @@ fn claims_for_intent(
     })
 }
 
+fn same_issue_key(left: &O1ControlGrantClaims, right: &O1ControlGrantClaims) -> bool {
+    left.issuer == right.issuer
+        && left.provider == right.provider
+        && left.controller_id == right.controller_id
+        && left.dispatch_id == right.dispatch_id
+        && left.operation == right.operation
+        && left.request_id == right.request_id
+}
+
+#[derive(Serialize)]
+struct TokenAad<'a> {
+    key_id: &'a str,
+    claims: &'a O1ControlGrantClaims,
+    requested_ttl_ms: u64,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    policy_revision: u64,
+}
+
+fn token_aad(
+    key_id: &str,
+    claims: &O1ControlGrantClaims,
+    requested_ttl_ms: u64,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    policy_revision: u64,
+) -> Result<Vec<u8>, O1GrantStoreError> {
+    let encoded = serde_json::to_vec(&TokenAad {
+        key_id,
+        claims,
+        requested_ttl_ms,
+        issued_at_ms,
+        expires_at_ms,
+        policy_revision,
+    })
+    .map_err(|_| O1GrantStoreError::Corrupt)?;
+    let mut aad = Vec::with_capacity(TOKEN_WRAP_AAD_DOMAIN.len() + 4 + encoded.len());
+    aad.extend_from_slice(TOKEN_WRAP_AAD_DOMAIN);
+    aad.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+    aad.extend_from_slice(&encoded);
+    Ok(aad)
+}
+
+fn map_keyring_error(error: KeyringError) -> O1GrantStoreError {
+    match error {
+        KeyringError::Io(_) => O1GrantStoreError::Io,
+        KeyringError::Unsafe => O1GrantStoreError::Unsafe,
+        KeyringError::Corrupt => O1GrantStoreError::Corrupt,
+        KeyringError::AlreadyProvisioned => O1GrantStoreError::Conflict,
+        KeyringError::Full => O1GrantStoreError::Full,
+        KeyringError::KeyUnavailable => O1GrantStoreError::Unavailable,
+    }
+}
+
 fn issue_tombstone(claims: &O1ControlGrantClaims) -> IssueTombstone {
     IssueTombstone {
         controller_id: claims.controller_id.clone(),
@@ -984,10 +1210,14 @@ mod tests {
         provider: QualifiedRef,
         clock: FakeClock,
     ) -> O1ControlGrantRegistry<FakeClock> {
-        O1ControlGrantRegistry::open_with_owner(path, issuer, provider, clock, unsafe {
-            libc::geteuid()
-        })
-        .unwrap()
+        let owner_uid = unsafe { libc::geteuid() };
+        let keyring_path = path.with_extension("keys");
+        if !keyring_path.exists() {
+            O1TokenKeyring::provision_for_test(&keyring_path, owner_uid).unwrap();
+        }
+        let keyring = O1TokenKeyring::open_for_test(&keyring_path, owner_uid).unwrap();
+        O1ControlGrantRegistry::open_with_owner(path, issuer, provider, clock, owner_uid, keyring)
+            .unwrap()
     }
 
     fn issue(
@@ -1022,7 +1252,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_persists_only_token_hash_and_reopens_under_same_boot_epoch() {
+    fn issue_keeps_token_encrypted_and_reopens_exact_retry() {
         let (directory, path) = directory();
         let (issuer, provider) = authorities();
         let clock = FakeClock::new();
@@ -1037,6 +1267,16 @@ mod tests {
         assert!(token_text.starts_with(TOKEN_PREFIX));
         let bytes = fs::read_to_string(&path).unwrap();
         assert!(!bytes.contains(&token_text));
+        let retry = registry
+            .issue_for_control_intent(
+                &controller(CapabilityControlOperation::Start),
+                &resolved(),
+                "request-1",
+                5000,
+            )
+            .unwrap();
+        assert_eq!(retry.expose_for_delivery(), token_text);
+        drop(retry);
         assert_eq!(
             verify(
                 &mut registry,
@@ -1050,6 +1290,16 @@ mod tests {
         drop(registry);
 
         let mut reopened = open(path, issuer, provider, clock);
+        let retry = reopened
+            .issue_for_control_intent(
+                &controller(CapabilityControlOperation::Start),
+                &resolved(),
+                "request-1",
+                5000,
+            )
+            .unwrap();
+        assert_eq!(retry.expose_for_delivery(), token_text);
+        drop(retry);
         assert_eq!(
             verify(
                 &mut reopened,
@@ -1187,18 +1437,29 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_issue_for_request_and_clock_failure_fail_closed() {
+    fn changed_issue_body_conflicts_and_clock_failure_fails_closed() {
         let (directory, path) = directory();
         let (issuer, provider) = authorities();
         let clock = FakeClock::new();
         let mut registry = open(path, issuer, provider, clock.clone());
         let token = issue(&mut registry, "request-1");
+        let mut changed_dispatch = resolved();
+        changed_dispatch.record.manifest_digest = "b".repeat(64);
+        assert!(matches!(
+            registry.issue_for_control_intent(
+                &controller(CapabilityControlOperation::Start),
+                &changed_dispatch,
+                "request-1",
+                5000,
+            ),
+            Err(O1GrantStoreError::Conflict)
+        ));
         assert!(matches!(
             registry.issue_for_control_intent(
                 &controller(CapabilityControlOperation::Start),
                 &resolved(),
                 "request-1",
-                5000,
+                4000,
             ),
             Err(O1GrantStoreError::Conflict)
         ));
@@ -1214,6 +1475,119 @@ mod tests {
             Err(BrokerFault::Unavailable)
         );
         drop(registry);
+        drop(token);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn rotated_keyring_recovers_old_live_issue_then_retires_expired_key() {
+        let (directory, path) = directory();
+        let (issuer, provider) = authorities();
+        let clock = FakeClock::new();
+        let keyring_path = path.with_extension("keys");
+        let mut registry = open(
+            path.clone(),
+            issuer.clone(),
+            provider.clone(),
+            clock.clone(),
+        );
+        let first = issue(&mut registry, "request-1");
+        let first_token = first.expose_for_delivery().to_owned();
+        let old_key_id = registry.keyring.active_key_id().to_owned();
+        assert!(matches!(
+            O1TokenKeyring::rotate_for_test(&keyring_path, unsafe { libc::geteuid() }),
+            Err(KeyringError::Io(_))
+        ));
+        drop(registry);
+
+        let new_key_id =
+            O1TokenKeyring::rotate_for_test(&keyring_path, unsafe { libc::geteuid() }).unwrap();
+        assert_ne!(old_key_id, new_key_id);
+        let mut reopened = open(
+            path.clone(),
+            issuer.clone(),
+            provider.clone(),
+            clock.clone(),
+        );
+        let recovered = reopened
+            .issue_for_control_intent(
+                &controller(CapabilityControlOperation::Start),
+                &resolved(),
+                "request-1",
+                5000,
+            )
+            .unwrap();
+        assert_eq!(recovered.expose_for_delivery(), first_token);
+        drop(recovered);
+        let second = issue(&mut reopened, "request-2");
+        assert_ne!(second.expose_for_delivery(), first_token);
+        assert_eq!(
+            reopened.grants[&token_hash(second.expose_for_delivery()).unwrap()]
+                .sealed_token
+                .key_id,
+            new_key_id
+        );
+        clock.now_ms.set(6000);
+        let removed = reopened.retire_unused_token_keys().unwrap();
+        assert_eq!(removed, vec![old_key_id]);
+        assert!(matches!(
+            reopened.issue_for_control_intent(
+                &controller(CapabilityControlOperation::Start),
+                &resolved(),
+                "request-1",
+                5000,
+            ),
+            Err(O1GrantStoreError::Conflict)
+        ));
+        drop(reopened);
+        drop(first);
+        drop(second);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn authenticated_ciphertext_tampering_blocks_exact_issue_recovery() {
+        let (directory, path) = directory();
+        let (issuer, provider) = authorities();
+        let clock = FakeClock::new();
+        let mut registry = open(
+            path.clone(),
+            issuer.clone(),
+            provider.clone(),
+            clock.clone(),
+        );
+        let token = issue(&mut registry, "request-1");
+        let hash = token_hash(token.expose_for_delivery()).unwrap();
+        registry
+            .grants
+            .get_mut(&hash)
+            .unwrap()
+            .sealed_token
+            .ciphertext[0] ^= 1;
+        registry.persist().unwrap();
+        drop(registry);
+
+        let mut reopened = open(path, issuer, provider, clock);
+        assert!(matches!(
+            reopened.issue_for_control_intent(
+                &controller(CapabilityControlOperation::Start),
+                &resolved(),
+                "request-1",
+                5000,
+            ),
+            Err(O1GrantStoreError::Corrupt)
+        ));
+        assert_eq!(
+            verify(
+                &mut reopened,
+                "request-1",
+                token.expose_for_delivery(),
+                &resolved(),
+                controller(CapabilityControlOperation::Start).controller(),
+            ),
+            Err(BrokerFault::Unavailable)
+        );
+        drop(reopened);
         drop(token);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -1382,11 +1756,21 @@ fn read_snapshot(
 fn validate_snapshot_records(snapshot: &Snapshot) -> Result<(), O1GrantStoreError> {
     let mut grants = BTreeMap::new();
     let mut issue_keys = BTreeSet::new();
+    let mut nonces = BTreeSet::new();
     for record in &snapshot.grants {
         if record.policy_revision == 0
             || record.policy_revision > snapshot.policy_revision
             || record.issued_at_ms >= record.expires_at_ms
             || record.expires_at_ms - record.issued_at_ms > MAX_GRANT_TTL_MS
+            || record.requested_ttl_ms == 0
+            || record.requested_ttl_ms > MAX_GRANT_TTL_MS
+            || record.expires_at_ms - record.issued_at_ms != record.requested_ttl_ms
+            || !valid_digest(&record.sealed_token.key_id)
+            || record.sealed_token.ciphertext.len() != SEALED_TOKEN_CIPHERTEXT_BYTES
+            || !nonces.insert((
+                record.sealed_token.key_id.clone(),
+                record.sealed_token.nonce,
+            ))
             || record.claims.issuer != snapshot.issuer
             || record.claims.provider != snapshot.provider
             || !valid_claims(&record.claims)
