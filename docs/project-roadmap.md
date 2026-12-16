@@ -5353,6 +5353,26 @@ with formatting and diff checks. This proves one additional domain vector; it
 does not complete vectors for all six domains or establish production trial
 health authority.
 
+### A6 core-generation vector increment (2026-12-16)
+
+Added the shared ML-DSA-65 v2 core-generation vector at
+`docs/test-vectors/core-generation-ml-dsa-65-v2.json` and SDK
+`conformance/golden/core-generation-ml-dsa-65-v2.json`. Both files are
+byte-identical (SHA-256
+`2e51411e4122e88da4f4c2a105f4aa7d87816f77bf33267b0f51280f24d86955`). The
+vector binds a fixed 36-byte artifact, generation ID, signer key ID and
+`core-generation-v2` message, and includes the public key/signature without the
+seed. OzmaOS verifies through `PqcGenerationIntent::verify_with_pinned_key`,
+checks artifact and message digests, and rejects generation-ID tampering and a
+trial-outcome domain substitution. SDK independently reconstructs the signed
+bytes, checks the registry suite/profile/domain and derived key ID, verifies
+through a core-generation `DomainTrust`, and rejects payload tampering, a wrong
+profile, and verification through the separate controller-capability domain.
+OzmaOS and SDK focused tests pass; SDK formatting, test Clippy, and AWS-LC and
+RustCrypto backend runs pass. This is the third shared signing-domain vector;
+component-distribution, device-update and controller-capability shared vectors,
+production key custody/rotation and anti-rollback remain open.
+
 ### Signed SCM file-entry capacity boundary (2026-12-16)
 
 Added a feature-gated service configuration override for small owner/global

@@ -466,6 +466,67 @@ mod tests {
         path
     }
 
+    #[derive(Deserialize)]
+    struct CoreGenerationA6Vector {
+        format: u32,
+        signing_domain: String,
+        profile: String,
+        algorithm: String,
+        registry_id: String,
+        suite_byte: u8,
+        artifact_hex: String,
+        artifact_sha256: String,
+        public_key_hex: String,
+        intent: PqcGenerationIntent,
+        expected_signed_message_sha256: String,
+    }
+
+    #[test]
+    fn shared_ml_dsa_core_generation_a6_vector_verifies_and_is_domain_separated() {
+        let vector: CoreGenerationA6Vector = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/core-generation-ml-dsa-65-v2.json"
+        ))
+        .unwrap();
+        assert_eq!(vector.format, 1);
+        assert_eq!(vector.signing_domain, "core-generation");
+        assert_eq!(vector.profile, ML_DSA_65_PROFILE_ID);
+        assert_eq!(vector.algorithm, "ml-dsa-65-v1");
+        assert_eq!(vector.registry_id, "ml-dsa-65");
+        assert_eq!(vector.suite_byte, 2);
+
+        let artifact = decode_hex(&vector.artifact_hex).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&artifact)),
+            vector.artifact_sha256
+        );
+        assert_eq!(vector.intent.artifact_sha256, vector.artifact_sha256);
+        assert_eq!(vector.intent.signature_algorithm, vector.algorithm);
+        let path = temp_file("a6-vector", &artifact);
+        let mut intent = vector.intent;
+        intent.artifact_path = path.display().to_string();
+        let public_key = decode_hex(&vector.public_key_hex).unwrap();
+        let report = intent.verify_with_pinned_key(&public_key).unwrap();
+        assert_eq!(report.digest, vector.expected_signed_message_sha256);
+
+        let mut tampered = intent.clone();
+        tampered.generation_id.push_str("-tampered");
+        assert!(matches!(
+            tampered.verify_with_pinned_key(&public_key),
+            Err(IntentError::InvalidSignature)
+        ));
+
+        let message = intent.signing_message().unwrap();
+        let domain = b"OZMAOS-CORE-GENERATION\0v2\0";
+        assert!(message.starts_with(domain));
+        let mut wrong_domain_message = b"OZMAOS-TRIAL-OUTCOME\0v2\0".to_vec();
+        wrong_domain_message.extend_from_slice(&message[domain.len()..]);
+        let signature = decode_hex(&intent.signature_hex).unwrap();
+        assert!(UnparsedPublicKey::new(&ML_DSA_65, &public_key)
+            .verify(&wrong_domain_message, &signature)
+            .is_err());
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn verifies_digest_and_signature_with_pinned_key() {
         let artifact = temp_file("artifact", b"fake image bytes");
