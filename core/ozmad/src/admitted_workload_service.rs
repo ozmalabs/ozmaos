@@ -90,6 +90,17 @@ impl<'a, K: MonotonicClock, P> AdmittedWorkloadService<'a, K, P> {
         self
     }
 
+    /// Borrow the exact workload store already owned by this admitted service
+    /// for one serialized runtime operation. O1 composition can use this to
+    /// build an operation-scoped adapter without opening a second writer for
+    /// the same path. This does not confer authorization or expose a backend.
+    pub(crate) fn with_workload_store<R>(
+        &mut self,
+        operation: impl FnOnce(&mut LocalWorkloadStore) -> R,
+    ) -> R {
+        operation(self.workloads)
+    }
+
     /// Called only by a trusted backend observer after it has durably recorded
     /// the exact stopped desired revision as observed stopped.
     pub fn confirm_observed_stopped(

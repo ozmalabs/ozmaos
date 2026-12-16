@@ -1131,6 +1131,18 @@ enum RuntimeWorkloads<'a> {
     Admitted(AdmittedWorkloadService<'a, RuntimeMonotonicClock, RuntimeAdmissionPolicy>),
 }
 
+impl RuntimeWorkloads<'_> {
+    fn with_workload_store<R>(
+        &mut self,
+        operation: impl FnOnce(&mut LocalWorkloadStore) -> R,
+    ) -> Option<R> {
+        match self {
+            Self::Deny => None,
+            Self::Admitted(service) => Some(service.with_workload_store(operation)),
+        }
+    }
+}
+
 impl RequestHandler<RuntimeContext> for RuntimeWorkloads<'_> {
     fn handle(
         &mut self,
@@ -1228,6 +1240,19 @@ impl AdmittedWorkloadPolicy<RuntimeContext> for RuntimeAdmissionPolicy {
 }
 
 impl<'a> RuntimeHandler<'a> {
+    /// Execute a bounded operation with the workload store already held by
+    /// this runtime owner. Used by a future O1 lifecycle adapter only while
+    /// this handler is borrowed on the serialized owner thread.
+    #[allow(dead_code)] // Production O1 dependencies are not composed yet.
+    pub(crate) fn with_workload_store<R>(
+        &mut self,
+        operation: impl FnOnce(&mut LocalWorkloadStore) -> R,
+    ) -> Option<R> {
+        self.services
+            .workload_handler_mut()
+            .with_workload_store(operation)
+    }
+
     pub fn with_mesh_workload_handler(
         mut self,
         handler: &'a mut dyn RequestHandler<RuntimeContext>,
@@ -2592,6 +2617,7 @@ mod tests {
                 ]),
             )
             .unwrap();
+        let expected_workload_store = &workloads as *const LocalWorkloadStore;
         let mut handler = RuntimeHandler::with_admission_backend(
             1,
             0,
@@ -2601,6 +2627,10 @@ mod tests {
             &mut admission,
             &mut backend,
         );
+        let borrowed_workload_store = handler
+            .with_workload_store(|store| store as *mut LocalWorkloadStore as *const _)
+            .expect("admitted runtime exposes its owner-held workload store");
+        assert_eq!(borrowed_workload_store, expected_workload_store);
 
         let mut app_health = request(Operation::Health, Value::Null);
         app_health.request_id = "runtime-app-health".into();

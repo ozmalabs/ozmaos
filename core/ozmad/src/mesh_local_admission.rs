@@ -33,6 +33,7 @@ use crate::workload::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::ops::{Deref, DerefMut};
 use std::time::SystemTime;
 
 const START_SCOPE: &str = "mesh.lease.start";
@@ -781,16 +782,57 @@ struct MeshSubmitDigest<'a> {
 /// It reserves capacity before committing the desired record, then writes a
 /// durable uncertainty marker before calling the backend. Backend start
 /// errors therefore retain the lease and cannot trigger a blind relaunch.
-pub struct MeshWorkloadService {
-    admission: MeshLocalAdmission,
-    workloads: LocalWorkloadStore,
+enum MeshWorkloadStore<'a> {
+    Owned(LocalWorkloadStore),
+    Borrowed(&'a mut LocalWorkloadStore),
 }
 
-impl MeshWorkloadService {
+impl Deref for MeshWorkloadStore<'_> {
+    type Target = LocalWorkloadStore;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(store) => store,
+            Self::Borrowed(store) => store,
+        }
+    }
+}
+
+impl DerefMut for MeshWorkloadStore<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Owned(store) => store,
+            Self::Borrowed(store) => store,
+        }
+    }
+}
+
+/// Local mesh admission service. Development fixtures can give the service
+/// ownership of a dedicated store; production composition can instead borrow
+/// the runtime's one workload store for the duration of a lifecycle operation.
+pub struct MeshWorkloadService<'a> {
+    admission: MeshLocalAdmission,
+    workloads: MeshWorkloadStore<'a>,
+}
+
+impl MeshWorkloadService<'_> {
     pub fn new(admission: MeshLocalAdmission, workloads: LocalWorkloadStore) -> Self {
         Self {
             admission,
-            workloads,
+            workloads: MeshWorkloadStore::Owned(workloads),
+        }
+    }
+
+    /// Compose mesh lifecycle logic over an existing runtime-owned workload
+    /// store. The borrow makes a second mutable store owner impossible while
+    /// this service is in use.
+    pub fn borrowing<'a>(
+        admission: MeshLocalAdmission,
+        workloads: &'a mut LocalWorkloadStore,
+    ) -> MeshWorkloadService<'a> {
+        MeshWorkloadService {
+            admission,
+            workloads: MeshWorkloadStore::Borrowed(workloads),
         }
     }
 
@@ -1935,14 +1977,14 @@ mod tests {
         )
     }
 
-    fn build_workload_service(fixtures: &Fixtures, revoked: bool) -> MeshWorkloadService {
+    fn build_workload_service(fixtures: &Fixtures, revoked: bool) -> MeshWorkloadService<'static> {
         let workloads =
             crate::workload::LocalWorkloadStore::open(fixtures.directory.join("workloads.json"))
                 .unwrap();
         MeshWorkloadService::new(build_service(fixtures, revoked), workloads)
     }
 
-    fn build_observation_workload_service(fixtures: &Fixtures) -> MeshWorkloadService {
+    fn build_observation_workload_service(fixtures: &Fixtures) -> MeshWorkloadService<'static> {
         let revocation_verifier =
             PinnedRevocationVerifier::new(fixtures.revocation_key.verifying_key().to_bytes())
                 .unwrap();
@@ -1983,6 +2025,26 @@ mod tests {
         )
         .unwrap();
         MeshWorkloadService::new(admission, workloads)
+    }
+
+    #[test]
+    fn mesh_workload_service_can_borrow_the_runtime_workload_store() {
+        let fixtures = fixtures();
+        let workload_path = fixtures.directory.join("runtime-workloads.json");
+        let mut runtime_workloads =
+            crate::workload::LocalWorkloadStore::open(&workload_path).unwrap();
+        let expected_store = &runtime_workloads as *const crate::workload::LocalWorkloadStore;
+
+        let service =
+            MeshWorkloadService::borrowing(build_service(&fixtures, false), &mut runtime_workloads);
+
+        assert_eq!(
+            service.workloads() as *const crate::workload::LocalWorkloadStore,
+            expected_store,
+            "mesh lifecycle must use the same store supplied by RuntimeHandler"
+        );
+        drop(service);
+        fs::remove_dir_all(fixtures.directory).unwrap();
     }
 
     fn workload_submit(selected_node_id: &str) -> MeshWorkloadSubmit {

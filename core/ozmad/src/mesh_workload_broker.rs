@@ -79,14 +79,18 @@ pub trait MeshWorkloadBrokerPolicy<C> {
     ) -> Result<AuthorizedMeshWorkload, BrokerFault>;
 }
 
-pub struct MeshWorkloadBrokerService<'a, B, P> {
-    service: &'a mut MeshWorkloadService,
+pub struct MeshWorkloadBrokerService<'a, 'workloads, B, P> {
+    service: &'a mut MeshWorkloadService<'workloads>,
     backend: &'a mut B,
     policy: P,
 }
 
-impl<'a, B, P> MeshWorkloadBrokerService<'a, B, P> {
-    pub fn new(service: &'a mut MeshWorkloadService, backend: &'a mut B, policy: P) -> Self {
+impl<'a, 'workloads, B, P> MeshWorkloadBrokerService<'a, 'workloads, B, P> {
+    pub fn new(
+        service: &'a mut MeshWorkloadService<'workloads>,
+        backend: &'a mut B,
+        policy: P,
+    ) -> Self {
         Self {
             service,
             backend,
@@ -111,7 +115,7 @@ struct StopReply {
     observed_stopped: bool,
 }
 
-impl<C, B, P> RequestHandler<C> for MeshWorkloadBrokerService<'_, B, P>
+impl<C, B, P> RequestHandler<C> for MeshWorkloadBrokerService<'_, '_, B, P>
 where
     B: LocalLeaseBackend,
     P: MeshWorkloadBrokerPolicy<C>,

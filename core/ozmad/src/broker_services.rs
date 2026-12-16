@@ -408,6 +408,10 @@ impl<'a, C, W, S> BrokerServices<'a, C, WorkloadService<'a, W>, S> {
 }
 
 impl<'a, C, H, S> BrokerServices<'a, C, H, S> {
+    pub(crate) fn workload_handler_mut(&mut self) -> &mut H {
+        &mut self.workloads
+    }
+
     /// Compose a preselected workload handler with the settings service.
     /// Runtime callers use this to require admission for every workload route.
     pub fn with_workload_handler(

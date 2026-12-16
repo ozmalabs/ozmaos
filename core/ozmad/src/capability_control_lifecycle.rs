@@ -139,17 +139,17 @@ impl O1ReceiptScope for AuthorizedCapabilityLifecycle {
 /// trusted records. It mints launch authority in Ozmad and passes it through
 /// `CapabilityWorkerControl` to `WorkloadBackend::prepare_launch`; the worker
 /// authenticates separately on the capability worker channel.
-pub struct CapabilityLifecycleHandler<'a, B> {
+pub struct CapabilityLifecycleHandler<'a, 'workloads, B> {
     control: &'a mut CapabilityWorkerControl,
-    service: &'a mut MeshWorkloadService,
+    service: &'a mut MeshWorkloadService<'workloads>,
     backend: &'a mut B,
     launch_registry: &'a mut CapabilityLaunchRegistry,
 }
 
-impl<'a, B: LocalLeaseBackend> CapabilityLifecycleHandler<'a, B> {
+impl<'a, 'workloads, B: LocalLeaseBackend> CapabilityLifecycleHandler<'a, 'workloads, B> {
     pub fn new(
         control: &'a mut CapabilityWorkerControl,
-        service: &'a mut MeshWorkloadService,
+        service: &'a mut MeshWorkloadService<'workloads>,
         backend: &'a mut B,
         launch_registry: &'a mut CapabilityLaunchRegistry,
     ) -> Self {
@@ -163,7 +163,7 @@ impl<'a, B: LocalLeaseBackend> CapabilityLifecycleHandler<'a, B> {
 }
 
 impl<B: LocalLeaseBackend> CapabilityControlHandler<AuthorizedCapabilityLifecycle>
-    for CapabilityLifecycleHandler<'_, B>
+    for CapabilityLifecycleHandler<'_, '_, B>
 {
     fn handle(
         &mut self,
@@ -198,7 +198,7 @@ impl<B: LocalLeaseBackend> CapabilityControlHandler<AuthorizedCapabilityLifecycl
     }
 }
 
-impl<B: LocalLeaseBackend> CapabilityLifecycleHandler<'_, B> {
+impl<B: LocalLeaseBackend> CapabilityLifecycleHandler<'_, '_, B> {
     fn capabilities(&self) -> Result<StrictJson, BrokerFault> {
         serde_json::to_value(self.backend.capabilities())
             .map(StrictJson)

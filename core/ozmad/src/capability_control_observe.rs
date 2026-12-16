@@ -48,7 +48,7 @@ pub trait CapabilityObservationSource {
 /// Adapter from the O1 observation source to the internal coordinator.
 pub struct CoordinatorObservationSource<'a> {
     control: &'a CapabilityWorkerControl,
-    service: &'a MeshWorkloadService,
+    service: &'a MeshWorkloadService<'a>,
 }
 
 impl<'a> CoordinatorObservationSource<'a> {

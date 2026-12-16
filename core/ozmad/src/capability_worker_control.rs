@@ -229,7 +229,7 @@ impl CapabilityWorkerControl {
     /// effect. Callers must authorize access before exposing this observation.
     pub fn observe(
         &self,
-        service: &MeshWorkloadService,
+        service: &MeshWorkloadService<'_>,
         dispatch_id: &str,
     ) -> Option<CapabilityWorkloadObservation> {
         let record = self.dispatches.get(dispatch_id)?;
@@ -289,7 +289,7 @@ impl CapabilityWorkerControl {
     /// persistence failure therefore leaves work prepared but not executing.
     pub fn prepare<B: LocalLeaseBackend>(
         &mut self,
-        service: &mut MeshWorkloadService,
+        service: &mut MeshWorkloadService<'_>,
         backend: &mut B,
         authority: &VerifiedWorkloadAuthority<'_>,
         request: CapabilityPrepareRequest,
@@ -335,7 +335,7 @@ impl CapabilityWorkerControl {
     /// by the already-authorized caller and bound into process observation.
     pub fn start<B: LocalLeaseBackend>(
         &mut self,
-        service: &mut MeshWorkloadService,
+        service: &mut MeshWorkloadService<'_>,
         backend: &mut B,
         authority: &VerifiedWorkloadAuthority<'_>,
         request: CapabilityStartRequest,
@@ -497,7 +497,7 @@ impl CapabilityWorkerControl {
     /// and exact-replay conflicts must not revoke a live worker.
     pub fn start_with_launch_registry<B: LocalLeaseBackend>(
         &mut self,
-        service: &mut MeshWorkloadService,
+        service: &mut MeshWorkloadService<'_>,
         backend: &mut B,
         authority: &VerifiedWorkloadAuthority<'_>,
         request: CapabilityStartRequest,
@@ -538,7 +538,7 @@ impl CapabilityWorkerControl {
     /// durable before `confirm_stop_fence` releases capacity.
     pub fn stop<B: LocalLeaseBackend>(
         &mut self,
-        service: &mut MeshWorkloadService,
+        service: &mut MeshWorkloadService<'_>,
         backend: &mut B,
         authority: &VerifiedWorkloadAuthority<'_>,
         dispatch_id: &str,
@@ -551,7 +551,7 @@ impl CapabilityWorkerControl {
     /// handles and active worker sessions before any workload fence effect.
     pub fn stop_with_launch_registry<B: LocalLeaseBackend>(
         &mut self,
-        service: &mut MeshWorkloadService,
+        service: &mut MeshWorkloadService<'_>,
         backend: &mut B,
         authority: &VerifiedWorkloadAuthority<'_>,
         dispatch_id: &str,
@@ -570,7 +570,7 @@ impl CapabilityWorkerControl {
 
     fn stop_inner<B: LocalLeaseBackend>(
         &mut self,
-        service: &mut MeshWorkloadService,
+        service: &mut MeshWorkloadService<'_>,
         backend: &mut B,
         authority: &VerifiedWorkloadAuthority<'_>,
         dispatch_id: &str,
@@ -652,7 +652,7 @@ impl CapabilityWorkerControl {
     /// snapshot and exact lease at both preparation and fencing boundaries.
     pub fn revoke<B: LocalLeaseBackend>(
         &mut self,
-        service: &mut MeshWorkloadService,
+        service: &mut MeshWorkloadService<'_>,
         backend: &mut B,
         dispatch_id: &str,
         request: MeshRevokedWorkloadStop,
@@ -664,7 +664,7 @@ impl CapabilityWorkerControl {
     /// revocation intent and before any resource fence or stop effect.
     pub fn revoke_with_launch_registry<B: LocalLeaseBackend>(
         &mut self,
-        service: &mut MeshWorkloadService,
+        service: &mut MeshWorkloadService<'_>,
         backend: &mut B,
         dispatch_id: &str,
         request: MeshRevokedWorkloadStop,
@@ -681,7 +681,7 @@ impl CapabilityWorkerControl {
 
     fn revoke_inner<B: LocalLeaseBackend>(
         &mut self,
-        service: &mut MeshWorkloadService,
+        service: &mut MeshWorkloadService<'_>,
         backend: &mut B,
         dispatch_id: &str,
         request: MeshRevokedWorkloadStop,
@@ -731,7 +731,7 @@ impl CapabilityWorkerControl {
 
     fn complete_authorized_stop<B: LocalLeaseBackend>(
         &mut self,
-        service: &mut MeshWorkloadService,
+        service: &mut MeshWorkloadService<'_>,
         backend: &mut B,
         authority: &VerifiedWorkloadAuthority<'_>,
         dispatch_id: &str,
@@ -813,7 +813,7 @@ impl CapabilityWorkerControl {
 
     fn complete_revoked_stop<B: LocalLeaseBackend>(
         &mut self,
-        service: &mut MeshWorkloadService,
+        service: &mut MeshWorkloadService<'_>,
         backend: &mut B,
         completion: RevokedStopCompletion<'_>,
     ) -> Result<MeshWorkloadStopReply, CapabilityWorkerControlError> {
@@ -907,7 +907,7 @@ fn revoke_worker_authority(
 }
 
 fn terminal_stop_reply(
-    service: &MeshWorkloadService,
+    service: &MeshWorkloadService<'_>,
     workload_id: &str,
 ) -> Result<MeshWorkloadStopReply, CapabilityWorkerControlError> {
     let id = crate::workload::WorkloadId::parse(workload_id.to_owned())

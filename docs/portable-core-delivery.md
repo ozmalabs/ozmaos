@@ -2318,3 +2318,19 @@ locally with `cargo check -p ozmaos-windows-host --tests --target
 x86_64-pc-windows-gnu`; the corrected native run is pending. The SCM report is
 still not evidence from this run because the host suite failed before SCM
 lifecycle execution.
+
+**O1 shared-store foundation (2026-12-16):** `MeshWorkloadService` can now
+borrow a `LocalWorkloadStore` instead of opening a second store, and
+`RuntimeHandler::with_workload_store` provides a scoped callback to the exact
+store held by its admitted runtime owner. The borrowed mode keeps the normal
+owned development fixtures unchanged; its pointer-identity regression test
+proves the callback targets RuntimeHandler's store. Local evidence from the
+isolated implementation worktree: `cargo check -p ozmad --features qemu-smoke`,
+workspace-targeted ozmad Clippy with warnings denied, and the focused
+`authenticated_session_dispatches_owner_scoped_workload_lifecycle` and
+`mesh_workload_service_can_borrow_the_runtime_workload_store` tests pass.
+Commit `9d44b9c` is locally cherry-picked and awaiting push with this checkpoint.
+This foundation does not expose or share the backend, controller authorization,
+provider-grant resolution/effect journal, O1 receipt journal, or launch/readmit
+registry; it does not enable the production O1 listener. Those integrations and
+the complete P2 production-owner lifecycle remain open.

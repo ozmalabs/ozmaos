@@ -176,7 +176,7 @@ fn create_authority(directory: PathBuf) -> TestAuthority {
     }
 }
 
-fn workload_service(authority: &TestAuthority, revoked: bool) -> MeshWorkloadService {
+fn workload_service(authority: &TestAuthority, revoked: bool) -> MeshWorkloadService<'static> {
     let revocation_verifier =
         PinnedRevocationVerifier::new(authority.revocation_key.verifying_key().to_bytes())
             .expect("valid test revocation key");
@@ -767,7 +767,7 @@ struct O1TransportOutcome {
 #[allow(clippy::too_many_arguments)] // Fixture wiring keeps every trusted input explicit.
 fn invoke_o1_transport<B: LocalLeaseBackend>(
     control: &mut CapabilityWorkerControl,
-    service: &mut MeshWorkloadService,
+    service: &mut MeshWorkloadService<'_>,
     backend: &mut B,
     launches: &Arc<Mutex<CapabilityLaunchRegistry>>,
     allowed: &BTreeMap<String, Vec<CapabilityControlOperation>>,
@@ -803,7 +803,7 @@ fn invoke_o1_transport<B: LocalLeaseBackend>(
 #[allow(clippy::too_many_arguments)] // Fixture wiring keeps every trusted input explicit.
 fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend>(
     control: &mut CapabilityWorkerControl,
-    service: &mut MeshWorkloadService,
+    service: &mut MeshWorkloadService<'_>,
     backend: &mut B,
     launches: &Arc<Mutex<CapabilityLaunchRegistry>>,
     allowed: &BTreeMap<String, Vec<CapabilityControlOperation>>,

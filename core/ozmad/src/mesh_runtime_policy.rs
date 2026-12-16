@@ -223,7 +223,7 @@ impl RootPinnedMeshRuntime {
         coordinator: crate::local_lease_coordinator::LocalLeaseCoordinator,
         workloads: crate::workload::LocalWorkloadStore,
     ) -> (
-        crate::mesh_local_admission::MeshWorkloadService,
+        crate::mesh_local_admission::MeshWorkloadService<'static>,
         RootPinnedMeshWorkloadPolicy,
     ) {
         let admission = crate::mesh_local_admission::MeshLocalAdmission::new_with_anchor(
