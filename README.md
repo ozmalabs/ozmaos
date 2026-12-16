@@ -1,52 +1,73 @@
 # OzmaOS
 
-Start with the [project completion roadmap](docs/project-roadmap.md), then use
-the [bounded reference-build tasks](docs/reference-build-tasks.md) for its
-dashboard-to-recovered-Core integration slice.
+**OzmaOS is a Rust-first operating system for the [Ozma](https://github.com/ozmalabs/ozma)
+mesh.** Its goal is to let PCs, TV hubs, edge servers and embedded appliances
+run portable applications and share compute, storage and devices while each
+machine retains control of its own resources.
 
-OzmaOS is Ozma's planned Rust-first reference implementation at the OS layer
-for heterogeneous, native Ozma mesh members. It is not one mandatory distro or
-image: multiple build families can target embedded appliances, edge compute,
-PC/TV hubs, and constrained vendor-OS integrations while sharing versioned
-Core, mesh and SDK contracts.
+For example, a TV could present a media library, a storage node could supply
+the file, and a nearby PC could transcode it. Each machine advertises what it
+can do and decides which requests to accept. Joining the mesh alone gives an
+application no right to read a file or start a process.
 
-Portable Ozma apps should also run through native SDK/runtime implementations
-on Windows and macOS without requiring OzmaOS. OzmaOS provides the richer
-system-level Core and enforcement where deployed; it is not a prerequisite for
-the app ecosystem.
+**Development status:** The repository includes a Rust init and Supervisor
+prototype, host-tested storage and security models, a broker and a Dashboard
+client. Selected boot and recovery paths have been exercised in QEMU. There
+is no production-ready OS image yet. See the [project roadmap](docs/project-roadmap.md)
+for current milestones and the [reference build](docs/reference-build-tasks.md)
+for the path from starting the Dashboard to recovering Core.
 
-Implementation currently centers on a Rust, musl-based Core init/Supervisor
-development profile, with host-tested security and storage models, broker
-integration, and provisional QEMU guest smokes. The current code is not yet a
-qualified OS image; see the plan's milestone status before relying on any
-capability. See
-[`docs/mesh-platform-plan.md`](docs/mesh-platform-plan.md) for repository scope,
-mesh membership, resource graph and lease design, workload/runtime abstractions,
-prefab image strategy, safety constraints, and phased delivery gates.
+## Try the Core Dashboard
+
+You can exercise the application boundary without booting OzmaOS. On Linux,
+with Rust, Cargo, a C11 compiler, Bash and Python 3 installed, run this from
+the repository root:
+
+```sh
+./apps/core-dashboard-cli/test.sh
+```
+
+The script builds the [Rust-backed C interface](sdk/c-abi/README.md) and a
+small C client, then starts a temporary broker on a Unix socket. The client
+reads system indicators and its private `dashboard.view` setting. Look for
+`core-dashboard-cli fixture=passed`. This checks the client against a local
+test broker. The [Dashboard guide](apps/core-dashboard-cli/README.md) covers
+native Windows testing and running against a configured host.
+
+## How OzmaOS fits together
+
+| Component | Design responsibility |
+|---|---|
+| [Core and `ozmad`](docs/ozmad.md) | Boot the machine, supervise services, broker access to local devices and manage recoverable system updates. |
+| [Ozma mesh](docs/mesh-platform-plan.md) | Discover resources and propose where work should run. The selected node checks local policy and grants time-limited access. |
+| [Workload runtime](docs/process-and-runtime-management.md) | Manage native services, containers, guest VMs or device-specific functions according to host capabilities. |
+| [Storage and data](docs/storage-and-data-plan.md) | Discover storage, reserve capacity and manage volumes. [OzmaFS](docs/ozmafs.md) covers local items and indexing; [Ozma Data Services](docs/ozmads-implementation-plan.md) extends the model to databases and streams. |
+| [Build families](docs/build-families-and-conformance.md) | Let a small appliance, a headless server and a desktop use different images while sharing versioned contracts and conformance tests. |
+
+## Portable apps and the optional desktop
+
+The [Ozma SDK](https://github.com/ozmalabs/ozma-sdk) defines application
+contracts. OzmaOS supplies a [native host](docs/sdk-and-native-apps.md) that
+checks application identity, permissions and resource requests. The same
+contracts are intended for native Windows and macOS hosts, so adopting an
+Ozma app does not require replacing the operating system.
+
+The application model separates tasks from their presentation. A shared Rust
+core could drive native Ozma widgets, a locally executing WebAssembly app,
+a terminal interface or a CLI. The proposed interface-intent model lets the
+host adapt controls to available displays and input devices while preserving
+requirements such as confirmation and feedback.
+
+Core can run without a graphical session. The optional OzmaOS Desktop roadmap
+includes a lightweight browser for machines with 8 GB of memory. That is a
+design target, not a measured hardware requirement or a shipping browser.
+
+## Engineering and design references
 
 [`docs/engineering-process.md`](docs/engineering-process.md) defines gate
 closure, preflight checks, evidence lifecycle, CI reliability rules and the
 work-in-progress limit. [`docs/failure-log.md`](docs/failure-log.md) records
 recurring CI and gate failures with their fixes and preventions.
-
-[`docs/storage-and-data-plan.md`](docs/storage-and-data-plan.md) defines storage
-discovery, characteristics, reservations, volume lifecycle, placement, and
-failure handling.
-
-[`docs/sdk-and-native-apps.md`](docs/sdk-and-native-apps.md) defines the
-versioned native-app API boundary for capabilities, workload requests, and
-authorized storage access.
-
-[`docs/ozmafs.md`](docs/ozmafs.md) defines the OzmaFS local item store, native
-Git graph provider, indexing and recovery plan, with implementation gates.
-
-[`docs/ozmads-implementation-plan.md`](docs/ozmads-implementation-plan.md)
-maps those gates to the proposed Ozma Data Services broker, database and
-telemetry providers, compatibility tests and rollout.
-
-[`docs/process-and-runtime-management.md`](docs/process-and-runtime-management.md)
-defines portable workload/process lifecycle, supervisor adapters, recovery,
-resource enforcement, and the cross-OS SDK process API.
 
 The capable-machine Core invariant is an immutable active image, trialed
 recoverable updates, independently managed workloads, and bounded append-only
@@ -77,10 +98,6 @@ compares the Core and mesh design with ChromeOS, NixOS, Plan 9, OpenWrt,
 Kubernetes, Nomad, Borg, Akka Cluster and image-based Linux systems, with
 concrete design lessons and tradeoffs.
 
-[`docs/build-families-and-conformance.md`](docs/build-families-and-conformance.md)
-defines how distinct OzmaOS builds declare capabilities and conform to the
-shared versioned contracts.
-
 [`docs/mesh-authenticated-disk-unlock.md`](docs/mesh-authenticated-disk-unlock.md)
 specifies device-bound mesh-authorized boot unlock and separate
 user-authenticated encrypted vaults.
@@ -109,18 +126,3 @@ installation, separate from protected production and isolated dev workloads.
 - Build families may differ in base OS, kernel, image layout and runtime, but
   publish capability manifests and pass the applicable shared conformance
   suites.
-
-## Status
-
-Development scaffolding is in progress: the repository has a Rust PID 1 / Core
-Supervisor prototype, local state and security models, and QEMU development
-smokes. These do not constitute a production image, qualified runtime, lease
-authority, or hardware support. Track implementation stages and capability
-evidence in the [project roadmap](docs/project-roadmap.md).
-
-**Current focus (2026-12-12): close 2C.** The bounded 2N profile, bounded
-3A/3B development slices, and hosted guest-tested 2B development gate have
-passed. The active gate is native Windows Core services. Keep
-provisional kernel and image inputs available for transitive work; their use
-does not qualify production trust. After these gates, continue through the full
-project roadmap. See the [delivery priority and scope freeze](docs/project-roadmap.md#delivery-priority-and-scope-freeze-2026-12-12).
