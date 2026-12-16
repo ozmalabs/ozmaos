@@ -6443,3 +6443,35 @@ log SHA-256
 `e7331b5e43351323eccf23013fcb38df9cf6eaa91d2adbefc75b120e2212ba75` are in
 [`docs/evidence/portable-app-ml-dsa-catalog-2026-12-16`](evidence/portable-app-ml-dsa-catalog-2026-12-16).
 Qualification remains `none`.
+
+### Core-generation production boundary audit (2026-12-16)
+
+The remaining Core-generation/A/B gap cannot be closed by extending the current
+root-owned JSON policy or filesystem journal: both live in the same rollback
+domain. Restoring an older policy/journal is indistinguishable from its
+legitimate earlier state without an independently trusted monotonic authority.
+No rotation-only code change in this layer would establish production key
+custody or rollback resistance, so this increment records the required
+platform boundary instead of adding a software-only claim.
+
+The next implementation boundary must provide (1) a provisioned ML-DSA-65
+trust-set source with explicit key IDs, authorized add/retire transitions and
+an atomic active-set version; (2) a platform rollback-floor interface with
+read and compare-and-advance operations, checked before accepting journal
+state or selecting a generation; and (3) a boot-metadata transaction backend
+that stages entries, commits the selection, and can inspect/reconcile an
+uncertain commit after restart. A real boot path must then verify the selected
+artifact and report health under the separate trial-outcome key before the
+floor advances. The platform must state what protects each source from file,
+disk-image, and power-loss rollback (for example, a qualified firmware/TPM
+monotonic primitive); a root-owned file or QEMU variable is not that
+primitive.
+
+Acceptance evidence must exercise interrupted key add/retire, stale-floor
+denial across journal and boot selection, uncertain boot-metadata commit and
+reconciliation, and trial approval/rejection against the platform authority.
+Host/QEMU model tests may validate adapter semantics but cannot pass the
+hardware/firmware authority or physical durability gates. Runtime inputs are
+ML-DSA-65 only because the OS is undeployed; historical Ed25519 evidence does
+not create a compatibility requirement. See `signed-update-metadata` in the
+work ledger.
