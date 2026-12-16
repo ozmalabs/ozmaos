@@ -58,7 +58,7 @@ impl NodeIdentityStore {
         })?;
         validate_private_parent(parent, expected_owner_uid)?;
 
-        let mut seed = match open_seed(&path, &node_id, expected_owner_uid) {
+        let seed = match open_seed(&path, &node_id, expected_owner_uid) {
             Ok(seed) => seed,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 match create_seed(&path, &node_id, expected_owner_uid) {
@@ -71,19 +71,41 @@ impl NodeIdentityStore {
             }
             Err(error) => return Err(error),
         };
-        let node_id = NodeId(node_id);
+        Ok(Self::from_seed(path, node_id, seed))
+    }
+
+    /// Open an existing identity without creating key material. Use this when
+    /// loading membership authority: absence of an enrolled node key must
+    /// remain unavailable rather than silently creating a different identity.
+    pub fn open_existing(
+        path: impl AsRef<Path>,
+        node_id: impl Into<String>,
+        expected_owner_uid: u32,
+    ) -> io::Result<Self> {
+        let node_id = node_id.into();
+        validate_node_id(&node_id)?;
+        let path = path.as_ref().to_path_buf();
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "identity path has no parent")
+        })?;
+        validate_private_parent(parent, expected_owner_uid)?;
+        let seed = open_seed(&path, &node_id, expected_owner_uid)?;
+        Ok(Self::from_seed(path, node_id, seed))
+    }
+
+    fn from_seed(path: PathBuf, node_id: String, mut seed: [u8; SEED_BYTES]) -> Self {
         let signing_key = SigningKey::from_bytes(&seed);
         seed.fill(0);
         let public_key = signing_key.verifying_key().to_bytes();
         let fingerprint = format!("sha256:{:x}", Sha256::digest(public_key));
-        Ok(Self {
+        Self {
             path,
             signing_key,
             identity: EnrollmentIdentity {
-                node_id,
+                node_id: NodeId(node_id),
                 public_key_fingerprint: PublicKeyFingerprint(fingerprint),
             },
-        })
+        }
     }
 
     pub fn identity(&self) -> &EnrollmentIdentity {
@@ -351,6 +373,33 @@ mod tests {
         assert_eq!(reopened.public_key(), public_key);
         assert_eq!(
             NodeIdentityStore::open_or_create(&path, "different-node", unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_existing_never_creates_an_identity() {
+        let dir = private_dir("existing-only");
+        let path = dir.join("node.key");
+        assert_eq!(
+            NodeIdentityStore::open_existing(&path, "node-a", unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!path.exists());
+        let created =
+            NodeIdentityStore::open_or_create(&path, "node-a", unsafe { libc::geteuid() }).unwrap();
+        let expected = created.identity().clone();
+        drop(created);
+        let reopened =
+            NodeIdentityStore::open_existing(&path, "node-a", unsafe { libc::geteuid() }).unwrap();
+        assert_eq!(reopened.identity(), &expected);
+        assert_eq!(
+            NodeIdentityStore::open_existing(&path, "other-node", unsafe { libc::geteuid() })
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied

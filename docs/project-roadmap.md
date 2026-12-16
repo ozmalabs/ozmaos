@@ -7059,18 +7059,19 @@ or `LocalLeaseCoordinator`. The seed path only creates a transient
 they are not the membership-checked resource-lease admission used by
 `CapabilityLifecycleHandler`.
 
-`RootPinnedMeshRuntime::load` can verify a root-configured membership key,
-credential, current revocation snapshot and rollback anchor against a
-`NodeIdentityStore`, then move that trust into `MeshLocalAdmission`. Its config
-and policy are explicitly opt-in development composition; main does not load
-it and there is no production membership or revocation feed. Main has no
-selected persistent node-identity record or mesh-runtime config/journal paths;
-the current host has no `/etc/ozma` tree. No accepted signed membership
-credential, revocation snapshot/anchor, or production policy source was
-available to prove this input chain complete. The missing entry points are
-`NodeIdentityStore::open_or_create`, `RootPinnedMeshRuntime::load`, and
-`RootPinnedMeshRuntime::into_mesh_service`. Do not synthesize a credential or
-treat the provisioning seed as membership.
+`RootPinnedMeshRuntime::load_root_owned` now reads only a pre-existing
+`/var/lib/ozma/node-identity-v1.key` through `NodeIdentityStore::open_existing`
+and validates `/etc/ozma/mesh-runtime.json` plus the durable
+`mesh-revocations-v1.json` journal/anchor through the existing verifier. It
+never creates a node key. Main retains this verified root-pinned runtime for
+the listener lifetime but does not use it to authorize O1 effects. Missing or
+invalid identity, credential, config, signature, expiry, revocation snapshot,
+or journal state leaves effects disabled. The config pins keys locally and
+does not establish their provenance or supply a refresh feed; expiry therefore
+fails closed. No `/etc/ozma` tree or pre-provisioned identity was present in
+the inspected host environment, so no live membership authority was loaded.
+The loader does not synthesize credentials or treat the provisioning seed as
+membership.
 
 The `ResourceObservationIngestor` is also not constructed by main. No current
 `ResourceBudgetObservation` is committed to the `DurableResourceGraphLeaseModel`
@@ -7103,7 +7104,8 @@ fence acknowledgements support fail-closed stop/revoke. The merged A4.4
 candidate records SDK lease epochs and a durable handoff barrier, but route
 withdrawal, successor reservation/grant, and effect-bound SDK epoch checks
 remain absent. Worker reconnect ownership is still QEMU-gated. Therefore the
-next safe step is to establish a production membership/revocation authority
-source and a single O1 owner that shares the runtime's existing workload and
-dispatch authorities; until then O1 effects and joined P2 remain blocked and
-deny-by-default.
+root-pinned membership loader is only a fail-closed local trust-input seam;
+external key provenance and a current revocation feed remain open. The next
+safe step is to provide those authority inputs and a single O1 owner that
+shares the runtime's existing workload and dispatch authorities. Until then
+O1 effects and joined P2 remain blocked and deny-by-default.

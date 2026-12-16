@@ -31,6 +31,7 @@ use std::path::Path;
 use std::time::{Instant, SystemTime};
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+pub const ROOT_PINNED_MESH_CONFIG_PATH: &str = "/etc/ozma/mesh-runtime.json";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,6 +114,40 @@ pub struct RootPinnedMeshWorkloadPolicy {
 }
 
 impl RootPinnedMeshRuntime {
+    /// Load only a pre-provisioned node identity and an explicit root-pinned
+    /// trust file. This creates no node key and enables no lifecycle effects.
+    /// The configured keys are local trust pins; this loader does not establish
+    /// their provenance or provide a live membership/revocation feed.
+    #[cfg(unix)]
+    pub fn load_root_owned(state_dir: &Path, node_id: &str, now: SystemTime) -> io::Result<Self> {
+        if unsafe { libc::geteuid() } != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "root-pinned mesh authority requires root",
+            ));
+        }
+        Self::load_from_preprovisioned_identity(
+            Path::new(ROOT_PINNED_MESH_CONFIG_PATH),
+            &state_dir.join("mesh-revocations-v1.json"),
+            &state_dir.join("node-identity-v1.key"),
+            node_id,
+            0,
+            now,
+        )
+    }
+
+    #[cfg(not(unix))]
+    pub fn load_root_owned(
+        _state_dir: &Path,
+        _node_id: &str,
+        _now: SystemTime,
+    ) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "root-pinned mesh authority requires Unix",
+        ))
+    }
+
     /// Load an opt-in development config. The root-owned file pins the
     /// membership and revocation verifier keys. On first boot, the bundled
     /// signed snapshot seeds the private durable journal; later boots trust
@@ -213,6 +248,18 @@ impl RootPinnedMeshRuntime {
             revocation_anchor,
             policy,
         })
+    }
+
+    fn load_from_preprovisioned_identity(
+        config_path: &Path,
+        journal_path: &Path,
+        identity_path: &Path,
+        node_id: &str,
+        expected_owner_uid: u32,
+        now: SystemTime,
+    ) -> io::Result<Self> {
+        let node = NodeIdentityStore::open_existing(identity_path, node_id, expected_owner_uid)?;
+        Self::load(config_path, journal_path, expected_owner_uid, &node, now)
     }
 
     /// Construct the workload service with the exact verifier and durable
@@ -675,6 +722,47 @@ mod tests {
             loaded.policy.authorize_submit(&forged, "request-2", &body),
             Err(BrokerFault::Denied)
         ));
+    }
+
+    #[test]
+    fn preprovisioned_loader_reuses_identity_and_fails_without_creating_one() {
+        let fixture = Fixture::new("preprovisioned-loader");
+        let config = fixture.write_config(
+            "mesh",
+            false,
+            1_800_000_100,
+            false,
+            false,
+            1_800_000_100,
+            false,
+        );
+        let owner_uid = unsafe { libc::geteuid() };
+        let journal = fixture.root.join("root-revocations.json");
+        let missing_identity = fixture.root.join("not-provisioned.key");
+        let missing = RootPinnedMeshRuntime::load_from_preprovisioned_identity(
+            &config,
+            &journal,
+            &missing_identity,
+            &fixture.node.identity().node_id.0,
+            owner_uid,
+            fixture.now,
+        );
+        assert!(matches!(missing, Err(error) if error.kind() == io::ErrorKind::NotFound));
+        assert!(!missing_identity.exists());
+        assert!(!journal.exists());
+
+        let loaded = RootPinnedMeshRuntime::load_from_preprovisioned_identity(
+            &config,
+            &journal,
+            &fixture.root.join("node.key"),
+            &fixture.node.identity().node_id.0,
+            owner_uid,
+            fixture.now,
+        )
+        .unwrap();
+        assert!(journal.is_file());
+        assert!(journal.with_extension("anchor").is_file());
+        drop(loaded);
     }
 
     #[test]

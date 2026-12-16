@@ -3461,9 +3461,31 @@
         "core/ozmad/src/capability_worker_channel.rs"
       ],
       "limitations": [
-        "Source audit of main at 582f636 found no production construction of NodeIdentityStore, RootPinnedMeshRuntime, signed membership/revocation state, DurableResourceGraphLeaseModel, LocalLeaseCoordinator, CapabilityWorkerControl, CapabilityLifecycleHandler, or capability worker listener. The seed path logs only transient unenrolled state. Runtime LocalAdmissionController is the distinct app quota path and cannot authorize O1 lifecycle effects. No /etc/ozma config tree exists in the inspected host environment.",
-        "RootPinnedMeshRuntime::load can verify a root-configured signed membership credential, current revocation snapshot and rollback anchor against a NodeIdentityStore, then into_mesh_service moves them into MeshLocalAdmission; main selects no identity/config/journal paths and does not call these entry points. ResourceObservationIngestor is also unused, so no current ResourceBudgetObservation populates the lease graph. O1 authorization opens o1-dispatches.json independently from CapabilityWorkerControl, while the receipt handler is no-effect. Main supplies only a boxed WorkloadBackend for the app route, not the LocalLeaseBackend/LocalLeaseCoordinator lifecycle path. Grant issuance is crate-private and has no authenticated production issuer/resolver owner.",
-        "No effect-enabling code or synthetic trust was added. O1 lifecycle effects and joined controller P2 remain deny-by-default until a production membership/revocation and capacity source plus one serialized owner over existing dispatch, workload, lease, backend, receipt and worker authorities are composed. A4.4 SDK epoch/handoff records are present, but route withdrawal, successor reservation/grant and effect-bound SDK epoch checks remain open; worker reconnect ownership remains QEMU-gated."
+        "Source audit of main at 582f636 found no production construction of DurableResourceGraphLeaseModel, LocalLeaseCoordinator, CapabilityWorkerControl, CapabilityLifecycleHandler, or capability worker listener. The seed path provides only the node ID and transient unenrolled state. Runtime LocalAdmissionController is the distinct app quota path and cannot authorize O1 lifecycle effects.",
+        "A strict root-pinned membership loader is now called conditionally by main, but the inspected host has no /etc/ozma configuration or pre-provisioned /var/lib/ozma/node-identity-v1.key, so no live authority was loaded. Its configured keys lack provenance and it has no refresh feed. ResourceObservationIngestor is unused, so no current ResourceBudgetObservation populates the lease graph. O1 authorization opens o1-dispatches.json independently from CapabilityWorkerControl, while the receipt handler remains no-effect. Main supplies only a boxed WorkloadBackend for the app route, not the LocalLeaseBackend/LocalLeaseCoordinator lifecycle path. Grant issuance has no authenticated production issuer/resolver owner.",
+        "No effect-enabling code or synthetic trust was added. O1 lifecycle effects and joined controller P2 remain deny-by-default until membership key provenance/current revocation delivery, fresh resource capacity, and one serialized owner over existing dispatch, workload, lease, backend, receipt and worker authorities are composed. A4.4 SDK epoch/handoff records are present, but route withdrawal, successor reservation/grant and effect-bound SDK epoch checks remain open; worker reconnect ownership remains QEMU-gated."
+      ]
+    },
+    {
+      "id": "o1-root-pinned-membership-loader",
+      "stage": 3,
+      "owner": "ozmad-runtime",
+      "status": "blocked",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "o1-production-membership-owner-audit"
+      ],
+      "evidence_paths": [
+        "core/ozmad/src/node_identity.rs",
+        "core/ozmad/src/mesh_runtime_policy.rs",
+        "core/ozmad/src/main.rs",
+        "core/ozmad/src/broker_runtime.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "NodeIdentityStore::open_existing refuses to create key material. RootPinnedMeshRuntime::load_root_owned reuses that existing identity, validates the root-owned static mesh config and signed membership/revocation inputs, and holds the durable revocation journal/anchor in the listener lifetime. Missing or invalid inputs leave O1 effects disabled. The app quota path was not modified.",
+        "Focused tests passed: `node_identity::tests::open_existing_never_creates_an_identity` and `mesh_runtime_policy::tests::preprovisioned_loader_reuses_identity_and_fails_without_creating_one` (1/1 each); `cargo check -p ozmad --bin ozmad` passed. These tests use synthetic signing keys and temporary files only to validate verifier wiring and fail-closed missing identity behavior.",
+        "No `/etc/ozma/mesh-runtime.json` config or pre-provisioned `/var/lib/ozma/node-identity-v1.key` exists in the inspected host. Configured keys are local pins with no established provenance or live credential/revocation feed; expiry fails closed. Main retains the verifier but does not attach it to O1 authorization or effects. Dispatch/lease owner integration, provider grant separation, worker launch/restart adoption, and joined P2 remain open; no qualification is claimed."
       ]
     }
   ]
