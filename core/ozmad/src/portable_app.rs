@@ -1313,6 +1313,22 @@ mod tests {
             .unwrap();
         trust.verify(&envelope).unwrap();
 
+        let message = envelope.signed_message();
+        let publisher_domain = b"OZMAOS-PORTABLE-APP-MANIFEST\0v3\0";
+        assert!(message.starts_with(publisher_domain));
+        let signature = decode_hex_vector(&vector.envelope.signature_hex);
+        let public_key = decode_hex_vector(&vector.public_key_hex);
+        for other_domain in [
+            b"OZMAOS-CORE-GENERATION\0v2\0".as_slice(),
+            b"OZMAOS-TRIAL-OUTCOME\0v2\0".as_slice(),
+        ] {
+            let mut wrong_domain_message = other_domain.to_vec();
+            wrong_domain_message.extend_from_slice(&message[publisher_domain.len()..]);
+            assert!(UnparsedPublicKey::new(&ML_DSA_65, &public_key)
+                .verify(&wrong_domain_message, &signature)
+                .is_err());
+        }
+
         let mut changed = envelope;
         changed.app_id.push_str(".wrong-domain");
         assert_eq!(trust.verify(&changed), Err(ManifestError::InvalidSignature));

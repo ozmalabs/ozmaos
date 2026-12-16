@@ -951,6 +951,15 @@ mod tests {
                 &decode_hex_bytes(&vector.outcome.signature_hex).unwrap()
             )
             .is_err());
+        let publisher_domain = b"OZMAOS-PORTABLE-APP-MANIFEST\0v3\0";
+        let mut wrong_publisher_domain_message = publisher_domain.to_vec();
+        wrong_publisher_domain_message.extend_from_slice(&message[trial_outcome_prefix.len()..]);
+        assert!(UnparsedPublicKey::new(&ML_DSA_65, &public_key)
+            .verify(
+                &wrong_publisher_domain_message,
+                &decode_hex_bytes(&vector.outcome.signature_hex).unwrap()
+            )
+            .is_err());
     }
 
     #[test]

@@ -5270,6 +5270,21 @@ evidence from local-only to hosted Core/QEMU validation. It does not run the
 controller adapter or joined P2 acceptance, and does not close full 2C or
 overall project acceptance.
 
+Hosted Rust Core run `49685261869` on
+`460dc9c14f4a490e59b123908514b9f13a5c2c03` completed successfully after the
+empty-event collector fix. All workflow jobs passed, including Core/QEMU and
+native Windows SCM. The downloaded SCM report at
+`/tmp/ozmaos-run-496852-eventcheck-final/ozmaos-windows-service-scm.json` has
+SHA-256 `5632477e3f6680aa68d879518fcf3327ea9fd512668b8545ff781d0a7a40cff4`
+and passes the strict local validator: schema 2, 40 cases, failure=null,
+cleanup=passed, qualification=none, evidence_level=native-windows-scm-integration.
+`file_entry_cursor_authorization` and `file_entry_capacity_boundary` both
+passed. The event artifact is valid empty-array JSON (`[]`), SHA-256
+`a5338d955b09046ec0b16f3a9625b7955c763aae07dc722e474e6078745f932f`, confirming
+the collector preserves its artifact contract when no matching events exist.
+This validates the collector correction but remains native development
+evidence; 2C and overall project acceptance remain open.
+
 **O1 trust-composition audit:** `CapabilityControlAuthorizer` is still only a
 trait contract. Its docs require binding Unix peer credentials to a trusted
 controller and resolving authority from trusted state, while
@@ -5432,3 +5447,34 @@ opaque `future_extension`, so byte-exact source recovery correctly fails for
 reject assertion. Focused tests passed 2/2, and hosted Core draft conformance
 `49681328938` plus Protocol compatibility `49681328964` passed. This changes
 conformance expectations only and adds no A4 legacy-wire compatibility path.
+
+### A6 OS-profile cross-domain rejection matrix (2026-12-16)
+
+Expanded each existing real shared ML-DSA-65 vector test so its valid signature
+is also checked against both sibling OzmaOS signing-domain prefixes. This adds
+the six directed rejection checks across portable-app publisher, core
+generation, and trial outcome, while keeping each profile's signed bytes and
+trust policy unchanged. Focused tests passed:
+`cargo test -p ozmad shared_ml_dsa_core_generation_a6_vector_verifies_and_is_domain_separated -- --nocapture`,
+`cargo test -p ozmad shared_ml_dsa_trial_outcome_a6_vector_verifies_and_is_domain_separated -- --nocapture`,
+and `cargo test -p ozmad ml_dsa_publisher_matches_crypto_suite_a6_vector -- --nocapture`;
+`cargo fmt --all -- --check` and `git diff --check` passed. This verifies
+cross-domain rejection only for the three OS-owned profiles. It does not supply
+the controller-capability vector, cover the other SDK domains, or close joint
+six-domain A6 acceptance.
+
+### O1 provider-grant verification prototype (2026-12-16)
+
+Added `core/ozmad/src/provider_grant.rs` as an unpublished-contract prototype.
+It mints `pg1_` bearer tokens with AWS-LC randomness, stores only
+domain-separated SHA-256 token hashes, binds them to provider-issued trusted
+claims and exact operation/object pairs, caps expiry by request deadline and
+configured lifetime, checks policy revision and revocation, and serializes
+effect Pending admission with revocation in one owner. Focused provider-grant
+tests pass 3/3 and `cargo clippy -p ozmad --lib -- -D warnings` passes.
+
+This is not production authorization: the registry is in-memory, expected
+claims must come from trusted internal code, and authenticated controller
+allowlisting/issuance transport, durable crash recovery, cached authority
+freshness, completion/reconciliation integration, and production O1
+composition remain open. No A6 signing domain is used for the bearer token.

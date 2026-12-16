@@ -524,6 +524,11 @@ mod tests {
         assert!(UnparsedPublicKey::new(&ML_DSA_65, &public_key)
             .verify(&wrong_domain_message, &signature)
             .is_err());
+        let mut publisher_domain_message = b"OZMAOS-PORTABLE-APP-MANIFEST\0v3\0".to_vec();
+        publisher_domain_message.extend_from_slice(&message[domain.len()..]);
+        assert!(UnparsedPublicKey::new(&ML_DSA_65, &public_key)
+            .verify(&publisher_domain_message, &signature)
+            .is_err());
         fs::remove_file(path).unwrap();
     }
 
