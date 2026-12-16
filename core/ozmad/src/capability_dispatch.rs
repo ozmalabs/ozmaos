@@ -234,6 +234,14 @@ enum DispatchRequestBody {
     },
     StartIntent {
         dispatch_id: String,
+        generation: u64,
+        resource_lease_id: String,
+        resource_fencing_epoch: u64,
+    },
+    LaunchIssued {
+        dispatch_id: String,
+        generation: u64,
+        resource_lease_id: String,
         resource_fencing_epoch: u64,
     },
     ProcessObserved {
@@ -300,11 +308,18 @@ pub enum FencePurpose {
     Revocation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DispatchPhase {
     Prepared,
+    LaunchIssued {
+        generation: u64,
+        resource_lease_id: String,
+        resource_fencing_epoch: u64,
+    },
     StartIntent {
+        generation: u64,
+        resource_lease_id: String,
         resource_fencing_epoch: u64,
     },
     ProcessObserved {
@@ -596,29 +611,84 @@ impl CapabilityDispatchStore {
         })
     }
 
-    /// Persist start intent before invoking any workload backend. After reopen,
-    /// a remaining `StartIntent` is ambiguous and must be inspected/fenced.
+    /// Persist launch identity before minting its volatile one-use handle.
+    pub fn record_launch_issued(
+        &mut self,
+        request_id: &str,
+        dispatch_id: &str,
+        generation: u64,
+    ) -> Result<DispatchMutationReply, DispatchStoreError> {
+        let record = self
+            .records
+            .get(dispatch_id)
+            .ok_or(DispatchStoreError::DispatchNotFound)?;
+        if generation == 0 {
+            return Err(DispatchStoreError::InvalidEvidence);
+        }
+        let resource_lease_id = record.ozma_resource_lease_id.clone();
+        let resource_fencing_epoch = record.ozma_resource_fencing_epoch;
+        let body = DispatchRequestBody::LaunchIssued {
+            dispatch_id: dispatch_id.to_owned(),
+            generation,
+            resource_lease_id: resource_lease_id.clone(),
+            resource_fencing_epoch,
+        };
+        self.mutate(request_id, dispatch_id, body, move |lifecycle, record| {
+            if lifecycle.phase != DispatchPhase::Prepared
+                || record.ozma_resource_lease_id != resource_lease_id
+                || record.ozma_resource_fencing_epoch != resource_fencing_epoch
+            {
+                return Err(DispatchStoreError::InvalidTransition);
+            }
+            lifecycle.phase = DispatchPhase::LaunchIssued {
+                generation,
+                resource_lease_id,
+                resource_fencing_epoch,
+            };
+            Ok(())
+        })
+    }
+
+    /// Persist start intent before invoking any workload backend. It consumes
+    /// the exact launch-issued generation and resource lease.
     pub fn record_start_intent(
         &mut self,
         request_id: &str,
         dispatch_id: &str,
+        generation: u64,
+        resource_lease_id: &str,
         resource_fencing_epoch: u64,
     ) -> Result<DispatchMutationReply, DispatchStoreError> {
         if resource_fencing_epoch == 0 {
             return Err(DispatchStoreError::InvalidEvidence);
         }
+        if self.recovery_required.contains(dispatch_id) {
+            return Err(DispatchStoreError::InvalidTransition);
+        }
         let body = DispatchRequestBody::StartIntent {
             dispatch_id: dispatch_id.to_owned(),
+            generation,
+            resource_lease_id: resource_lease_id.to_owned(),
             resource_fencing_epoch,
         };
-        self.mutate(request_id, dispatch_id, body, |lifecycle, _record| {
-            if lifecycle.phase != DispatchPhase::Prepared {
-                return Err(DispatchStoreError::InvalidTransition);
-            }
-            if resource_fencing_epoch != _record.ozma_resource_fencing_epoch {
+        self.mutate(request_id, dispatch_id, body, |lifecycle, record| {
+            if record.ozma_resource_lease_id != resource_lease_id
+                || record.ozma_resource_fencing_epoch != resource_fencing_epoch
+            {
                 return Err(DispatchStoreError::FenceEpochMismatch);
             }
+            if lifecycle.phase
+                != (DispatchPhase::LaunchIssued {
+                    generation,
+                    resource_lease_id: resource_lease_id.to_owned(),
+                    resource_fencing_epoch,
+                })
+            {
+                return Err(DispatchStoreError::InvalidTransition);
+            }
             lifecycle.phase = DispatchPhase::StartIntent {
+                generation,
+                resource_lease_id: resource_lease_id.to_owned(),
                 resource_fencing_epoch,
             };
             Ok(())
@@ -645,7 +715,9 @@ impl CapabilityDispatchStore {
             let resource_fencing_epoch = match lifecycle.phase {
                 DispatchPhase::StartIntent {
                     resource_fencing_epoch,
-                } => resource_fencing_epoch,
+                    generation: expected_generation,
+                    ..
+                } if expected_generation == generation => resource_fencing_epoch,
                 _ => return Err(DispatchStoreError::InvalidTransition),
             };
             lifecycle.phase = DispatchPhase::ProcessObserved {
@@ -700,6 +772,7 @@ impl CapabilityDispatchStore {
             let resource_fencing_epoch = match lifecycle.phase {
                 DispatchPhase::StartIntent {
                     resource_fencing_epoch,
+                    ..
                 }
                 | DispatchPhase::ProcessObserved {
                     resource_fencing_epoch,
@@ -728,6 +801,7 @@ impl CapabilityDispatchStore {
             let resource_fencing_epoch = match lifecycle.phase {
                 DispatchPhase::StartIntent {
                     resource_fencing_epoch,
+                    ..
                 }
                 | DispatchPhase::ProcessObserved {
                     resource_fencing_epoch,
@@ -789,8 +863,13 @@ impl CapabilityDispatchStore {
         };
         self.mutate(request_id, dispatch_id, body, |lifecycle, _record| {
             let (previous_epoch, purpose) = match lifecycle.phase {
+                DispatchPhase::LaunchIssued {
+                    resource_fencing_epoch,
+                    ..
+                } => (resource_fencing_epoch, FencePurpose::UncertainStart),
                 DispatchPhase::StartIntent {
                     resource_fencing_epoch,
+                    ..
                 }
                 | DispatchPhase::Uncertain {
                     resource_fencing_epoch,
@@ -986,7 +1065,7 @@ impl CapabilityDispatchStore {
         if matches!(
             self.lifecycles
                 .get(dispatch_id)
-                .map(|lifecycle| lifecycle.phase),
+                .map(|lifecycle| &lifecycle.phase),
             Some(DispatchPhase::Stopped { .. } | DispatchPhase::Revoked { .. })
         ) {
             self.recovery_required.remove(dispatch_id);
@@ -1096,8 +1175,13 @@ fn dispatch_mutation_digest(
 fn lifecycle_resource_epoch(phase: &DispatchPhase) -> u64 {
     match phase {
         DispatchPhase::Prepared => 0,
-        DispatchPhase::StartIntent {
+        DispatchPhase::LaunchIssued {
             resource_fencing_epoch,
+            ..
+        }
+        | DispatchPhase::StartIntent {
+            resource_fencing_epoch,
+            ..
         }
         | DispatchPhase::Uncertain {
             resource_fencing_epoch,
@@ -1260,6 +1344,7 @@ fn request_dispatch_id(request: &DispatchRequestBody) -> &str {
         DispatchRequestBody::Prepare { record } => &record.dispatch_id,
         DispatchRequestBody::Readiness { evidence } => &evidence.dispatch_id,
         DispatchRequestBody::StartIntent { dispatch_id, .. }
+        | DispatchRequestBody::LaunchIssued { dispatch_id, .. }
         | DispatchRequestBody::ProcessObserved { dispatch_id, .. }
         | DispatchRequestBody::Uncertain { dispatch_id }
         | DispatchRequestBody::StopIntent { dispatch_id }
@@ -1275,13 +1360,28 @@ fn validate_lifecycle(
     record: &CapabilityDispatchRecord,
     lifecycle: &DispatchLifecycle,
 ) -> Result<(), DispatchStoreError> {
-    let valid = match lifecycle.phase {
+    let valid = match &lifecycle.phase {
         DispatchPhase::Prepared => lifecycle.revision == 0 && lifecycle.readiness.is_none(),
-        DispatchPhase::StartIntent {
+        DispatchPhase::LaunchIssued {
+            generation,
+            resource_lease_id,
             resource_fencing_epoch,
         } => {
             lifecycle.revision > 0
-                && resource_fencing_epoch == record.ozma_resource_fencing_epoch
+                && *generation > 0
+                && resource_lease_id == &record.ozma_resource_lease_id
+                && *resource_fencing_epoch == record.ozma_resource_fencing_epoch
+                && lifecycle.readiness.is_none()
+        }
+        DispatchPhase::StartIntent {
+            generation,
+            resource_lease_id,
+            resource_fencing_epoch,
+        } => {
+            lifecycle.revision > 0
+                && *generation > 0
+                && resource_lease_id == &record.ozma_resource_lease_id
+                && *resource_fencing_epoch == record.ozma_resource_fencing_epoch
                 && lifecycle.readiness.is_none()
         }
         DispatchPhase::ProcessObserved {
@@ -1290,13 +1390,13 @@ fn validate_lifecycle(
             generation,
         } => {
             lifecycle.revision > 0
-                && resource_fencing_epoch == record.ozma_resource_fencing_epoch
-                && desired_revision > 0
-                && generation > 0
+                && *resource_fencing_epoch == record.ozma_resource_fencing_epoch
+                && *desired_revision > 0
+                && *generation > 0
                 && lifecycle
                     .readiness
                     .as_ref()
-                    .is_none_or(|e| readiness_matches(record, e, desired_revision, generation))
+                    .is_none_or(|e| readiness_matches(record, e, *desired_revision, *generation))
         }
         DispatchPhase::Uncertain {
             resource_fencing_epoch,
@@ -1309,7 +1409,7 @@ fn validate_lifecycle(
         } => {
             lifecycle.revision > 0
                 && lifecycle.readiness.is_none()
-                && resource_fencing_epoch >= record.ozma_resource_fencing_epoch
+                && *resource_fencing_epoch >= record.ozma_resource_fencing_epoch
         }
         DispatchPhase::FenceIntent {
             previous_epoch,
@@ -1323,14 +1423,14 @@ fn validate_lifecycle(
         } => {
             lifecycle.revision > 0
                 && lifecycle.readiness.is_none()
-                && previous_epoch >= record.ozma_resource_fencing_epoch
-                && required_epoch > previous_epoch
-                && required_epoch > 0
+                && *previous_epoch >= record.ozma_resource_fencing_epoch
+                && *required_epoch > *previous_epoch
+                && *required_epoch > 0
         }
         DispatchPhase::Stopped { accepted_epoch } | DispatchPhase::Revoked { accepted_epoch } => {
             lifecycle.revision > 0
                 && lifecycle.readiness.is_none()
-                && accepted_epoch > record.ozma_resource_fencing_epoch
+                && *accepted_epoch > record.ozma_resource_fencing_epoch
         }
     };
     if valid {
@@ -1511,6 +1611,12 @@ mod tests {
         store
     }
 
+    fn issue_for_test(store: &mut CapabilityDispatchStore, dispatch_id: &str, generation: u64) {
+        store
+            .record_launch_issued(&format!("launch-{generation}"), dispatch_id, generation)
+            .unwrap();
+    }
+
     #[test]
     fn recovery_entries_are_ordered_and_mark_reopened_nonterminal_state() {
         let dir = fixture_dir();
@@ -1530,8 +1636,9 @@ mod tests {
         earlier.ozma_resource_lease_id = "resource-lease-a".into();
         earlier.sdk_leases[0].lease_id = "sdk-lease-a".into();
         store.prepare("prepare-a", earlier).unwrap();
+        issue_for_test(&mut store, "dispatch-a", 7);
         store
-            .record_start_intent("start-a", "dispatch-a", 12)
+            .record_start_intent("start-a", "dispatch-a", 7, "resource-lease-a", 12)
             .unwrap();
         drop(store);
 
@@ -1770,13 +1877,14 @@ mod tests {
             store.record_readiness("ready-too-early", ready_evidence(ReadinessOutcome::Ready)),
             Err(DispatchStoreError::InvalidTransition)
         ));
+        issue_for_test(&mut store, "dispatch-1", 7);
         assert!(matches!(
-            store.record_start_intent("start-wrong-epoch", "dispatch-1", 11),
+            store.record_start_intent("start-wrong-epoch", "dispatch-1", 7, "resource-lease-9", 11),
             Err(DispatchStoreError::FenceEpochMismatch)
         ));
 
         store
-            .record_start_intent("start-1", "dispatch-1", 12)
+            .record_start_intent("start-1", "dispatch-1", 7, "resource-lease-9", 12)
             .unwrap();
         assert!(!store.recovery_required("dispatch-1"));
         store
@@ -1823,8 +1931,9 @@ mod tests {
         let dir = fixture_dir();
         let path = dir.join("dispatch.json");
         let mut store = prepared_store(&path);
+        issue_for_test(&mut store, "dispatch-1", 7);
         store
-            .record_start_intent("start-1", "dispatch-1", 12)
+            .record_start_intent("start-1", "dispatch-1", 7, "resource-lease-9", 12)
             .unwrap();
         drop(store);
 
@@ -1873,23 +1982,75 @@ mod tests {
     }
 
     #[test]
+    fn launch_issued_crash_reopens_fail_closed_and_requires_fence() {
+        let dir = fixture_dir();
+        let path = dir.join("dispatch.json");
+        let mut store = prepared_store(&path);
+        store
+            .record_launch_issued("launch-7", "dispatch-1", 7)
+            .unwrap();
+        assert!(matches!(
+            store.record_start_intent(
+                "start-wrong-generation",
+                "dispatch-1",
+                8,
+                "resource-lease-9",
+                12
+            ),
+            Err(DispatchStoreError::InvalidTransition)
+        ));
+        drop(store);
+
+        let mut reopened = CapabilityDispatchStore::open(&path).unwrap();
+        assert!(reopened.recovery_required("dispatch-1"));
+        assert!(matches!(
+            reopened.lifecycle("dispatch-1").unwrap().phase,
+            DispatchPhase::LaunchIssued {
+                generation: 7,
+                resource_fencing_epoch: 12,
+                ..
+            }
+        ));
+        assert!(matches!(
+            reopened.record_start_intent("start-retry", "dispatch-1", 7, "resource-lease-9", 12),
+            Err(DispatchStoreError::InvalidTransition)
+        ));
+        assert!(matches!(
+            reopened.record_process_observed("observe-stale", "dispatch-1", 3, 7),
+            Err(DispatchStoreError::InvalidTransition)
+        ));
+        reopened
+            .record_fence_intent("fence-intent", "dispatch-1", 13)
+            .unwrap();
+        assert!(matches!(
+            reopened.lifecycle("dispatch-1").unwrap().phase,
+            DispatchPhase::FenceIntent {
+                purpose: FencePurpose::UncertainStart,
+                ..
+            }
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn mutation_exact_replay_survives_later_phase_and_changed_body_conflicts() {
         let dir = fixture_dir();
         let path = dir.join("dispatch.json");
         let mut store = prepared_store(&path);
+        issue_for_test(&mut store, "dispatch-1", 7);
         let first = store
-            .record_start_intent("start-1", "dispatch-1", 12)
+            .record_start_intent("start-1", "dispatch-1", 7, "resource-lease-9", 12)
             .unwrap();
         store
             .record_process_observed("observe-1", "dispatch-1", 3, 7)
             .unwrap();
         let replay = store
-            .record_start_intent("start-1", "dispatch-1", 12)
+            .record_start_intent("start-1", "dispatch-1", 7, "resource-lease-9", 12)
             .unwrap();
         assert!(replay.replayed);
         assert_eq!(replay.lifecycle_revision, first.lifecycle_revision);
         assert!(matches!(
-            store.record_start_intent("start-1", "dispatch-1", 5),
+            store.record_start_intent("start-1", "dispatch-1", 7, "resource-lease-9", 5),
             Err(DispatchStoreError::RequestIdReuse)
         ));
         drop(store);

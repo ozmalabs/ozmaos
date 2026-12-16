@@ -251,29 +251,35 @@ impl CapabilityWorkerControl {
         })
     }
 
-    /// Mint the one-use launch secret only for a prepared dispatch and bind it
-    /// to the dispatch journal's separate SDK and Ozma lease identities.
+    /// Journal the exact launch generation and resource lease before minting
+    /// the volatile one-use secret. A journaled but unconsumed intent is not
+    /// retried after reopen; it enters the existing recovery/fence path.
     /// Call only after the O1 authorizer has approved the caller and effect.
     pub fn issue_launch_secret(
-        &self,
+        &mut self,
         registry: &mut CapabilityLaunchRegistry,
         dispatch_id: &str,
         generation: u64,
     ) -> Result<LaunchSecret, CapabilityLaunchError> {
-        let record = self
-            .dispatches
-            .get(dispatch_id)
-            .ok_or(CapabilityLaunchError::InvalidBinding)?;
-        if generation == 0
+        if self.dispatches.get(dispatch_id).is_none()
+            || generation == 0
             || !matches!(
                 self.dispatches
                     .lifecycle(dispatch_id)
-                    .map(|value| value.phase),
+                    .map(|value| value.phase.clone()),
                 Some(DispatchPhase::Prepared)
             )
         {
             return Err(CapabilityLaunchError::InvalidBinding);
         }
+        let request_id = format!("launch-{generation}");
+        self.dispatches
+            .record_launch_issued(&request_id, dispatch_id, generation)
+            .map_err(|_| CapabilityLaunchError::InvalidBinding)?;
+        let record = self
+            .dispatches
+            .get(dispatch_id)
+            .ok_or(CapabilityLaunchError::InvalidBinding)?;
         registry.mint(CapabilityLaunchBinding {
             dispatch_id: record.dispatch_id.clone(),
             generation,
@@ -356,13 +362,22 @@ impl CapabilityWorkerControl {
         }
         validate_request_id(&request.request_id)?;
         let replayed_observation = match lifecycle.phase {
-            DispatchPhase::Prepared => {
+            DispatchPhase::LaunchIssued {
+                generation,
+                resource_lease_id,
+                resource_fencing_epoch,
+            } if generation == request.generation
+                && resource_lease_id == record.ozma_resource_lease_id
+                && resource_fencing_epoch == record.ozma_resource_fencing_epoch =>
+            {
                 if request.launch_secret.is_none() {
                     return Err(CapabilityWorkerControlError::InvalidIntent);
                 }
                 self.dispatches.record_start_intent(
                     &request.request_id,
                     &request.dispatch_id,
+                    generation,
+                    &resource_lease_id,
                     record.ozma_resource_fencing_epoch,
                 )?;
                 false
@@ -510,7 +525,7 @@ impl CapabilityWorkerControl {
             let intent_may_have_reached_backend = matches!(
                 self.dispatches
                     .lifecycle(&dispatch_id)
-                    .map(|value| value.phase),
+                    .map(|value| value.phase.clone()),
                 Some(DispatchPhase::StartIntent { .. } | DispatchPhase::Uncertain { .. })
             );
             if intent_may_have_reached_backend {
@@ -590,7 +605,7 @@ impl CapabilityWorkerControl {
         if matches!(
             self.dispatches
                 .lifecycle(dispatch_id)
-                .map(|value| value.phase),
+                .map(|value| value.phase.clone()),
             Some(DispatchPhase::Stopped { .. } | DispatchPhase::Revoked { .. })
         ) {
             revoke_worker_authority(&mut launch_registry, dispatch_id)?;
@@ -599,7 +614,7 @@ impl CapabilityWorkerControl {
         let lifecycle_phase = self
             .dispatches
             .lifecycle(dispatch_id)
-            .map(|lifecycle| lifecycle.phase)
+            .map(|lifecycle| lifecycle.phase.clone())
             .ok_or(CapabilityWorkerControlError::UnknownDispatch)?;
         let resuming_stop = matches!(
             lifecycle_phase,
@@ -700,7 +715,7 @@ impl CapabilityWorkerControl {
         if matches!(
             self.dispatches
                 .lifecycle(dispatch_id)
-                .map(|value| value.phase),
+                .map(|value| value.phase.clone()),
             Some(DispatchPhase::Revoked { .. })
         ) {
             revoke_worker_authority(&mut launch_registry, dispatch_id)?;
@@ -744,7 +759,7 @@ impl CapabilityWorkerControl {
         let phase = self
             .dispatches
             .lifecycle(dispatch_id)
-            .map(|lifecycle| lifecycle.phase)
+            .map(|lifecycle| lifecycle.phase.clone())
             .ok_or(CapabilityWorkerControlError::UnknownDispatch)?;
         let ack = match phase {
             DispatchPhase::Fenced { accepted_epoch, .. } => Some(FenceAcknowledgement {
@@ -829,7 +844,7 @@ impl CapabilityWorkerControl {
         let phase = self
             .dispatches
             .lifecycle(dispatch_id)
-            .map(|lifecycle| lifecycle.phase)
+            .map(|lifecycle| lifecycle.phase.clone())
             .ok_or(CapabilityWorkerControlError::UnknownDispatch)?;
         let ack = match phase {
             DispatchPhase::Fenced { accepted_epoch, .. } => Some(FenceAcknowledgement {
@@ -1039,7 +1054,10 @@ mod tests {
         let mut store = CapabilityDispatchStore::open(&path).unwrap();
         store.prepare("prepare-1", record()).unwrap();
         store
-            .record_start_intent("start-1", "dispatch-1", 1)
+            .record_launch_issued("launch-1", "dispatch-1", 1)
+            .unwrap();
+        store
+            .record_start_intent("start-1", "dispatch-1", 1, "resource-lease-1", 1)
             .unwrap();
         drop(store);
 
