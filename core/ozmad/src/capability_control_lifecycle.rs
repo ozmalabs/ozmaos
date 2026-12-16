@@ -300,6 +300,18 @@ impl<B: LocalLeaseBackend> CapabilityLifecycleHandler<'_, '_, B> {
         } else {
             None
         };
+        if launch_secret.is_some() {
+            let workload_id = WorkloadId::parse(observation.ozma_workload_id.clone())
+                .map_err(|_| BrokerFault::BackendUnavailable)?;
+            self.backend
+                .bind_adoption_context(
+                    &workload_id,
+                    &authorized.dispatch_id,
+                    authorized.generation,
+                    observation.ozma_resource_fencing_epoch,
+                )
+                .map_err(|_| BrokerFault::BackendUnavailable)?;
+        }
         let authority = VerifiedWorkloadAuthority {
             credential: &authorized.credential,
             trusted: &authorized.trusted,

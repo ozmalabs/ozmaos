@@ -451,10 +451,15 @@ cgroup membership are checked again after `pidfd_open` to close the PID-reuse
 race. Exact artifact bytes and workload UID/GID are also checked.
 
 This is only the process identity and hold seam. It does not restore a
-`CapabilityWorkerSession`, authenticate worker reconnect, compare the current
-resource lease/fencing epoch from a production trusted resolver, or create a
-durable adoption receipt. A held process remains `recovery_required`; O1
-effects remain denied. The existing reconnect issuer cannot currently derive
-a distinct reconnect credential from trusted persisted state, so no candidate
-is promoted to an active worker. The P2 adoption gate and actual Ozmad process
-restart fixture remain open. Journal format 1 has no compatibility path.
+`CapabilityWorkerSession`, authenticate worker reconnect, or create a durable
+adoption receipt. The development O1 Start path now passes trusted dispatch
+ID, authorized generation and current Ozmad resource fencing epoch into the
+native backend before launch. Production O1 owner composition is not installed.
+A held process remains `recovery_required`; O1 effects remain denied. The
+launch registry still has no distinct reconnect credential derived from
+trusted persisted state, so no candidate becomes an active worker. The P2
+adoption gate and actual Ozmad process restart fixture remain open. Focused
+checks passed: native process 21/21, cgroup-v2 5/5 and warnings-denied Clippy.
+The restart selector uses a live Linux child and pidfd against a synthetic
+cgroup-v2 filesystem fixture; it does not claim kernel cgroup containment.
+Journal format 1 has no compatibility path.

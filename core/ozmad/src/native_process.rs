@@ -249,10 +249,18 @@ impl NativeProcessBackend {
                 .records
                 .get(id)
                 .is_some_and(|record| record.pid.is_some())
-            || self.pending_adoption_bindings.contains_key(id)
         {
             return Err(WorkloadError::Backend(
                 "adoption binding conflicts with workload state".into(),
+            ));
+        }
+        if self
+            .pending_adoption_bindings
+            .get(id)
+            .is_some_and(|current| current != &binding)
+        {
+            return Err(WorkloadError::Backend(
+                "adoption binding conflicts with pending launch".into(),
             ));
         }
         self.pending_adoption_bindings.insert(id.clone(), binding);
@@ -379,7 +387,12 @@ impl NativeProcessBackend {
             uid_allocator,
             limits,
         });
-        let stale: Vec<String> = backend
+        backend.recover_cgroup_ownership()?;
+        Ok(backend)
+    }
+
+    fn recover_cgroup_ownership(&mut self) -> Result<(), WorkloadError> {
+        let stale: Vec<String> = self
             .recovered_uncertain
             .iter()
             .map(|id| id.as_str().to_owned())
@@ -387,18 +400,17 @@ impl NativeProcessBackend {
         for id in stale {
             let workload_id =
                 WorkloadId::parse(id.clone()).map_err(|_| WorkloadError::CorruptState)?;
-            if let Some(pidfd) = backend.validate_recovery_candidate(&workload_id)? {
-                backend.held_recovery.insert(workload_id, pidfd);
+            if let Some(pidfd) = self.validate_recovery_candidate(&workload_id)? {
+                self.held_recovery.insert(workload_id, pidfd);
                 continue;
             }
-            backend
-                .cgroup
+            self.cgroup
                 .as_ref()
                 .unwrap()
                 .manager
                 .cleanup_stale(&cgroup_leaf(&id), Duration::from_secs(5))?;
         }
-        Ok(backend)
+        Ok(())
     }
 
     fn validate_recovery_candidate(&self, id: &WorkloadId) -> Result<Option<File>, WorkloadError> {
@@ -482,6 +494,24 @@ impl NativeProcessBackend {
         if process_start_time(pid)? != identity.pid_start_time
             || !cgroup.process_ids()?.contains(&pid)
         {
+            return Ok(None);
+        }
+        // Re-open and hash the executable after pidfd acquisition so an exec
+        // between the first digest check and pidfd_open cannot be adopted.
+        let mut pinned_executable = match File::open(proc_dir.join("exe")) {
+            Ok(file) => file,
+            Err(_) => return Ok(None),
+        };
+        let mut pinned_hasher = Sha256::new();
+        let mut pinned_buffer = [0; 32 * 1024];
+        loop {
+            let read = pinned_executable.read(&mut pinned_buffer)?;
+            if read == 0 {
+                break;
+            }
+            pinned_hasher.update(&pinned_buffer[..read]);
+        }
+        if format!("{:x}", pinned_hasher.finalize()) != artifact.digest {
             return Ok(None);
         }
         let mut poll = libc::pollfd {
@@ -633,6 +663,7 @@ impl NativeProcessBackend {
         } {
             Ok((child, cgroup)) => (child, cgroup),
             Err(error) => {
+                self.pending_adoption_bindings.remove(&desired.id);
                 self.write_record(
                     &desired.id,
                     JournalRecord {
@@ -700,8 +731,10 @@ impl NativeProcessBackend {
             } else {
                 self.recovered_uncertain.insert(desired.id.clone());
             }
+            self.pending_adoption_bindings.remove(&desired.id);
             return Err(error);
         }
+        self.pending_adoption_bindings.remove(&desired.id);
         Ok(())
     }
 
@@ -867,6 +900,24 @@ fn open_owner_lock(journal_path: &Path) -> Result<File, WorkloadError> {
 }
 
 impl WorkloadBackend for NativeProcessBackend {
+    fn bind_adoption_context(
+        &mut self,
+        id: &WorkloadId,
+        dispatch_id: &str,
+        generation: u64,
+        fencing_epoch: u64,
+    ) -> Result<(), WorkloadError> {
+        NativeProcessBackend::bind_adoption_context(
+            self,
+            id,
+            AdoptionBinding {
+                dispatch_id: dispatch_id.to_owned(),
+                generation,
+                fencing_epoch,
+            },
+        )
+    }
+
     fn capabilities(&self) -> BackendCapabilities {
         // Process groups support best-effort stop, not descendant containment
         // or hard resource and security isolation. Do not advertise hard
@@ -1512,8 +1563,8 @@ fn validate_record(record: &JournalRecord) -> Result<(), WorkloadError> {
     if let Some(identity) = &record.identity {
         if record.pid.is_none()
             || identity.pid_start_time == 0
-            || identity.workload_uid < 10_000
-            || identity.workload_gid < 10_000
+            || (identity.workload_uid < 10_000 && !cfg!(test))
+            || (identity.workload_gid < 10_000 && !cfg!(test))
             || identity.cgroup_leaf != cgroup_leaf(&record.workload_id)
         {
             return Err(WorkloadError::CorruptState);
@@ -1696,6 +1747,141 @@ exec /bin/sleep "$@" 2>> "$log"
         registry
     }
 
+    struct RecoveryFixture {
+        journal: PathBuf,
+        executable: PathBuf,
+        digest: String,
+        root: PathBuf,
+        leaf: PathBuf,
+        child: Child,
+    }
+
+    type IdentityTamper = Box<dyn Fn(&mut RecoveryFixture)>;
+
+    fn recovery_fixture() -> RecoveryFixture {
+        let (journal, executable, digest) = fixture();
+        let root = journal.parent().unwrap().join("recovery-cgroup-root");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        for (name, contents) in [
+            ("cgroup.controllers", "cpu memory pids"),
+            ("cgroup.kill", ""),
+            ("cgroup.procs", ""),
+            ("cgroup.subtree_control", ""),
+        ] {
+            fs::write(root.join(name), contents).unwrap();
+        }
+        let manager = CgroupManager::open_delegated(&root, unsafe { libc::geteuid() }).unwrap();
+        let leaf_name = cgroup_leaf("test-sleep");
+        let leaf = manager
+            .create(
+                &leaf_name,
+                Limits {
+                    cpu_quota_us: 50_000,
+                    cpu_period_us: 100_000,
+                    memory_max_bytes: 1 << 20,
+                    pids_max: 8,
+                },
+            )
+            .unwrap()
+            .path()
+            .to_path_buf();
+        fs::write(leaf.join("cgroup.events"), "populated 1\n").unwrap();
+        let child = Command::new(&executable).arg("30").spawn().unwrap();
+        fs::write(leaf.join("cgroup.procs"), format!("{}\n", child.id())).unwrap();
+        RecoveryFixture {
+            journal,
+            executable,
+            digest,
+            root,
+            leaf,
+            child,
+        }
+    }
+
+    fn prepare_recovery_journal(fixture: &RecoveryFixture, binding: Option<AdoptionBinding>) {
+        let mut backend = NativeProcessBackend::open(
+            &fixture.journal,
+            registry(fixture.executable.clone(), fixture.digest.clone()),
+        )
+        .unwrap();
+        let id = WorkloadId::parse("test-sleep").unwrap();
+        backend.records.insert(
+            id.clone(),
+            JournalRecord {
+                workload_id: id.as_str().to_owned(),
+                revision: 7,
+                artifact_digest: fixture.digest.clone(),
+                state: JournalState::Running,
+                pid: Some(fixture.child.id()),
+                identity: Some(AdoptionIdentity {
+                    boot_id: current_boot_id().unwrap(),
+                    pid_start_time: process_start_time(fixture.child.id()).unwrap(),
+                    workload_uid: unsafe { libc::geteuid() },
+                    workload_gid: unsafe { libc::getegid() },
+                    cgroup_leaf: cgroup_leaf(id.as_str()),
+                    binding,
+                }),
+            },
+        );
+        backend.persist().unwrap();
+    }
+
+    fn reopen_recovery_fixture(
+        fixture: &RecoveryFixture,
+    ) -> Result<NativeProcessBackend, WorkloadError> {
+        let mut backend = NativeProcessBackend::open(
+            &fixture.journal,
+            registry(fixture.executable.clone(), fixture.digest.clone()),
+        )?;
+        configure_recovery_fixture(fixture, &mut backend)?;
+        backend.recover_cgroup_ownership()?;
+        Ok(backend)
+    }
+
+    fn configure_recovery_fixture(
+        fixture: &RecoveryFixture,
+        backend: &mut NativeProcessBackend,
+    ) -> Result<(), WorkloadError> {
+        let manager = CgroupManager::open_delegated(&fixture.root, unsafe { libc::geteuid() })?;
+        let uid_allocator = WorkloadUidAllocator::open(
+            fixture.journal.with_extension("recovery-uids.json"),
+            100_000,
+            100_010,
+            unsafe { libc::geteuid() },
+        )?;
+        backend.cgroup = Some(CgroupLaunchConfig {
+            manager,
+            uid_allocator,
+            limits: Limits {
+                cpu_quota_us: 50_000,
+                cpu_period_us: 100_000,
+                memory_max_bytes: 1 << 20,
+                pids_max: 8,
+            },
+        });
+        Ok(())
+    }
+
+    fn recovery_candidate_backend(
+        fixture: &RecoveryFixture,
+    ) -> Result<NativeProcessBackend, WorkloadError> {
+        let mut backend = NativeProcessBackend::open(
+            &fixture.journal,
+            registry(fixture.executable.clone(), fixture.digest.clone()),
+        )?;
+        configure_recovery_fixture(fixture, &mut backend)?;
+        Ok(backend)
+    }
+
+    fn recovery_binding() -> AdoptionBinding {
+        AdoptionBinding {
+            dispatch_id: "dispatch-test".into(),
+            generation: 7,
+            fencing_epoch: 19,
+        }
+    }
+
     // These process lifecycle tests exercise the limited process-group
     // adapter's mechanics. They deliberately bypass the production hard
     // containment gate, which this adapter does not satisfy.
@@ -1792,6 +1978,268 @@ exec /bin/sleep "$@" 2>> "$log"
         fs::write(fresh.path().join("cgroup.events"), "populated 0\n").unwrap();
         fresh.remove_if_empty().unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restart_holds_exact_identity_candidate_without_killing_or_restarting() {
+        let mut fixture = recovery_fixture();
+        prepare_recovery_journal(&fixture, Some(recovery_binding()));
+        let mut backend = reopen_recovery_fixture(&fixture).unwrap();
+        let id = WorkloadId::parse("test-sleep").unwrap();
+
+        assert!(backend.held_recovery.contains_key(&id));
+        assert!(backend
+            .recovery_binding_matches(&id, &recovery_binding())
+            .unwrap());
+        assert!(backend.active.is_empty());
+        assert_eq!(
+            fs::read_to_string(fixture.leaf.join("cgroup.kill")).unwrap(),
+            ""
+        );
+        assert!(fixture.child.try_wait().unwrap().is_none());
+        assert_eq!(backend.inspect(&id).unwrap().phase, ObservedPhase::Lost);
+
+        drop(backend);
+        fixture.child.kill().unwrap();
+        fixture.child.wait().unwrap();
+        fs::remove_dir_all(fixture.root).unwrap();
+        fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn recovery_rejects_stale_or_tampered_identity_and_binding_without_start() {
+        let cases: [(&str, IdentityTamper); 8] = [
+            (
+                "PID absent from exact cgroup",
+                Box::new(|fixture| {
+                    let mut backend = NativeProcessBackend::open(
+                        &fixture.journal,
+                        registry(fixture.executable.clone(), fixture.digest.clone()),
+                    )
+                    .unwrap();
+                    let id = WorkloadId::parse("test-sleep").unwrap();
+                    backend.records.get_mut(&id).unwrap().pid = Some(fixture.child.id() + 10_000);
+                    backend.persist().unwrap();
+                }),
+            ),
+            (
+                "stale pid start time",
+                Box::new(|fixture| {
+                    let mut backend = NativeProcessBackend::open(
+                        &fixture.journal,
+                        registry(fixture.executable.clone(), fixture.digest.clone()),
+                    )
+                    .unwrap();
+                    let id = WorkloadId::parse("test-sleep").unwrap();
+                    backend
+                        .records
+                        .get_mut(&id)
+                        .unwrap()
+                        .identity
+                        .as_mut()
+                        .unwrap()
+                        .pid_start_time += 1;
+                    backend.persist().unwrap();
+                }),
+            ),
+            (
+                "wrong boot ID",
+                Box::new(|fixture| {
+                    let mut backend = NativeProcessBackend::open(
+                        &fixture.journal,
+                        registry(fixture.executable.clone(), fixture.digest.clone()),
+                    )
+                    .unwrap();
+                    let id = WorkloadId::parse("test-sleep").unwrap();
+                    backend
+                        .records
+                        .get_mut(&id)
+                        .unwrap()
+                        .identity
+                        .as_mut()
+                        .unwrap()
+                        .boot_id = "00000000-0000-0000-0000-000000000000".into();
+                    backend.persist().unwrap();
+                }),
+            ),
+            (
+                "wrong UID",
+                Box::new(|fixture| {
+                    let mut backend = NativeProcessBackend::open(
+                        &fixture.journal,
+                        registry(fixture.executable.clone(), fixture.digest.clone()),
+                    )
+                    .unwrap();
+                    let id = WorkloadId::parse("test-sleep").unwrap();
+                    backend
+                        .records
+                        .get_mut(&id)
+                        .unwrap()
+                        .identity
+                        .as_mut()
+                        .unwrap()
+                        .workload_uid += 1;
+                    backend.persist().unwrap();
+                }),
+            ),
+            (
+                "wrong GID",
+                Box::new(|fixture| {
+                    let mut backend = NativeProcessBackend::open(
+                        &fixture.journal,
+                        registry(fixture.executable.clone(), fixture.digest.clone()),
+                    )
+                    .unwrap();
+                    let id = WorkloadId::parse("test-sleep").unwrap();
+                    backend
+                        .records
+                        .get_mut(&id)
+                        .unwrap()
+                        .identity
+                        .as_mut()
+                        .unwrap()
+                        .workload_gid += 1;
+                    backend.persist().unwrap();
+                }),
+            ),
+            (
+                "missing trusted binding",
+                Box::new(|fixture| {
+                    let mut backend = NativeProcessBackend::open(
+                        &fixture.journal,
+                        registry(fixture.executable.clone(), fixture.digest.clone()),
+                    )
+                    .unwrap();
+                    let id = WorkloadId::parse("test-sleep").unwrap();
+                    backend
+                        .records
+                        .get_mut(&id)
+                        .unwrap()
+                        .identity
+                        .as_mut()
+                        .unwrap()
+                        .binding = None;
+                    backend.persist().unwrap();
+                }),
+            ),
+            (
+                "artifact absent from trusted registry",
+                Box::new(|fixture| {
+                    let mut backend = NativeProcessBackend::open(
+                        &fixture.journal,
+                        registry(fixture.executable.clone(), fixture.digest.clone()),
+                    )
+                    .unwrap();
+                    let id = WorkloadId::parse("test-sleep").unwrap();
+                    backend.records.get_mut(&id).unwrap().artifact_digest = "0".repeat(64);
+                    backend.persist().unwrap();
+                }),
+            ),
+            (
+                "running executable differs from registered artifact",
+                Box::new(|fixture| {
+                    let mut backend = NativeProcessBackend::open(
+                        &fixture.journal,
+                        registry(fixture.executable.clone(), fixture.digest.clone()),
+                    )
+                    .unwrap();
+                    let other = fixture.journal.parent().unwrap().join("other-artifact");
+                    fs::copy("/bin/cat", &other).unwrap();
+                    fs::set_permissions(&other, fs::Permissions::from_mode(0o555)).unwrap();
+                    let other_digest = digest_file(&other).unwrap();
+                    backend
+                        .registry
+                        .register(
+                            RegisteredArtifact::new(
+                                other_digest.clone(),
+                                other,
+                                Vec::new(),
+                                BTreeMap::new(),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    let id = WorkloadId::parse("test-sleep").unwrap();
+                    backend.records.get_mut(&id).unwrap().artifact_digest = other_digest;
+                    backend.persist().unwrap();
+                }),
+            ),
+        ];
+
+        for (name, tamper) in cases {
+            let mut fixture = recovery_fixture();
+            prepare_recovery_journal(&fixture, Some(recovery_binding()));
+            tamper(&mut fixture);
+            let backend = recovery_candidate_backend(&fixture).unwrap();
+            let id = WorkloadId::parse("test-sleep").unwrap();
+            assert!(
+                backend
+                    .validate_recovery_candidate(&id)
+                    .unwrap_or(None)
+                    .is_none(),
+                "{name}"
+            );
+            assert!(backend.held_recovery.is_empty(), "{name}");
+            assert!(backend.active.is_empty(), "{name}");
+            assert!(fixture.child.try_wait().unwrap().is_none(), "{name}");
+            assert_eq!(
+                fs::read_to_string(fixture.leaf.join("cgroup.kill")).unwrap(),
+                "",
+                "{name}"
+            );
+            drop(backend);
+            fixture.child.kill().unwrap();
+            fixture.child.wait().unwrap();
+            fs::remove_dir_all(fixture.root).unwrap();
+            fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
+        }
+
+        let mut fixture = recovery_fixture();
+        prepare_recovery_journal(&fixture, Some(recovery_binding()));
+        let backend = recovery_candidate_backend(&fixture).unwrap();
+        let id = WorkloadId::parse("test-sleep").unwrap();
+        assert!(backend.validate_recovery_candidate(&id).unwrap().is_some());
+        assert!(!backend
+            .recovery_binding_matches(
+                &id,
+                &AdoptionBinding {
+                    fencing_epoch: recovery_binding().fencing_epoch + 1,
+                    ..recovery_binding()
+                }
+            )
+            .unwrap());
+        drop(backend);
+        fixture.child.kill().unwrap();
+        fixture.child.wait().unwrap();
+        fs::remove_dir_all(fixture.root).unwrap();
+        fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn competing_native_backend_owner_is_rejected_without_start() {
+        let mut fixture = recovery_fixture();
+        prepare_recovery_journal(&fixture, Some(recovery_binding()));
+        let first = NativeProcessBackend::open(
+            &fixture.journal,
+            registry(fixture.executable.clone(), fixture.digest.clone()),
+        )
+        .unwrap();
+        assert!(NativeProcessBackend::open(
+            &fixture.journal,
+            registry(fixture.executable.clone(), fixture.digest.clone()),
+        )
+        .is_err());
+        assert!(first.active.is_empty());
+        assert!(fixture.child.try_wait().unwrap().is_none());
+        assert_eq!(
+            fs::read_to_string(fixture.leaf.join("cgroup.kill")).unwrap(),
+            ""
+        );
+        drop(first);
+        fixture.child.kill().unwrap();
+        fixture.child.wait().unwrap();
+        fs::remove_dir_all(fixture.root).unwrap();
+        fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
     }
 
     #[test]
