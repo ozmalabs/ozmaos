@@ -5566,3 +5566,17 @@ non-capabilities operation. A mismatched controller is denied before replay,
 observation, start, stop, or revoke; Prepare may create a record only when the
 trusted prepare intent binds the same controller ID. The P2 lifecycle fixture
 still passes through this guard.
+
+**O1 transport forwarding loop (2026-12-16):** Added
+`BrokerListener::run_capability_control_forwarded`. It accepts O1 connections,
+captures kernel credentials, performs bounded framing, and submits requests to
+the `CapabilityControlRequestSender`; it has no authorizer or effect handler.
+The intended caller is a transport thread paired with polling of
+`CapabilityControlRequestOwner` on the existing runtime owner thread. The
+runtime listener does not yet start this socket or poll the queue, and
+`RuntimeHandler` still needs an O1 operation surface over its internal admitted
+workload service and backend. Formatting and compile/test evidence are
+recorded: `cargo fmt --all -- --check`, `git diff --check`,
+`cargo check -p ozmad --features qemu-smoke`, and
+`cargo test -p ozmad broker_listener::tests` (10 passed). These verify the
+transport code and listener invariants, not production O1 composition.

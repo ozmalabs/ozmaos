@@ -148,6 +148,35 @@ impl BrokerListener {
         Ok(())
     }
 
+    /// Transport-only O1 listener. It captures kernel peer credentials and
+    /// forwards a complete request to the runtime-owner queue; no authorization
+    /// or lifecycle handler runs on this listener thread. The owner must poll
+    /// the matching `CapabilityControlRequestOwner` in its existing serialized
+    /// runtime loop.
+    pub fn run_capability_control_forwarded(
+        &self,
+        shutdown: &AtomicBool,
+        forwarder: &crate::capability_control_protocol::CapabilityControlRequestSender,
+    ) -> io::Result<()> {
+        while !shutdown.load(Ordering::Acquire) {
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = crate::capability_control_protocol::serve_one_forwarded_with_timeout(
+                        &mut stream,
+                        self.client_timeout,
+                        forwarder,
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// Serve persistent worker channels with a hard bound on active tasks.
     /// This is separate from both broker-v1 and the O1 controller-control
     /// listener. The caller supplies the launch registry shared with revoke,
