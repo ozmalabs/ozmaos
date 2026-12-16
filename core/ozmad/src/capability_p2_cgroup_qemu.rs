@@ -279,11 +279,14 @@ struct NativeLeaseAdapter {
     backend: Arc<Mutex<crate::native_process::NativeProcessBackend>>,
     workload_id: WorkloadId,
     artifact_digest: String,
+    workload_backend_kind: BackendKind,
     lease_id: Option<String>,
     starts: u32,
     fences: u32,
+    launch_deliveries: u32,
     owners: BTreeSet<String>,
     max_owners: usize,
+    allow_uncontained_development: bool,
 }
 
 impl LocalLeaseBackend for NativeLeaseAdapter {
@@ -307,6 +310,9 @@ impl LocalLeaseBackend for NativeLeaseAdapter {
             .map_err(|_| "backend lock poisoned")?
             .prepare_launch(id, secret)
             .map_err(|error| error.to_string())
+            .map(|()| {
+                self.launch_deliveries = self.launch_deliveries.saturating_add(1);
+            })
     }
 
     fn cancel_launch(&mut self, id: &WorkloadId) -> Result<(), String> {
@@ -315,6 +321,27 @@ impl LocalLeaseBackend for NativeLeaseAdapter {
             .map_err(|_| "backend lock poisoned")?
             .cancel_launch(id)
             .map_err(|error| error.to_string())
+    }
+
+    fn bind_adoption_context(
+        &mut self,
+        id: &WorkloadId,
+        dispatch_id: &str,
+        generation: u64,
+        fencing_epoch: u64,
+    ) -> Result<(), String> {
+        if id != &self.workload_id {
+            return Err("workload identity mismatch".into());
+        }
+        let mut backend = self.backend.lock().map_err(|_| "backend lock poisoned")?;
+        WorkloadBackend::bind_adoption_context(
+            &mut *backend,
+            id,
+            dispatch_id,
+            generation,
+            fencing_epoch,
+        )
+        .map_err(|error| error.to_string())
     }
 
     fn start(&mut self, lease: &ResourceLease) -> Result<(), String> {
@@ -345,14 +372,20 @@ impl LocalLeaseBackend for NativeLeaseAdapter {
         let desired = WorkloadDesired {
             id: self.workload_id.clone(),
             revision: lease.fencing_token,
-            backend: BackendKind::NativeProcess,
+            backend: self.workload_backend_kind,
             phase: DesiredPhase::Running,
             artifact_digest: self.artifact_digest.clone(),
             requirements: WorkloadRequirements::default(),
             admission_reservation_id: Some(lease.lease_id.clone()),
         };
         let mut backend = self.backend.lock().map_err(|_| "backend lock poisoned")?;
-        backend.apply(&desired).map_err(|error| error.to_string())?;
+        if self.allow_uncontained_development {
+            backend
+                .apply_uncontained_development(&desired)
+                .map_err(|error| error.to_string())?;
+        } else {
+            backend.apply(&desired).map_err(|error| error.to_string())?;
+        }
         let observed = backend
             .inspect(&self.workload_id)
             .map_err(|error| error.to_string())?;
@@ -383,7 +416,7 @@ impl LocalLeaseBackend for NativeLeaseAdapter {
         let desired = WorkloadDesired {
             id: self.workload_id.clone(),
             revision: command.required_token,
-            backend: BackendKind::NativeProcess,
+            backend: self.workload_backend_kind,
             phase: DesiredPhase::Stopped,
             artifact_digest: self.artifact_digest.clone(),
             requirements: WorkloadRequirements::default(),
@@ -410,6 +443,7 @@ impl LocalLeaseBackend for NativeLeaseAdapter {
 }
 
 struct ReadinessHandler {
+    control: Option<Arc<Mutex<CapabilityWorkerControl>>>,
     dispatch_path: PathBuf,
     debug_directory: PathBuf,
     control_closed_rx: Mutex<mpsc::Receiver<()>>,
@@ -420,6 +454,30 @@ struct ReadinessHandler {
     expected_cgroup_leaf: String,
     closed: Arc<AtomicBool>,
     result_tx: mpsc::Sender<(u32, bool, bool, ReadinessEvidence, bool)>,
+}
+
+enum ReadinessControl<'a> {
+    Shared(std::sync::MutexGuard<'a, CapabilityWorkerControl>),
+    Reopened(CapabilityWorkerControl),
+}
+
+impl std::ops::Deref for ReadinessControl<'_> {
+    type Target = CapabilityWorkerControl;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Shared(control) => control,
+            Self::Reopened(control) => control,
+        }
+    }
+}
+
+impl std::ops::DerefMut for ReadinessControl<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Shared(control) => control,
+            Self::Reopened(control) => control,
+        }
+    }
 }
 
 impl CapabilityWorkerChannelHandler for ReadinessHandler {
@@ -452,15 +510,24 @@ impl CapabilityWorkerChannelHandler for ReadinessHandler {
             return;
         }
         let _ = fs::write(self.debug_directory.join("server-stage"), "handler_open");
-        let mut control = match CapabilityWorkerControl::open(&self.dispatch_path) {
-            Ok(value) => value,
-            Err(error) => {
-                let _ = fs::write(
-                    self.debug_directory.join("server-error"),
-                    format!("handler_open: {error}"),
-                );
-                return;
-            }
+        let mut control = match self.control.as_ref() {
+            Some(control) => match control.lock() {
+                Ok(value) => ReadinessControl::Shared(value),
+                Err(_) => {
+                    let _ = fs::write(self.debug_directory.join("server-error"), "control_lock");
+                    return;
+                }
+            },
+            None => match CapabilityWorkerControl::open(&self.dispatch_path) {
+                Ok(value) => ReadinessControl::Reopened(value),
+                Err(error) => {
+                    let _ = fs::write(
+                        self.debug_directory.join("server-error"),
+                        format!("handler_open: {error}"),
+                    );
+                    return;
+                }
+            },
         };
         let _ = fs::write(
             self.debug_directory.join("server-stage"),
@@ -540,6 +607,10 @@ impl CapabilityWorkerChannelHandler for ReadinessHandler {
 }
 
 pub fn worker_entrypoint() -> io::Result<()> {
+    const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
+    if unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     if let Ok(directory) = std::env::var("P2_WORKER_DEBUG_DIR") {
         let _ = fs::write(Path::new(&directory).join("worker-started"), "started");
     }
@@ -1644,11 +1715,14 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         backend: Arc::clone(&native),
         workload_id: workload_id.clone(),
         artifact_digest: digest.clone(),
+        workload_backend_kind: BackendKind::NativeProcess,
         lease_id: None,
         starts: 0,
         fences: 0,
+        launch_deliveries: 0,
         owners: BTreeSet::new(),
         max_owners: 0,
+        allow_uncontained_development: false,
     };
     // BrokerListener requires a non-writable parent. The workload runs under
     // a dedicated UID, so give it traversal only; journals remain private.
@@ -1667,6 +1741,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     let (readiness_tx, readiness_rx) = mpsc::channel();
     let (control_closed_tx, control_closed_rx) = mpsc::channel();
     let readiness_handler = Arc::new(ReadinessHandler {
+        control: None,
         dispatch_path: dispatch_path.clone(),
         debug_directory: debug_directory.clone(),
         control_closed_rx: Mutex::new(control_closed_rx),

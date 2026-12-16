@@ -6541,3 +6541,23 @@ warnings-denied library Clippy passed. These tests use synthetic cgroup files
 and do not qualify kernel containment, crash/power-loss durability, or
 production O1 restart adoption. Fresh worker reconnect proof and a durable
 adoption receipt are still required before the held candidate can serve work.
+
+### Cross-process native O1 development endpoint (2026-12-16)
+
+The native endpoint selector runs the controller adapter against an actual
+spawned worker. It authenticates the worker socket, commits readiness through
+the same in-memory/journal owner used by Start, and exercises interrupted
+Prepare reply replay, Observe, Reconcile, Revoke, Stop and cleanup. This avoids
+interpreting the endpoint's own journal reopen as a real process restart. Its
+hard artifact check uses a private copy of the actual endpoint executable.
+The explicit uncontained-development apply path is qemu-smoke gated,
+default-deny, refuses explicit hard-containment requests, and leaves
+ProcessTreeContainment Unsupported in reported capabilities.
+
+The logical and native cross-process selectors pass. Native evidence records
+one committed effect, one launch delivery, authenticated readiness, one
+maximum live owner, one fence and no owner after cleanup. This does not prove
+host containment: worker tree containment is unsupported, stop is best-effort,
+and identity/provider authority is synthetic. Provider-effect grants,
+production endpoint composition, and same-owner adoption after an actual
+Ozmad restart remain open; joined P2 stays open.

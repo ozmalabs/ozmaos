@@ -200,9 +200,13 @@ impl<B: LocalLeaseBackend> CapabilityControlHandler<AuthorizedCapabilityLifecycl
 
 impl<B: LocalLeaseBackend> CapabilityLifecycleHandler<'_, '_, B> {
     fn capabilities(&self) -> Result<StrictJson, BrokerFault> {
-        serde_json::to_value(self.backend.capabilities())
-            .map(StrictJson)
-            .map_err(|_| BrokerFault::BackendUnavailable)
+        let serialized = serde_json::to_value(self.backend.capabilities())
+            .map_err(|_| BrokerFault::BackendUnavailable)?;
+        let enforcement = serialized
+            .get("enforcement")
+            .cloned()
+            .ok_or(BrokerFault::BackendUnavailable)?;
+        Ok(StrictJson(enforcement))
     }
 
     fn prepare(

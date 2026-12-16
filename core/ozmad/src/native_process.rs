@@ -236,11 +236,45 @@ pub struct NativeProcessBackend {
     held_recovery: BTreeMap<WorkloadId, File>,
     stop_grace: Duration,
     cgroup: Option<CgroupLaunchConfig>,
+    #[cfg(feature = "qemu-smoke")]
+    allow_uncontained_development_apply: bool,
     #[cfg(test)]
     allow_uncontained_test_launch: bool,
 }
 
 impl NativeProcessBackend {
+    /// Apply the synthetic O1 development endpoint's host launch without a
+    /// containment adapter. Artifact verification remains mandatory and this
+    /// path refuses any caller that explicitly requires hard containment.
+    #[cfg(feature = "qemu-smoke")]
+    pub(crate) fn apply_uncontained_development(
+        &mut self,
+        desired: &WorkloadDesired,
+    ) -> Result<(), WorkloadError> {
+        if desired
+            .requirements
+            .require_hard
+            .contains(&crate::workload::WorkloadCapability::ProcessTreeContainment)
+        {
+            return Err(WorkloadError::Backend(
+                "uncontained development apply cannot satisfy explicit containment".into(),
+            ));
+        }
+        if self
+            .capabilities()
+            .enforcement(crate::workload::WorkloadCapability::ProcessTreeContainment)
+            != crate::workload::EnforcementLevel::Unsupported
+        {
+            return Err(WorkloadError::Backend(
+                "uncontained development apply requires unsupported containment".into(),
+            ));
+        }
+        self.allow_uncontained_development_apply = true;
+        let result = WorkloadBackend::apply(self, desired);
+        self.allow_uncontained_development_apply = false;
+        result
+    }
+
     /// Bind the next launch to trusted dispatch generation and fencing state.
     /// Adoption remains disabled unless this is durably recorded before start.
     pub fn bind_adoption_context(
@@ -372,6 +406,8 @@ impl NativeProcessBackend {
             cgroup: None,
             #[cfg(test)]
             allow_uncontained_test_launch: false,
+            #[cfg(feature = "qemu-smoke")]
+            allow_uncontained_development_apply: false,
         })
     }
 
@@ -1198,6 +1234,8 @@ impl WorkloadBackend for NativeProcessBackend {
             let allow_test_bypass = self.allow_uncontained_test_launch;
             #[cfg(not(test))]
             let allow_test_bypass = false;
+            #[cfg(feature = "qemu-smoke")]
+            let allow_test_bypass = allow_test_bypass || self.allow_uncontained_development_apply;
             if !allow_test_bypass {
                 self.capabilities()
                     .check_requirements(&crate::workload::effective_requirements(desired))?;
@@ -2519,7 +2557,11 @@ exec /bin/sleep "$@" 2>> "$log"
                     )
                     .unwrap();
                     let other = fixture.journal.parent().unwrap().join("other-artifact");
-                    fs::copy("/bin/cat", &other).unwrap();
+                    fs::write(
+                        &other,
+                        b"#!/bin/sh\n# unique recovery fixture artifact\nexit 0\n",
+                    )
+                    .unwrap();
                     fs::set_permissions(&other, fs::Permissions::from_mode(0o555)).unwrap();
                     let other_digest = digest_file(&other).unwrap();
                     backend

@@ -489,3 +489,31 @@ library Clippy passed. The child ordering test and lock test use synthetic
 cgroup files. They do not establish kernel cgroup enforcement, physical crash
 durability, actual Ozmad process-restart adoption, or joined P2; reconnect
 authentication and the adoption receipt are still missing.
+
+### Cross-process native O1 endpoint lifecycle (2026-12-16)
+
+The synthetic `o1-p2-dev-endpoint --mode native` registers a private,
+byte-identical copy of its executable (mode 0500) with the strict artifact
+registry and launches it through `NativeProcessBackend`. Its explicit
+qemu-smoke-only uncontained development apply path skips only the backend-kind
+implicit containment requirement; it rejects explicit hard-containment
+requirements and verifies that containment remains Unsupported. Normal
+`NativeProcessBackend::apply` policy is unchanged. The endpoint shares one
+`CapabilityWorkerControl` owner between Start and authenticated readiness.
+Start releases its lock while waiting so readiness commits without reopening
+the journal and misclassifying the live `process_observed` state as restart
+recovery.
+
+The native cross-process selector passed interrupted Prepare reply replay,
+Start, authenticated readiness, Observe, Reconcile, Revoke, Stop and cleanup.
+Its audit recorded one committed Start effect, one launch delivery,
+`worker_ready=true`, maximum one live owner, one fence and zero owners after
+cleanup. The logical-owner selector passed too. The alternate artifact in the
+recovery tamper selector is a unique local script, avoiding host-dependent
+duplicate digests from multi-call `/bin/cat` packaging.
+
+This remains development-only: membership/controller/provider authority is
+synthetic, production provider-effect grants are absent, process tree
+containment is Unsupported, process stop is best-effort, and same-owner
+adoption after an Ozmad restart remains fail-closed. Joined production P2
+remains open; this is not host containment evidence.
