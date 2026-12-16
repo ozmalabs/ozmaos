@@ -57,6 +57,7 @@ int main(void) {
 				acknowledged = 1;
 				break;
 			}
+			retry_pause();
 			continue;
 		}
 		if (n > 0) {
@@ -106,7 +107,7 @@ int main(void) {
 			perror("datagram receive");
 			return 13;
 		}
-		if (completion_seen) {
+		if (completion_seen && !server_ack_seen) {
 			if (quic_sendmsg(fd, "DGRAM-DONE-ACK", 14, 0, MSG_QUIC_DATAGRAM) != 14) {
 				perror("completion acknowledgement retry send");
 				return 14;

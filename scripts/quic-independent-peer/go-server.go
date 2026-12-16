@@ -140,6 +140,11 @@ func main() {
 				if err != nil {
 					log.Fatal(err)
 				}
+				if deadline, ok := ctx.Deadline(); ok {
+					if err := completionStream.SetReadDeadline(deadline); err != nil {
+						log.Fatal(err)
+					}
+				}
 				clientAck := make([]byte, len("CLIENT-ACK"))
 				if _, err := io.ReadFull(completionStream, clientAck); err != nil {
 					log.Fatal(err)
