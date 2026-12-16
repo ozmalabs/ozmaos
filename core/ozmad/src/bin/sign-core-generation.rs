@@ -1,7 +1,7 @@
 //! Development-only generation descriptor signer/verifier.
 //!
 //! Usage:
-//!   cargo run -p ozmad --bin sign-core-generation -- sign-ml-dsa ARTIFACT ID SEED_HEX OUT.json
+//!   cargo run -p ozmad --bin sign-core-generation -- sign-ml-dsa ARTIFACT ID ROLLBACK_INDEX SEED_HEX OUT.json
 //!   cargo run -p ozmad --bin sign-core-generation -- verify-ml-dsa DESCRIPTOR PUBLIC_KEY_HEX
 //!
 //! The former Ed25519 `sign` and `verify` commands are rejected.
@@ -25,6 +25,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("sign-ml-dsa") => {
             let artifact = PathBuf::from(args.next().ok_or("missing artifact")?);
             let id = args.next().ok_or("missing generation ID")?;
+            let rollback_index = args
+                .next()
+                .ok_or("missing rollback index")?
+                .parse::<u64>()?;
+            if rollback_index == 0 {
+                return Err("rollback index must be nonzero".into());
+            }
             let seed = decode_hex::<32>(&args.next().ok_or("missing test ML-DSA seed")?)?;
             let output = PathBuf::from(args.next().ok_or("missing output path")?);
             if args.next().is_some() { return Err("too many arguments".into()); }
@@ -37,6 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 signature_algorithm: "ml-dsa-65-v1".into(),
                 signer_key_id: String::new(),
                 generation_id: id,
+                rollback_index,
                 artifact_path: artifact.display().to_string(),
                 artifact_sha256: format!("{:x}", Sha256::digest(&bytes)),
                 signature_hex: String::new(),
@@ -44,6 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let public_key = intent.sign_with_seed(&seed)?;
             intent.write_to_path(output)?;
             println!("signature_algorithm=ml-dsa-65-v1");
+            println!("rollback_index={}", intent.rollback_index);
             println!("signer_key_id={}", intent.signer_key_id);
             println!("public_key_hex={}", encode_hex(&public_key));
         }
@@ -54,9 +63,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let intent = PqcGenerationIntent::read_from_path(descriptor)?;
             let envelope: GenerationEnvelope = intent.into();
             let report = GenerationTrustKey::MlDsa65(public_key).verify(&envelope)?;
-            println!("verified algorithm=ml-dsa-65-v1 bytes={} statement_digest={}", report.bytes, report.digest);
+            println!("verified algorithm=ml-dsa-65-v1 rollback_index={} bytes={} statement_digest={}", envelope.rollback_index, report.bytes, report.digest);
         }
-        _ => return Err("usage: sign-ml-dsa ARTIFACT ID TEST_SEED_HEX OUT.json | verify-ml-dsa DESCRIPTOR PINNED_PUBLIC_KEY_HEX".into()),
+        _ => return Err("usage: sign-ml-dsa ARTIFACT ID ROLLBACK_INDEX TEST_SEED_HEX OUT.json | verify-ml-dsa DESCRIPTOR PINNED_PUBLIC_KEY_HEX".into()),
     }
     Ok(())
 }

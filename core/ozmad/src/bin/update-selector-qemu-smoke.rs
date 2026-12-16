@@ -10,6 +10,7 @@ use ozmad::{
     },
     generation::{GenerationEnvelope, GenerationTrustKey, PqcGenerationIntent},
     generation_trust_policy::{generation_key_id, GenerationAlgorithm},
+    platform_update_authority::UnavailablePlatformRollbackFloor,
     update_transaction::{
         TrialOutcomeAttestation, TrialOutcomeDecision, TrialOutcomeTrustKey, UpdateTransaction,
         UpdateTrust,
@@ -124,11 +125,18 @@ fn initialize_ml_dsa_trial(
     };
     transaction.begin_trial(trial)?;
     let esp = esp.to_path_buf();
-    let config = write_loader_conf(&transaction, &esp)?;
-    let one_shot = render_loader_entry_oneshot(&transaction)?
+    // No qualified platform floor adapter exists in this development image.
+    // Keep the selector fail-closed instead of substituting a software counter.
+    let mut floor = UnavailablePlatformRollbackFloor;
+    let config = write_loader_conf(&transaction, &esp, &mut floor)?;
+    let one_shot = render_loader_entry_oneshot(&transaction, &mut floor)?
         .ok_or("pending trial did not produce a one-shot boot entry")?;
-    write_loader_entry_oneshot(&transaction, Path::new("/sys/firmware/efi/efivars"))?
-        .ok_or("pending trial did not write a one-shot boot entry")?;
+    write_loader_entry_oneshot(
+        &transaction,
+        Path::new("/sys/firmware/efi/efivars"),
+        &mut floor,
+    )?
+    .ok_or("pending trial did not write a one-shot boot entry")?;
     println!(
         "update-selector-algorithm=ml-dsa-65-v1 generation-key-id={}",
         PqcGenerationIntent::signer_key_id(generation_key.public_key().as_ref())
@@ -155,6 +163,11 @@ fn signed_ml_dsa_intent(
         signature_algorithm: "ml-dsa-65-v1".into(),
         signer_key_id: String::new(),
         generation_id: generation.into(),
+        rollback_index: if generation == "active-A" || generation == "recovery-A" {
+            1
+        } else {
+            2
+        },
         artifact_path: path.display().to_string(),
         artifact_sha256: format!("{:x}", Sha256::digest(&bytes)),
         signature_hex: String::new(),

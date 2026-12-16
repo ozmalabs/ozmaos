@@ -15,6 +15,11 @@ the destination path. The source MUST be a regular non-symlink file. The
 destination MUST be a private directory owned by the effective user. The
 implementation MUST bound the copied artifact size.
 
+The signed generation statement MUST contain a nonzero `rollback_index`.
+Changing that index without resigning MUST invalidate the envelope. Staging
+does not compare the index with protected platform state and does not
+authorize boot selection.
+
 ## Verify and publish
 
 The implementation MUST copy the source into a new private temporary file,

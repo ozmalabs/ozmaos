@@ -3,9 +3,15 @@
 //! The selector re-verifies the journal's signed artifacts and confines their
 //! paths to a mounted ESP before writing a persistent `loader.conf` default
 //! and a one-shot systemd-boot trial selection. This is not a boot verifier:
-//! firmware/bootloader trust,
-//! anti-rollback, health approval, and recovery policy remain external.
+//! firmware/bootloader trust, health approval, recovery policy, and production
+//! platform qualification remain external. Each selector operation requires a
+//! platform floor read and rejects signed candidates below that floor. ESP
+//! writes are not atomic with floor updates; production selection must use the
+//! platform metadata transaction authority.
 
+use crate::platform_update_authority::{
+    GenerationReference, PlatformUpdateError, ProtectedRollbackFloor,
+};
 use crate::update_transaction::{BootCandidate, UpdateError, UpdateTransaction};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -30,6 +36,7 @@ pub enum SelectorError {
     InvalidEntryName,
     TrialEntryMustBeCounted,
     ActiveFallbackMissing,
+    Platform(PlatformUpdateError),
 }
 
 impl std::fmt::Display for SelectorError {
@@ -56,6 +63,7 @@ impl std::fmt::Display for SelectorError {
             Self::ActiveFallbackMissing => {
                 write!(f, "active fallback artifact is absent from the ESP")
             }
+            Self::Platform(error) => write!(f, "platform rollback-floor check failed: {error}"),
         }
     }
 }
@@ -68,10 +76,36 @@ impl From<UpdateError> for SelectorError {
     }
 }
 
+impl From<PlatformUpdateError> for SelectorError {
+    fn from(value: PlatformUpdateError) -> Self {
+        Self::Platform(value)
+    }
+}
+
 impl From<io::Error> for SelectorError {
     fn from(value: io::Error) -> Self {
         Self::Io(value)
     }
+}
+
+fn verify_candidate_floor(
+    transaction: &UpdateTransaction,
+    floor_authority: &mut impl ProtectedRollbackFloor,
+) -> Result<(), SelectorError> {
+    let floor = floor_authority.read_floor()?;
+    for (_, intent) in transaction.development_candidate_descriptors()? {
+        let reference = GenerationReference {
+            rollback_index: intent.rollback_index,
+            generation_id: intent.generation_id.clone(),
+            artifact_sha256: intent.artifact_sha256.clone(),
+            // The development selector's boot-entry ID is derived later from
+            // the signed artifact path. This identity token is only used by
+            // the shared generation/floor validator here.
+            boot_entry_id: intent.generation_id.clone(),
+        };
+        reference.validate_against_floor(&floor)?;
+    }
+    Ok(())
 }
 
 /// Render the persistent systemd-boot default from the signed transaction.
@@ -87,7 +121,9 @@ impl From<io::Error> for SelectorError {
 pub fn render_loader_conf(
     transaction: &UpdateTransaction,
     esp_root: impl AsRef<Path>,
+    floor_authority: &mut impl ProtectedRollbackFloor,
 ) -> Result<String, SelectorError> {
+    verify_candidate_floor(transaction, floor_authority)?;
     let esp_root = canonical_esp_root(esp_root.as_ref())?;
     let candidates = transaction.development_candidate_descriptors()?;
     let mut resolved = Vec::with_capacity(candidates.len());
@@ -185,7 +221,9 @@ pub fn render_loader_conf(
 /// default remains on the active generation so the next reboot falls back.
 pub fn render_loader_entry_oneshot(
     transaction: &UpdateTransaction,
+    floor_authority: &mut impl ProtectedRollbackFloor,
 ) -> Result<Option<String>, SelectorError> {
+    verify_candidate_floor(transaction, floor_authority)?;
     let Some((BootCandidate::Trial { .. }, intent)) = transaction
         .development_candidate_descriptors()?
         .into_iter()
@@ -212,9 +250,10 @@ pub fn render_loader_entry_oneshot(
 pub fn write_loader_entry_oneshot(
     transaction: &UpdateTransaction,
     efivars_dir: impl AsRef<Path>,
+    floor_authority: &mut impl ProtectedRollbackFloor,
 ) -> Result<Option<PathBuf>, SelectorError> {
     const VARIABLE: &str = "LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
-    let Some(pattern) = render_loader_entry_oneshot(transaction)? else {
+    let Some(pattern) = render_loader_entry_oneshot(transaction, floor_authority)? else {
         return Ok(None);
     };
     let efivars_dir = efivars_dir.as_ref();
@@ -252,9 +291,10 @@ pub fn write_loader_entry_oneshot(
 pub fn write_loader_conf(
     transaction: &UpdateTransaction,
     esp_root: impl AsRef<Path>,
+    floor_authority: &mut impl ProtectedRollbackFloor,
 ) -> Result<PathBuf, SelectorError> {
     let esp_root = canonical_esp_root(esp_root.as_ref())?;
-    let contents = render_loader_conf(transaction, &esp_root)?;
+    let contents = render_loader_conf(transaction, &esp_root, floor_authority)?;
     let loader_dir = esp_root.join("loader");
     let metadata = fs::symlink_metadata(&loader_dir)?;
     if metadata.file_type().is_symlink()
@@ -359,6 +399,9 @@ fn counted_entry(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::generation::{GenerationEnvelope, PqcGenerationIntent};
+    use crate::platform_update_authority::{
+        BootMetadataSnapshot, RollbackFloorAdvance, RollbackFloorState,
+    };
     use crate::update_transaction::{
         TrialOutcomeAttestation, TrialOutcomeDecision, TrialOutcomeTrustKey, UpdateTrust,
     };
@@ -367,7 +410,68 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
 
+    struct TestFloor(RollbackFloorState);
+
+    impl ProtectedRollbackFloor for TestFloor {
+        fn read_floor(&mut self) -> Result<RollbackFloorState, PlatformUpdateError> {
+            Ok(self.0.clone())
+        }
+
+        fn compare_and_advance(
+            &mut self,
+            _expected: &RollbackFloorState,
+            _next: &RollbackFloorState,
+            _expected_metadata: &BootMetadataSnapshot,
+        ) -> Result<RollbackFloorAdvance, PlatformUpdateError> {
+            Err(PlatformUpdateError::BackendRejected)
+        }
+    }
+
+    fn test_floor(transaction: &UpdateTransaction) -> TestFloor {
+        let active = transaction.active_intent();
+        TestFloor(RollbackFloorState {
+            rollback_index: active.rollback_index,
+            generation_id: active.generation_id.clone(),
+            artifact_sha256: active.artifact_sha256.clone(),
+        })
+    }
+
+    fn render_loader_conf(
+        transaction: &UpdateTransaction,
+        root: impl AsRef<Path>,
+    ) -> Result<String, SelectorError> {
+        super::render_loader_conf(transaction, root, &mut test_floor(transaction))
+    }
+
+    fn render_loader_entry_oneshot(
+        transaction: &UpdateTransaction,
+    ) -> Result<Option<String>, SelectorError> {
+        super::render_loader_entry_oneshot(transaction, &mut test_floor(transaction))
+    }
+
+    fn write_loader_conf(
+        transaction: &UpdateTransaction,
+        root: impl AsRef<Path>,
+    ) -> Result<PathBuf, SelectorError> {
+        super::write_loader_conf(transaction, root, &mut test_floor(transaction))
+    }
+
+    fn write_loader_entry_oneshot(
+        transaction: &UpdateTransaction,
+        efivars: impl AsRef<Path>,
+    ) -> Result<Option<PathBuf>, SelectorError> {
+        super::write_loader_entry_oneshot(transaction, efivars, &mut test_floor(transaction))
+    }
+
     fn fixture(label: &str) -> (PathBuf, UpdateTransaction, SigningKey) {
+        fixture_with_indexes(label, 1, 2)
+    }
+
+    fn fixture_with_indexes(
+        label: &str,
+        active_index: u64,
+        recovery_index: u64,
+    ) -> (PathBuf, UpdateTransaction, SigningKey) {
         let root = std::env::temp_dir().join(format!(
             "ozma-development-selector-{label}-{}-{}",
             unsafe { libc::geteuid() },
@@ -388,12 +492,20 @@ mod tests {
         .unwrap();
         fs::set_permissions(root.join("loader"), fs::Permissions::from_mode(0o700)).unwrap();
         let key = SigningKey::from_bytes(&[19; 32]);
-        let active = signed_intent(&root, "ozma-A.efi", "ozma-A.efi", "active-a", &key);
-        let recovery = signed_intent(
+        let active = signed_intent_with_index(
+            &root,
+            "ozma-A.efi",
+            "ozma-A.efi",
+            "active-a",
+            active_index,
+            &key,
+        );
+        let recovery = signed_intent_with_index(
             &root,
             "ozma-recovery.efi",
             "ozma-recovery.efi",
             "recovery-r",
+            recovery_index,
             &key,
         );
         let transaction = UpdateTransaction::initialize_with_trust(
@@ -414,6 +526,24 @@ mod tests {
         id: &str,
         key: &SigningKey,
     ) -> GenerationEnvelope {
+        signed_intent_with_index(
+            root,
+            file,
+            boot_entry,
+            id,
+            if id == "active-a" { 1 } else { 2 },
+            key,
+        )
+    }
+
+    fn signed_intent_with_index(
+        root: &Path,
+        file: &str,
+        boot_entry: &str,
+        id: &str,
+        rollback_index: u64,
+        key: &SigningKey,
+    ) -> GenerationEnvelope {
         let path = root.join("EFI/Ozma/slots").join(file);
         let bytes = format!("signed UKI fixture {id}").into_bytes();
         fs::write(&path, &bytes).unwrap();
@@ -423,6 +553,7 @@ mod tests {
             signature_algorithm: "ml-dsa-65-v1".into(),
             signer_key_id: String::new(),
             generation_id: id.into(),
+            rollback_index,
             artifact_path: path.display().to_string(),
             artifact_sha256: format!("{:x}", Sha256::digest(&bytes)),
             signature_hex: String::new(),
@@ -445,6 +576,84 @@ mod tests {
             ),
             TrialOutcomeTrustKey::MlDsa65(outcome.public_key().as_ref().to_vec()),
         )
+    }
+
+    #[test]
+    fn selector_fails_closed_for_missing_or_advanced_floor_before_writing() {
+        let (root, transaction, _key) = fixture("rollback-floor-denial");
+        let mut unavailable = crate::platform_update_authority::UnavailablePlatformRollbackFloor;
+        assert!(matches!(
+            super::write_loader_conf(&transaction, &root, &mut unavailable),
+            Err(SelectorError::Platform(PlatformUpdateError::Unavailable))
+        ));
+        assert!(!root.join("loader/loader.conf").exists());
+
+        let efivars = root.join("efivars");
+        fs::create_dir(&efivars).unwrap();
+        fs::set_permissions(&efivars, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            super::write_loader_entry_oneshot(&transaction, &efivars, &mut unavailable),
+            Err(SelectorError::Platform(PlatformUpdateError::Unavailable))
+        ));
+        assert_eq!(fs::read_dir(&efivars).unwrap().count(), 0);
+
+        let mut advanced = TestFloor(RollbackFloorState {
+            rollback_index: 2,
+            generation_id: "floor-generation".into(),
+            artifact_sha256: "f".repeat(64),
+        });
+        assert!(matches!(
+            super::render_loader_conf(&transaction, &root, &mut advanced),
+            Err(SelectorError::Platform(PlatformUpdateError::RollbackDenied))
+        ));
+        assert!(!root.join("loader/loader.conf").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn selector_checks_floor_for_active_trial_and_recovery_identity() {
+        fn assert_denied(
+            label: &str,
+            active_index: u64,
+            recovery_index: u64,
+            trial_index: Option<u64>,
+            floor_index: u64,
+        ) {
+            let (root, mut transaction, key) =
+                fixture_with_indexes(label, active_index, recovery_index);
+            if let Some(index) = trial_index {
+                let trial = signed_intent_with_index(
+                    &root,
+                    "ozma-B.efi",
+                    "ozma-b+1-0.efi",
+                    "trial-b",
+                    index,
+                    &key,
+                );
+                transaction.begin_trial(trial).unwrap();
+            }
+            let mut floor = TestFloor(RollbackFloorState {
+                rollback_index: floor_index,
+                generation_id: "floor-generation".into(),
+                artifact_sha256: "f".repeat(64),
+            });
+            assert!(matches!(
+                super::render_loader_conf(&transaction, &root, &mut floor),
+                Err(SelectorError::Platform(PlatformUpdateError::RollbackDenied))
+            ));
+            assert!(!root.join("loader/loader.conf").exists());
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        // Each candidate is the one at or below the proposed floor while the
+        // other candidates are newer. Equal-index tests use a different
+        // floor identity, exercising the signed generation and digest binding.
+        assert_denied("active-below-floor", 1, 3, None, 2);
+        assert_denied("trial-below-floor", 3, 3, Some(1), 2);
+        assert_denied("recovery-below-floor", 3, 1, None, 2);
+        assert_denied("active-floor-identity", 1, 3, None, 1);
+        assert_denied("trial-floor-identity", 3, 3, Some(2), 2);
+        assert_denied("recovery-floor-identity", 3, 2, None, 2);
     }
 
     #[test]

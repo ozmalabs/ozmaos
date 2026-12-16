@@ -429,6 +429,7 @@ mod tests {
             signature_algorithm: "ml-dsa-65-v1".into(),
             signer_key_id: String::new(),
             generation_id: id.into(),
+            rollback_index: 1,
             artifact_path: artifact.display().to_string(),
             artifact_sha256: format!("{:x}", Sha256::digest(bytes)),
             signature_hex: String::new(),
