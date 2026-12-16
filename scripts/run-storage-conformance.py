@@ -458,6 +458,7 @@ def main() -> int:
         for label, selector in (
             ("Windows memory sequenced log provider matches shared vector", "windows_memory_sequenced_log_matches_shared_vector_and_volatile_reopen"),
             ("Windows SQLite sequenced log provider matches shared vector across reopen", "sqlite_sequenced_log_matches_shared_vector_across_reopen"),
+            ("Windows SQLite private settings provider matches shared vector across reopen", "sqlite_settings_provider_matches_shared_vector_across_reopen"),
             ("Windows SQLite OzmaFS provider enforces shared receipt capacity vector", "windows_ozmafs_receipt_capacity_matches_shared_vector_and_retries_after_reclaim"),
             ("Windows SQLite OzmaFS provider enforces shared logical byte capacity vector", "windows_ozmafs_logical_byte_capacity_matches_shared_vector_after_reopen"),
             ("Windows SQLite provider enforces shared file-entry change feed capacity vector", "windows_file_entry_change_capacity_matches_shared_vector_without_partial_state"),

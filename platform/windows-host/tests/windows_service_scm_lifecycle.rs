@@ -5326,6 +5326,10 @@ fn run_acl_script(
 }
 
 fn run_service_cli(fixture: &Fixture, command: &str) -> Result<(), String> {
+    command_success(command, run_service_cli_output(fixture, command)?)
+}
+
+fn run_service_cli_output(fixture: &Fixture, command: &str) -> Result<Output, String> {
     let mut child = Command::new(&fixture.service_exe);
     child.arg(command).arg("--config").arg(&fixture.config_path);
     let output = output_bounded(
@@ -5333,16 +5337,37 @@ fn run_service_cli(fixture: &Fixture, command: &str) -> Result<(), String> {
         &format!("service CLI {command}"),
         Duration::from_secs(60),
     )?;
-    command_success(command, output)
+    Ok(output)
 }
 
 fn run_service_cli_at_stage(fixture: &Fixture, command: &str, stage: &str) -> Result<(), String> {
-    run_service_cli(fixture, command).map_err(|error| {
-        let status = query_status(&fixture.service_name)
-            .map(|status| format!("{status:?}"))
-            .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
-        format!("SCM substage {stage}: {error}; SCM status after failure: {status}")
+    let output = run_service_cli_output(fixture, command).map_err(|error| {
+        format!(
+            "SCM substage {stage}: {error}; {}",
+            scm_failure_context(fixture)
+        )
+    })?;
+    if command == "stop" {
+        eprintln!(
+            "SCM substage {stage} stop CLI output: stdout={:?}; stderr={:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    command_success(command, output).map_err(|error| {
+        format!(
+            "SCM substage {stage}: {error}; {}",
+            scm_failure_context(fixture)
+        )
     })
+}
+
+fn scm_failure_context(fixture: &Fixture) -> String {
+    let status = query_status(&fixture.service_name)
+        .map(|status| format!("{status:?}"))
+        .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
+    let trace = read_trace_tail(fixture.root.join("state/workload.startup-trace"));
+    format!("SCM status after failure: {status}; service trace tail: {trace}")
 }
 
 fn output_bounded(command: Command, label: &str, timeout: Duration) -> Result<Output, String> {

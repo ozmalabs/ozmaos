@@ -135,6 +135,15 @@ class SelectorCountTests(unittest.TestCase):
         self.assertIn('"core/ozmad/src/broker_settings.rs"', source)
         self.assertIn('"core/settings-broker/src/lib.rs"', source)
 
+    def test_runner_registers_windows_sqlite_private_settings_vector_consumer(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn(
+            "sqlite_settings_provider_matches_shared_vector_across_reopen",
+            source,
+        )
+        self.assertIn('"docs/test-vectors/private-settings-provider-v1.json"', source)
+        self.assertIn('"platform/windows-host/src/lib.rs"', source)
+
     def test_runner_registers_sequenced_log_provider_vector_consumers_and_hashes(self):
         source = SCRIPT.read_text(encoding="utf-8")
         self.assertIn(
