@@ -5776,22 +5776,24 @@ grant authorizes O1 lifecycle operations. Require both controller scope and
 Ozmad's own control authorization for each O1 effect.
 
 Dispatch-to-workload coverage for A4 is partial: `CapabilityDispatchRecord`
-persists qualified principal, instance and session, SDK lease identity/scope,
-Ozma workload/resource-lease identity and fencing epoch; the v2 worker handshake
-delivers and readiness echoes the SDK lease binding separately from the OS
-resource lease/fence. Ozmad's durable resource-graph lease journal persists
-resource reservations and next fencing epochs, and its coordinator fences and
-drains before release. Gaps: the dispatch mapping is singular rather than
-per-resource for multi-lease manifests; no durable cross-journal hot-swap saga
-transfers a lease to a successor; and launch handles, active worker sessions,
-and the per-dispatch generation/epoch anti-reuse guard are not adopted after
-Supervisor restart. Restart therefore fails closed but does not provide
-same-owner adoption. The A4.4 SDK delivery/epoch slice is implemented; generic
-hot-swap handoff and joined P2 adoption remain open.
+persists qualified principal, instance and session, a per-resource vector of
+SDK lease identity/scope, Ozma workload/resource-lease identity and fencing
+epoch. Worker handshake v3 delivers and readiness echoes the exact SDK lease
+vector separately from the OS resource lease/fence. Ozmad's durable
+resource-graph lease journal persists resource reservations and next fencing
+epochs, and its coordinator fences and drains before release. The dispatch
+journal now commits `LaunchIssued` with generation, resource lease ID and epoch
+before minting a one-use handle; `StartIntent` must consume that exact tuple.
+After restart an unresolved launch intent requires recovery/fencing and cannot
+be retried. Handles and active worker sessions remain volatile, so this does
+not provide same-owner adoption. A4's typed `register.leases` fields, exact
+manifest-resource coverage, and the durable cross-journal hot-swap saga remain
+open; joined P2 adoption remains open.
 
 The smallest production O1 step remains a fail-closed owner-loop resolver:
 authenticate kernel peer to controller, resolve the exact dispatch from
-durable state, resolve provider authorization from its configured authority,
+durable state, verify Ozmad control authorization from its configured
+authority (separate from A4 provider-effect grants),
 then scope receipts from that trusted result and forward work to the existing
 single mutable runtime owner. The O1 listener/queue and owner-loop poll hook
 exist as primitives, but `main` does not compose them, load the dispatch store
@@ -5820,3 +5822,19 @@ each manifest resource is covered exactly once. The shared P2 fixture remains
 a single-resource development vector. No legacy record/handshake fallback is
 provided because these contracts are unpublished. Hot-swap lease transfer and
 restart adoption remain open.
+
+### Durable capability launch issuance intent (2026-12-16)
+
+Before `CapabilityLaunchRegistry` mints a worker handle, the dispatch journal
+now records `LaunchIssued` with the exact generation, OS resource lease ID and
+fencing epoch. `StartIntent` can only consume that tuple. A crash after this
+record commits but before the handle is minted leaves the dispatch held for
+recovery/fencing; after reopen, no start retry or stale observation is
+accepted. Focused dispatch and lifecycle coverage includes a crash/reopen cut,
+wrong generation rejection, and the required fence path. The 67 O1/capability
+selectors, QEMU P2 selectors, Clippy with warnings denied, and
+`scripts/preflight.sh` pass on the integrated branch. This closes generation
+anti-reuse persistence before handle delivery; it does not restore volatile
+handles or active worker sessions, implement same-owner worker adoption, or
+transfer leases atomically across journals. A4 kind-specific lease grants and
+exact manifest resource coverage also remain open.
