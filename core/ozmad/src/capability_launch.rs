@@ -431,19 +431,23 @@ mod tests {
                     resource_id: "pty".into(),
                     lease_id: "sdk-lease-a".into(),
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
-                    scope: crate::capability_dispatch::QualifiedRef {
-                        mesh: "mesh-a".into(),
-                        id: "session-a".into(),
-                    },
+                    scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                        crate::capability_dispatch::QualifiedRef {
+                            mesh: "mesh-a".into(),
+                            id: "session-a".into(),
+                        },
+                    ),
                 },
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "host-keys".into(),
                     lease_id: "sdk-lease-b".into(),
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Principal,
-                    scope: crate::capability_dispatch::QualifiedRef {
-                        mesh: "mesh-a".into(),
-                        id: "principal-a".into(),
-                    },
+                    scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                        crate::capability_dispatch::QualifiedRef {
+                            mesh: "mesh-a".into(),
+                            id: "principal-a".into(),
+                        },
+                    ),
                 },
             ],
             resource_lease_id: "resource-lease-a".into(),

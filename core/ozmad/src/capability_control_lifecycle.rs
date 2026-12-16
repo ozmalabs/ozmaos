@@ -541,7 +541,9 @@ mod authorization_boundary_tests {
                     resource_id: "pty".into(),
                     lease_id: "sdk-lease-a".into(),
                     scope_kind: SdkLeaseScopeKind::Session,
-                    scope: qualified("session-a"),
+                    scope: crate::capability_dispatch::SdkLeaseScope::Qualified(qualified(
+                        "session-a",
+                    )),
                 }],
             },
             workload: MeshWorkloadSubmit {

@@ -1199,7 +1199,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
             resource_id: "pty".into(),
             lease_id: sdk_lease_id.clone(),
             scope_kind: SdkLeaseScopeKind::Session,
-            scope: serde_json::from_value::<QualifiedRef>(
+            scope: serde_json::from_value::<crate::capability_dispatch::SdkLeaseScope>(
                 fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
             )
             .map_err(io::Error::other)?,
@@ -1354,7 +1354,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
             resource_id: "pty".into(),
             lease_id: sdk_lease_id.clone(),
             scope_kind: SdkLeaseScopeKind::Session,
-            scope: serde_json::from_value::<QualifiedRef>(
+            scope: serde_json::from_value::<crate::capability_dispatch::SdkLeaseScope>(
                 fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
             )
             .map_err(io::Error::other)?,

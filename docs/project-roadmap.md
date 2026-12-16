@@ -5803,16 +5803,20 @@ adapter lifecycle prove the dual authorization gate.
 
 ### A4 multi-resource worker lease identity binding (2026-12-16)
 
-The dispatch record now stores a bounded, nonempty `sdk_leases` vector with a
-resource ID, SDK lease ID, scope kind and qualified scope for each resource.
-Validation rejects duplicate resource IDs and scope mismatches against the
-dispatch principal, session or instance. Dispatch-store envelope version is 5
-and the record schema version is 4. Ozma's one resource lease ID/fencing epoch
-remain separate. The authenticated worker launch binding carries the full
-vector, handshake schema is version 3, and readiness must echo the exact vector
-along with the OS resource lease/fence fields. Focused dispatch validation,
-launch validation and authenticated worker-channel tests pass with multiple
-SDK resources.
+The dispatch record stores a bounded, nonempty `sdk_leases` vector with a
+resource ID, SDK lease ID, scope kind and scope value for each resource.
+Principal, session and instance scopes use qualified `{mesh,id}` references;
+mesh-wide shared scopes use the SDK's mesh ID string. Validation rejects
+duplicate resources, mismatched scope kinds/shapes, and identity scopes not
+bound to the dispatch principal, session or instance. A mesh scope is syntax
+checked here; trusted admission must establish that each holder belongs to its
+`shareWithin` domain because this record does not carry that membership proof.
+Dispatch-store envelope version is 6 and record schema version is 5; prior
+versions are rejected. Ozma's resource lease ID/fencing epoch remain separate.
+The authenticated worker launch binding carries the full vector, handshake
+schema is version 4, and readiness must echo the exact vector along with the OS
+resource lease/fence fields. Focused dispatch validation passes with both
+qualified and mesh-wide scopes.
 
 This increment transports SDK lease identity and scope evidence only. It does
 not resolve or deliver the A4 `register.leases` kind-specific grant fields

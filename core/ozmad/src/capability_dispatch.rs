@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_ID_BYTES: usize = 128;
-const DISPATCH_STORE_VERSION: u32 = 5;
+const DISPATCH_STORE_VERSION: u32 = 6;
 const MAX_DISPATCH_STORE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DISPATCH_RECORDS: usize = 4096;
 const MAX_DISPATCH_RECEIPTS: usize = 8192;
@@ -45,6 +45,26 @@ pub enum SdkLeaseScopeKind {
     Principal,
     Session,
     Instance,
+    Mesh,
+}
+
+/// A qualified identity scope or a mesh-wide shared-lease domain. The JSON
+/// representation is the qualified `{mesh,id}` object for identity scopes
+/// and a mesh ID string for mesh scope, matching service-dispatch/1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SdkLeaseScope {
+    Qualified(QualifiedRef),
+    Mesh(String),
+}
+
+impl SdkLeaseScope {
+    pub fn validate(&self) -> Result<(), DispatchRecordError> {
+        match self {
+            Self::Qualified(scope) => scope.validate(),
+            Self::Mesh(mesh) => validate_component(mesh, "SDK lease mesh scope"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,7 +74,7 @@ pub struct SdkServiceDispatchLease {
     pub resource_id: String,
     pub lease_id: String,
     pub scope_kind: SdkLeaseScopeKind,
-    pub scope: QualifiedRef,
+    pub scope: SdkLeaseScope,
 }
 
 impl SdkServiceDispatchLease {
@@ -90,7 +110,7 @@ pub struct CapabilityDispatchRecord {
 
 impl CapabilityDispatchRecord {
     pub fn validate(&self) -> Result<(), DispatchRecordError> {
-        if self.schema_version != 4 {
+        if self.schema_version != 5 {
             return Err(DispatchRecordError::UnsupportedVersion);
         }
         validate_component(&self.dispatch_id, "dispatch id")?;
@@ -109,12 +129,23 @@ impl CapabilityDispatchRecord {
             if !resources.insert(&lease.resource_id) {
                 return Err(DispatchRecordError::Invalid("duplicate SDK lease resource"));
             }
-            let expected_scope = match lease.scope_kind {
-                SdkLeaseScopeKind::Principal => &self.principal,
-                SdkLeaseScopeKind::Session => &self.session,
-                SdkLeaseScopeKind::Instance => &self.instance,
+            let matches_scope = match (lease.scope_kind, &lease.scope) {
+                (SdkLeaseScopeKind::Principal, SdkLeaseScope::Qualified(scope)) => {
+                    scope == &self.principal
+                }
+                (SdkLeaseScopeKind::Session, SdkLeaseScope::Qualified(scope)) => {
+                    scope == &self.session
+                }
+                (SdkLeaseScopeKind::Instance, SdkLeaseScope::Qualified(scope)) => {
+                    scope == &self.instance
+                }
+                // The durable dispatch record does not carry the trusted
+                // shareWithin membership decision. Admission must establish
+                // that relationship; this record validates only mesh shape.
+                (SdkLeaseScopeKind::Mesh, SdkLeaseScope::Mesh(_)) => true,
+                _ => false,
             };
-            if &lease.scope != expected_scope {
+            if !matches_scope {
                 return Err(DispatchRecordError::Invalid("SDK lease scope binding"));
             }
         }
@@ -1562,7 +1593,7 @@ mod tests {
 
     fn record() -> CapabilityDispatchRecord {
         CapabilityDispatchRecord {
-            schema_version: 4,
+            schema_version: 5,
             controller_id: "controller-test".into(),
             dispatch_id: "dispatch-1".into(),
             manifest_digest: "a".repeat(64),
@@ -1584,19 +1615,19 @@ mod tests {
                     resource_id: "pty".into(),
                     lease_id: "sdk-lease-1".into(),
                     scope_kind: SdkLeaseScopeKind::Session,
-                    scope: QualifiedRef {
+                    scope: SdkLeaseScope::Qualified(QualifiedRef {
                         mesh: "mesh-a".into(),
                         id: "session-1".into(),
-                    },
+                    }),
                 },
                 SdkServiceDispatchLease {
                     resource_id: "host-keys".into(),
                     lease_id: "sdk-lease-2".into(),
                     scope_kind: SdkLeaseScopeKind::Principal,
-                    scope: QualifiedRef {
+                    scope: SdkLeaseScope::Qualified(QualifiedRef {
                         mesh: "mesh-a".into(),
                         id: "user-1".into(),
-                    },
+                    }),
                 },
             ],
             ozma_workload_id: "workload-1".into(),
@@ -1672,19 +1703,19 @@ mod tests {
                     resource_id: "pty".into(),
                     lease_id: "sdk-lease-1".into(),
                     scope_kind: SdkLeaseScopeKind::Session,
-                    scope: QualifiedRef {
+                    scope: SdkLeaseScope::Qualified(QualifiedRef {
                         mesh: "mesh-a".into(),
                         id: "session-1".into(),
-                    },
+                    }),
                 },
                 SdkServiceDispatchLease {
                     resource_id: "host-keys".into(),
                     lease_id: "sdk-lease-2".into(),
                     scope_kind: SdkLeaseScopeKind::Principal,
-                    scope: QualifiedRef {
+                    scope: SdkLeaseScope::Qualified(QualifiedRef {
                         mesh: "mesh-a".into(),
                         id: "user-1".into(),
-                    },
+                    }),
                 },
             ],
             ozma_resource_lease_id: "resource-lease-9".into(),
@@ -1739,7 +1770,9 @@ mod tests {
         );
 
         let mut scope = record();
-        scope.sdk_leases[0].scope.id = "session@mesh-a".into();
+        if let SdkLeaseScope::Qualified(scope) = &mut scope.sdk_leases[0].scope {
+            scope.id = "session@mesh-a".into();
+        }
         assert_eq!(
             scope.validate(),
             Err(DispatchRecordError::Invalid("qualified id"))
@@ -1756,7 +1789,10 @@ mod tests {
     #[test]
     fn validates_each_resource_lease_binding_and_rejects_duplicate_resources() {
         let mut mismatched_scope = record();
-        mismatched_scope.sdk_leases[1].scope.mesh = "mesh-b".into();
+        mismatched_scope.sdk_leases[1].scope = SdkLeaseScope::Qualified(QualifiedRef {
+            mesh: "mesh-b".into(),
+            id: "user-1".into(),
+        });
         assert_eq!(
             mismatched_scope.validate(),
             Err(DispatchRecordError::Invalid("SDK lease scope binding"))
@@ -1778,9 +1814,38 @@ mod tests {
     }
 
     #[test]
+    fn binds_mesh_wide_sdk_lease_scope_as_a_mesh_id_string() {
+        let mut mesh_scope = record();
+        mesh_scope.sdk_leases.push(SdkServiceDispatchLease {
+            resource_id: "shared-cache".into(),
+            lease_id: "sdk-mesh-lease".into(),
+            scope_kind: SdkLeaseScopeKind::Mesh,
+            scope: SdkLeaseScope::Mesh("mesh-a".into()),
+        });
+        mesh_scope.validate().unwrap();
+        let encoded = serde_json::to_value(&mesh_scope).unwrap();
+        assert_eq!(encoded["sdk_leases"][2]["scope_kind"], "mesh");
+        assert_eq!(encoded["sdk_leases"][2]["scope"], "mesh-a");
+
+        let mut other_mesh_domain = mesh_scope.clone();
+        other_mesh_domain.sdk_leases[2].scope = SdkLeaseScope::Mesh("shared-domain-a".into());
+        other_mesh_domain.validate().unwrap();
+
+        let mut wrong_shape = mesh_scope;
+        wrong_shape.sdk_leases[2].scope = SdkLeaseScope::Qualified(QualifiedRef {
+            mesh: "mesh-a".into(),
+            id: "mesh-a".into(),
+        });
+        assert_eq!(
+            wrong_shape.validate(),
+            Err(DispatchRecordError::Invalid("SDK lease scope binding"))
+        );
+    }
+
+    #[test]
     fn rejects_unknown_versions_and_unknown_fields() {
         let mut newer = record();
-        newer.schema_version = 5;
+        newer.schema_version = 6;
         assert_eq!(
             newer.validate(),
             Err(DispatchRecordError::UnsupportedVersion)
@@ -1842,7 +1907,9 @@ mod tests {
         let mut another_session = record();
         another_session.dispatch_id = "dispatch-session-2".into();
         another_session.session.id = "session-2".into();
-        another_session.sdk_leases[0].scope.id = "session-2".into();
+        if let SdkLeaseScope::Qualified(scope) = &mut another_session.sdk_leases[0].scope {
+            scope.id = "session-2".into();
+        }
         let session_reply = store.prepare("same-request", another_session).unwrap();
         assert!(!session_reply.replayed);
 
@@ -1851,8 +1918,14 @@ mod tests {
         another_mesh.principal.mesh = "mesh-b".into();
         another_mesh.instance.mesh = "mesh-b".into();
         another_mesh.session.mesh = "mesh-b".into();
-        another_mesh.sdk_leases[0].scope.mesh = "mesh-b".into();
-        another_mesh.sdk_leases[1].scope.mesh = "mesh-b".into();
+        another_mesh.sdk_leases[0].scope = SdkLeaseScope::Qualified(QualifiedRef {
+            mesh: "mesh-b".into(),
+            id: "session-1".into(),
+        });
+        another_mesh.sdk_leases[1].scope = SdkLeaseScope::Qualified(QualifiedRef {
+            mesh: "mesh-b".into(),
+            id: "user-1".into(),
+        });
         let mesh_reply = store.prepare("same-request", another_mesh).unwrap();
         assert!(!mesh_reply.replayed);
         assert_eq!(store.revision(), 3);

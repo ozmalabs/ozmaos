@@ -1717,7 +1717,7 @@ mod tests {
         fixture: &serde_json::Value,
     ) -> crate::capability_dispatch::SdkServiceDispatchLease {
         use crate::capability_dispatch::{
-            QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease,
+            SdkLeaseScope, SdkLeaseScopeKind, SdkServiceDispatchLease,
         };
         let lease = &fixture["identity"]["serviceDispatchLease"];
         SdkServiceDispatchLease {
@@ -1727,9 +1727,10 @@ mod tests {
                 "principal" => SdkLeaseScopeKind::Principal,
                 "session" => SdkLeaseScopeKind::Session,
                 "instance" => SdkLeaseScopeKind::Instance,
+                "mesh" => SdkLeaseScopeKind::Mesh,
                 value => panic!("unknown fixture SDK lease scope kind {value}"),
             },
-            scope: serde_json::from_value::<QualifiedRef>(lease["scope"].clone()).unwrap(),
+            scope: serde_json::from_value::<SdkLeaseScope>(lease["scope"].clone()).unwrap(),
         }
     }
 
@@ -2571,7 +2572,8 @@ mod tests {
     #[test]
     fn p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup() {
         use crate::capability_dispatch::{
-            QualifiedRef, ReadinessOutcome, SdkLeaseScopeKind, SdkServiceDispatchLease,
+            QualifiedRef, ReadinessOutcome, SdkLeaseScope, SdkLeaseScopeKind,
+            SdkServiceDispatchLease,
         };
         use crate::capability_launch::CapabilityLaunchRegistry;
         use crate::capability_worker_control::{
@@ -2717,9 +2719,10 @@ mod tests {
                                 "principal" => SdkLeaseScopeKind::Principal,
                                 "session" => SdkLeaseScopeKind::Session,
                                 "instance" => SdkLeaseScopeKind::Instance,
+                                "mesh" => SdkLeaseScopeKind::Mesh,
                                 value => panic!("unknown fixture lease scope kind {value}"),
                             },
-                            scope: serde_json::from_value::<QualifiedRef>(
+                            scope: serde_json::from_value::<SdkLeaseScope>(
                                 fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
                             )
                             .unwrap(),
@@ -3024,7 +3027,8 @@ mod tests {
             CapabilityDispatchTarget, CAPABILITY_CONTROL_SCHEMA_VERSION,
         };
         use crate::capability_dispatch::{
-            QualifiedRef, ReadinessOutcome, SdkLeaseScopeKind, SdkServiceDispatchLease,
+            QualifiedRef, ReadinessOutcome, SdkLeaseScope, SdkLeaseScopeKind,
+            SdkServiceDispatchLease,
         };
         use crate::capability_launch::CapabilityLaunchRegistry;
         use crate::capability_worker_channel::NativeProcessWorkerPeerPolicy;
@@ -3202,7 +3206,7 @@ mod tests {
                             resource_id: sdk_lease.resource_id.clone(),
                             lease_id: sdk_lease.lease_id.clone(),
                             scope_kind: SdkLeaseScopeKind::Session,
-                            scope: serde_json::from_value::<QualifiedRef>(
+                            scope: serde_json::from_value::<SdkLeaseScope>(
                                 fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
                             )
                             .unwrap(),
@@ -3565,10 +3569,10 @@ mod tests {
             resource_id: "pty".into(),
             lease_id: "sdk-lease-1".into(),
             scope_kind: SdkLeaseScopeKind::Session,
-            scope: QualifiedRef {
+            scope: crate::capability_dispatch::SdkLeaseScope::Qualified(QualifiedRef {
                 mesh: "mesh-a".into(),
                 id: "session-1".into(),
-            },
+            }),
         };
         let intent = CapabilityDispatchIntent {
             controller_id: "controller-test".into(),
@@ -3775,10 +3779,12 @@ mod tests {
                             resource_id: "pty".into(),
                             lease_id: "sdk-lease-revoke".into(),
                             scope_kind: SdkLeaseScopeKind::Session,
-                            scope: QualifiedRef {
-                                mesh: "mesh-a".into(),
-                                id: "session-1".into(),
-                            },
+                            scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                                QualifiedRef {
+                                    mesh: "mesh-a".into(),
+                                    id: "session-1".into(),
+                                },
+                            ),
                         }],
                     },
                     workload: workload_submit("node-local"),
@@ -3928,10 +3934,12 @@ mod tests {
                             resource_id: "pty".into(),
                             lease_id: "sdk-lease-uncertain".into(),
                             scope_kind: SdkLeaseScopeKind::Session,
-                            scope: QualifiedRef {
-                                mesh: "mesh-a".into(),
-                                id: "session-1".into(),
-                            },
+                            scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                                QualifiedRef {
+                                    mesh: "mesh-a".into(),
+                                    id: "session-1".into(),
+                                },
+                            ),
                         }],
                     },
                     workload: workload_submit("node-local"),

@@ -317,7 +317,7 @@ impl CapabilityWorkerControl {
         }
         let fencing_epoch = workload.fencing_token;
         let record = CapabilityDispatchRecord {
-            schema_version: 4,
+            schema_version: 5,
             controller_id: request.intent.controller_id,
             dispatch_id: request.intent.dispatch_id,
             manifest_digest: request.intent.manifest_digest,
@@ -968,7 +968,7 @@ fn validate_dispatch_intent(
         return Err(CapabilityWorkerControlError::InvalidIntent);
     }
     let preview = CapabilityDispatchRecord {
-        schema_version: 4,
+        schema_version: 5,
         controller_id: intent.controller_id.clone(),
         dispatch_id: intent.dispatch_id.clone(),
         manifest_digest: intent.manifest_digest.clone(),
@@ -990,7 +990,7 @@ fn validate_dispatch_intent(
 mod tests {
     use super::*;
     use crate::capability_dispatch::{
-        DispatchPhase, QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease,
+        DispatchPhase, QualifiedRef, SdkLeaseScope, SdkLeaseScopeKind, SdkServiceDispatchLease,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -1015,7 +1015,7 @@ mod tests {
 
     fn record() -> CapabilityDispatchRecord {
         CapabilityDispatchRecord {
-            schema_version: 4,
+            schema_version: 5,
             controller_id: "controller-test".into(),
             dispatch_id: "dispatch-1".into(),
             manifest_digest: "a".repeat(64),
@@ -1036,10 +1036,10 @@ mod tests {
                 resource_id: "pty".into(),
                 lease_id: "sdk-lease-1".into(),
                 scope_kind: SdkLeaseScopeKind::Session,
-                scope: QualifiedRef {
+                scope: SdkLeaseScope::Qualified(QualifiedRef {
                     mesh: "mesh-a".into(),
                     id: "session-1".into(),
-                },
+                }),
             }],
             ozma_workload_id: "workload-1".into(),
             ozma_resource_lease_id: "resource-lease-1".into(),

@@ -1822,10 +1822,12 @@ exec /bin/sleep "$@" 2>> "$log"
                 resource_id: "pty".into(),
                 lease_id: "sdk-lease-e2e".into(),
                 scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
-                scope: crate::capability_dispatch::QualifiedRef {
-                    mesh: "mesh-e2e".into(),
-                    id: "session-e2e".into(),
-                },
+                scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                    crate::capability_dispatch::QualifiedRef {
+                        mesh: "mesh-e2e".into(),
+                        id: "session-e2e".into(),
+                    },
+                ),
             }],
             resource_lease_id: "resource-lease-e2e".into(),
             resource_fencing_epoch: 3,

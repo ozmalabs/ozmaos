@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 3;
+pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 4;
 const MAX_HANDSHAKE_FRAME_BYTES: usize = 4096;
 const MAX_READINESS_FRAME_BYTES: usize = 4096;
 
@@ -493,19 +493,23 @@ mod tests {
                     resource_id: "pty".into(),
                     lease_id: "sdk-worker".into(),
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
-                    scope: crate::capability_dispatch::QualifiedRef {
-                        mesh: "mesh-worker".into(),
-                        id: "session-worker".into(),
-                    },
+                    scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                        crate::capability_dispatch::QualifiedRef {
+                            mesh: "mesh-worker".into(),
+                            id: "session-worker".into(),
+                        },
+                    ),
                 },
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "host-keys".into(),
                     lease_id: "sdk-worker-2".into(),
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Principal,
-                    scope: crate::capability_dispatch::QualifiedRef {
-                        mesh: "mesh-worker".into(),
-                        id: "principal-worker".into(),
-                    },
+                    scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                        crate::capability_dispatch::QualifiedRef {
+                            mesh: "mesh-worker".into(),
+                            id: "principal-worker".into(),
+                        },
+                    ),
                 },
             ],
             resource_lease_id: "resource-worker".into(),
@@ -584,19 +588,23 @@ mod tests {
                     resource_id: "pty".into(),
                     lease_id: "sdk-worker".into(),
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
-                    scope: crate::capability_dispatch::QualifiedRef {
-                        mesh: "mesh-worker".into(),
-                        id: "session-worker".into(),
-                    },
+                    scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                        crate::capability_dispatch::QualifiedRef {
+                            mesh: "mesh-worker".into(),
+                            id: "session-worker".into(),
+                        },
+                    ),
                 },
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "host-keys".into(),
                     lease_id: "sdk-worker-2".into(),
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Principal,
-                    scope: crate::capability_dispatch::QualifiedRef {
-                        mesh: "mesh-worker".into(),
-                        id: "principal-worker".into(),
-                    },
+                    scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                        crate::capability_dispatch::QualifiedRef {
+                            mesh: "mesh-worker".into(),
+                            id: "principal-worker".into(),
+                        },
+                    ),
                 },
             ],
             resource_lease_id: "resource-worker".into(),
@@ -656,7 +664,11 @@ mod tests {
         );
 
         wrong.desired_revision = 9;
-        wrong.sdk_leases[0].scope.id = "other-session".into();
+        if let crate::capability_dispatch::SdkLeaseScope::Qualified(scope) =
+            &mut wrong.sdk_leases[0].scope
+        {
+            scope.id = "other-session".into();
+        }
         write_json_frame(&mut client, &wrong);
         assert_eq!(
             receive_bound_readiness(&mut server, Duration::from_secs(1), &registry, &session, 9,)
@@ -676,7 +688,12 @@ mod tests {
         );
 
         wrong.sdk_leases = binding.sdk_leases.clone();
-        wrong.sdk_leases[1].scope.mesh = "mesh-other".into();
+        wrong.sdk_leases[1].scope = crate::capability_dispatch::SdkLeaseScope::Qualified(
+            crate::capability_dispatch::QualifiedRef {
+                mesh: "mesh-other".into(),
+                id: "principal-worker".into(),
+            },
+        );
         write_json_frame(&mut client, &wrong);
         assert_eq!(
             receive_bound_readiness(&mut server, Duration::from_secs(1), &registry, &session, 9,)
