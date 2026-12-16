@@ -2295,3 +2295,11 @@ journal and launch/readmit state. `CapabilityLifecycleHandler` stays
 QEMU/test-only because its `MeshWorkloadService` owns a second workload store.
 No backend or identity fields are made backward-compatible for this unpublished
 contract.
+
+The listener follow-up now also has a Windows-native regression case,
+`concurrent_listener_shutdown_interrupts_idle_client_prefix_wait`: it waits
+until the server accepted a connected client with no frame bytes, signals
+shutdown, and requires listener exit within two seconds. This exercises the
+specific full-deadline wait implicated by the SCM trace. The regression case
+has not yet run; the native Windows job for `372a85c` is still building the
+Dashboard client, so the test and SCM rerun will be in the next hosted revision.

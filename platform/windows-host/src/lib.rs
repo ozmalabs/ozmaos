@@ -8755,6 +8755,72 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn concurrent_listener_shutdown_interrupts_idle_client_prefix_wait() {
+        let database = TestDatabase::new();
+        let entry = current_process_catalog_entry(workload_lifecycle_session());
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-idle-prefix-shutdown-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let bridge =
+            gated_pipe_bridge(database.path(), Arc::new(PipeWorkloadSubmitGate::default()));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_shutdown = shutdown.clone();
+        let (connected_tx, connected_rx) = mpsc::sync_channel(1);
+        let server = thread::spawn(move || {
+            let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
+            let mut descriptor = null_mut();
+            assert_ne!(
+                unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            let _descriptor = SecurityDescriptorAllocation(descriptor);
+            let descriptor = unsafe { &mut *descriptor.cast::<SECURITY_DESCRIPTOR>() };
+            let mut security =
+                unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
+            let mut bridge = bridge;
+            serve_core_runtime_listener_concurrent_until_with_exchange_timeout_and_observer(
+                &pipe_name,
+                &mut security,
+                &authority,
+                Instant::now() + Duration::from_secs(15),
+                Duration::from_secs(10),
+                || server_shutdown.load(std::sync::atomic::Ordering::Acquire),
+                &mut bridge,
+                2,
+                |stage| {
+                    if stage == "client-connected" {
+                        let _ = connected_tx.try_send(());
+                    }
+                },
+            )
+            .unwrap()
+        });
+
+        let stalled_client = open_test_pipe(&pipe_name);
+        connected_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server must accept the stalled client");
+        let stop_started = Instant::now();
+        shutdown.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(server.join().unwrap(), 0);
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(2),
+            "idle frame prefix delayed listener shutdown: {:?}",
+            stop_started.elapsed()
+        );
+        drop(stalled_client);
+    }
+
+    #[test]
     fn concurrent_pipe_listener_queues_at_worker_limit_and_accepts_after_release() {
         let database = TestDatabase::new();
         let digest = "a".repeat(64);
@@ -15189,16 +15255,8 @@ where
             return Err(HostBoundaryError::PipeInitialFrameTimeout);
         }
         let mut available = 0_u32;
-        if unsafe {
-            PeekNamedPipe(
-                pipe,
-                null_mut(),
-                0,
-                null_mut(),
-                &mut available,
-                null_mut(),
-            )
-        } == 0
+        if unsafe { PeekNamedPipe(pipe, null_mut(), 0, null_mut(), &mut available, null_mut()) }
+            == 0
         {
             return Err(HostBoundaryError::PipeConnectFailed);
         }
@@ -15553,39 +15611,36 @@ where
                 Err(_) => return Err(ListenerError::PipeConnectFailed),
             };
 
+            (observer.lock().unwrap_or_else(|e| e.into_inner()))("client-connected");
+
             let connection_setup_deadline = Instant::now()
                 .checked_add(exchange_timeout)
                 .ok_or(ListenerError::InvalidPipeTimeout)?;
-            let prefetched_length_high_byte =
-                match read_initial_frame_byte_until_shutdown(
-                    accepted_pipe.0,
-                    connection_setup_deadline,
-                    &mut shutdown,
-                ) {
-                    Ok(Some(value)) if value == 0 => value,
-                    Ok(None) => {
-                        (observer.lock().unwrap_or_else(|e| e.into_inner()))(
-                            "shutdown-during-client-prefix",
-                        );
-                        break;
-                    }
-                    Ok(Some(_)) => {
-                        (observer.lock().unwrap_or_else(|e| e.into_inner()))(
-                            "client-frame-rejected",
-                        );
-                        continue;
-                    }
-                    Err(HostBoundaryError::PipeInitialFrameTimeout) => {
-                        (observer.lock().unwrap_or_else(|e| e.into_inner()))(
-                            "client-prefix-timeout",
-                        );
-                        continue;
-                    }
-                    Err(_) => {
-                        (observer.lock().unwrap_or_else(|e| e.into_inner()))("client-prefix-error");
-                        continue;
-                    }
-                };
+            let prefetched_length_high_byte = match read_initial_frame_byte_until_shutdown(
+                accepted_pipe.0,
+                connection_setup_deadline,
+                &mut shutdown,
+            ) {
+                Ok(Some(value)) if value == 0 => value,
+                Ok(None) => {
+                    (observer.lock().unwrap_or_else(|e| e.into_inner()))(
+                        "shutdown-during-client-prefix",
+                    );
+                    break;
+                }
+                Ok(Some(_)) => {
+                    (observer.lock().unwrap_or_else(|e| e.into_inner()))("client-frame-rejected");
+                    continue;
+                }
+                Err(HostBoundaryError::PipeInitialFrameTimeout) => {
+                    (observer.lock().unwrap_or_else(|e| e.into_inner()))("client-prefix-timeout");
+                    continue;
+                }
+                Err(_) => {
+                    (observer.lock().unwrap_or_else(|e| e.into_inner()))("client-prefix-error");
+                    continue;
+                }
+            };
             let session = match authorize_connected_pipe(accepted_pipe.0, authority) {
                 Ok(session) if Instant::now() < connection_setup_deadline => session,
                 Ok(_) => {
