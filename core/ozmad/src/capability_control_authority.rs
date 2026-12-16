@@ -514,6 +514,103 @@ mod tests {
         crate::broker::test_authenticated_peer_credentials(PeerCredentials { uid, ..peer() })
     }
 
+    struct CountingEffect(usize);
+
+    impl CapabilityControlHandler<AuthorizedCapabilityControl> for CountingEffect {
+        fn handle(
+            &mut self,
+            _context: &AuthorizedCapabilityControl,
+            _request: &CapabilityControlRequest,
+        ) -> Result<crate::broker::StrictJson, BrokerFault> {
+            self.0 += 1;
+            Ok(crate::broker::StrictJson(
+                serde_json::json!({ "accepted": true }),
+            ))
+        }
+    }
+
+    /// Models the serialized development owner order: authorize the
+    /// authenticated request, then enter the receipt wrapper and effect
+    /// handler. Production keeps this path deny-all until an issuer/bootstrap
+    /// backed by trusted state is installed.
+    #[test]
+    fn development_owner_composition_denies_before_receipt_for_negative_matrix() {
+        use crate::capability_control_receipts::{
+            O1EndpointReceiptHandler, O1EndpointReceiptJournal,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-o1-deny-before-receipt-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut journal = O1EndpointReceiptJournal::open(directory.join("receipts.json")).unwrap();
+        let mut effects = CountingEffect(0);
+        let cases = [
+            "unbound-peer",
+            "unknown-dispatch",
+            "wrong-provider",
+            "forged-token",
+            "recovery-held",
+        ];
+
+        for case in cases {
+            let mut authorizer = authorizer(case == "recovery-held");
+            let mut request = request(CapabilityControlOperation::Start);
+            let peer = match case {
+                "unbound-peer" => authenticated_uid(4),
+                _ => authenticated_peer(),
+            };
+            match case {
+                "unknown-dispatch" => request.payload.dispatch_id = "dispatch-other".into(),
+                "wrong-provider" => {
+                    request.context.ozmad_control_authorization.grants[0]
+                        .provider
+                        .id = "untrusted-provider".into();
+                }
+                "forged-token" => {
+                    request.context.ozmad_control_authorization.grants[0].token =
+                        format!("ozc1_{}", "B".repeat(43));
+                }
+                _ => {}
+            }
+
+            let result = match authorizer.authorize(peer, &request) {
+                Ok(context) => {
+                    let mut receipt = O1EndpointReceiptHandler::new(&mut effects, &mut journal);
+                    receipt.handle(&context, &request)
+                }
+                Err(error) => Err(error),
+            };
+            assert!(result.is_err(), "negative case unexpectedly passed: {case}");
+            assert_eq!(journal.record_count(), 0, "receipt written for {case}");
+            assert_eq!(effects.0, 0, "effect called for {case}");
+        }
+
+        let mut authorizer = authorizer(false);
+        let request = request(CapabilityControlOperation::Start);
+        let context = authorizer
+            .authorize(authenticated_peer(), &request)
+            .unwrap();
+        let mut receipt = O1EndpointReceiptHandler::new(&mut effects, &mut journal);
+        receipt.handle(&context, &request).unwrap();
+        assert_eq!(journal.record_count(), 1);
+        assert_eq!(effects.0, 1);
+
+        drop(journal);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn composition_requires_peer_dispatch_and_ozmad_control_grant() {
         let mut authorizer = authorizer(false);

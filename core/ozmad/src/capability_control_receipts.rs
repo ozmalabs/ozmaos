@@ -400,6 +400,12 @@ impl O1EndpointReceiptJournal {
             .count()
     }
 
+    /// Number of retained request records. Exposed within the crate for
+    /// asserting authorization ordering in development owner-loop fixtures.
+    pub(crate) fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
     fn persist(
         &self,
         records: &BTreeMap<O1ReceiptKey, O1ReceiptRecord>,
