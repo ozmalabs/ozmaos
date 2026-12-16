@@ -5773,6 +5773,23 @@ state, policy revision, and provider time, then requires both route
 authorization and `ProviderGrantRegistry::admit_effect` before an effect. No
 provider effect is currently composed with the controller O1 endpoint.
 
+**A4 provider-effect gate fixture (development only):**
+`provider_effect_gate.rs` now composes a controller route-authorizer seam with
+the provider-local registry. It validates the dispatch record against a
+trusted manifest projection, then binds provider-held claims to the dispatch,
+manifest revision, qualified principal/session, resolved generation, stable
+request/delivery ID, deadline, and exact operation/object before durable
+admission. Only a new `Admitted` receipt runs the effect callback; a completed
+exact retry returns the stored result, while a `Pending` receipt is left for
+explicit reconciliation. Focused tests show route denial, missing or wrong
+provider selectors, misbound claims, stale revision, expiration, and revocation
+all deny before the callback, and an exact retry commits once. `pg1_` tokens
+enter only through the provider grant context; O1 lifecycle `ozc1_` authority
+remains separate. This in-process fixture does not provide a production
+manifest/claim resolver, controller authorizer, freshness source, issuance or
+revocation endpoint, downstream reconciliation, or production effect adapter;
+it does not establish joined P2.
+
 Publisher evidence remains aligned to A6's domain boundaries. OzmaOS accepts
 the shared portable-app publisher ML-DSA-65 vector, rejects its sibling OS
 domain signatures, rejects exact challenge replay after durable replay-journal

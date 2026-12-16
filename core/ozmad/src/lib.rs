@@ -103,6 +103,7 @@ pub mod placement_model;
 pub mod portable_app;
 mod pqc_tls;
 pub mod private_settings;
+pub mod provider_effect_gate;
 pub mod provider_grant;
 pub mod qemu_guest_manager;
 pub mod qemu_workload_backend;
