@@ -2386,14 +2386,15 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "catalog read-grant revocation did not deny without effects: feed={revoked_feed_denial}; snapshot={revoked_snapshot_denial}; before={authorization_baseline:?}; after={counts_after_revocation:?}"
             ));
         }
-        run_service_cli_at_stage(fixture, "stop", "stop_before_restore_file_entry_read_grant")?;
+        let stop_cli_evidence =
+            run_service_cli_at_stage(fixture, "stop", "stop_before_restore_file_entry_read_grant")?;
         wait_stopped(&fixture.service_name, Duration::from_secs(30)).map_err(|error| {
             let startup_trace = read_trace_tail(fixture.root.join("state/workload.startup-trace"));
             let status = query_status(&fixture.service_name)
                 .map(|status| format!("{status:?}"))
                 .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
             format!(
-                "SCM substage wait_before_restore_file_entry_read_grant: {error}; final SCM status: {status}; service startup/shutdown trace: {startup_trace}"
+                "SCM substage wait_before_restore_file_entry_read_grant: {error}; final SCM status: {status}; stop CLI evidence: {stop_cli_evidence}; service startup/shutdown trace: {startup_trace}"
             )
         })?;
         fs::write(&catalog_path, &original_catalog).map_err(|error| {
@@ -5340,26 +5341,32 @@ fn run_service_cli_output(fixture: &Fixture, command: &str) -> Result<Output, St
     Ok(output)
 }
 
-fn run_service_cli_at_stage(fixture: &Fixture, command: &str, stage: &str) -> Result<(), String> {
+fn run_service_cli_at_stage(
+    fixture: &Fixture,
+    command: &str,
+    stage: &str,
+) -> Result<String, String> {
     let output = run_service_cli_output(fixture, command).map_err(|error| {
         format!(
             "SCM substage {stage}: {error}; {}",
             scm_failure_context(fixture)
         )
     })?;
+    let cli_evidence = format!(
+        "stdout={:?}; stderr={:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     if command == "stop" {
-        eprintln!(
-            "SCM substage {stage} stop CLI output: stdout={:?}; stderr={:?}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        eprintln!("SCM substage {stage} stop CLI output: {cli_evidence}");
     }
     command_success(command, output).map_err(|error| {
         format!(
             "SCM substage {stage}: {error}; {}",
             scm_failure_context(fixture)
         )
-    })
+    })?;
+    Ok(cli_evidence)
 }
 
 fn scm_failure_context(fixture: &Fixture) -> String {

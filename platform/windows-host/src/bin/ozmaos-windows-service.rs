@@ -692,7 +692,11 @@ mod windows_main {
                         ),
                     );
                 }
-                let observer = move |event: &str| write_startup_stage(&trace_path, event);
+                let observer = move |event: &str| {
+                    write_startup_stage(&trace_path, event);
+                    #[cfg(debug_assertions)]
+                    eprintln!("{event}");
+                };
                 service_control::stop_service_with_observer(&service_name, timeout, observer)
                     .map_err(|e| e.to_string())
             }
