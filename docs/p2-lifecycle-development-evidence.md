@@ -446,9 +446,13 @@ leaf, and optional trusted dispatch/generation/fencing binding. A lifetime
 single-writer lock prevents two backend instances from controlling the same
 journal. Cgroup recovery can open an existing private leaf without cleanup;
 when all persisted identity checks match, it pins the exact process with a
-pidfd and holds it while recovery remains unresolved. PID start time and
-cgroup membership are checked again after `pidfd_open` to close the PID-reuse
-race. Exact artifact bytes and workload UID/GID are also checked.
+pidfd and holds it while recovery remains unresolved. PID start time, cgroup
+membership and executable digest are checked again after `pidfd_open` to
+close PID-reuse and exec races. Exact artifact bytes and workload UID/GID are
+also checked. Failed or unavailable identity proof leaves a populated or
+unreadable cgroup untouched and the workload Lost; recovery never calls
+`cleanup_stale`. New launches remove only leaves whose kernel populated state
+is confirmed empty.
 
 This is only the process identity and hold seam. It does not restore a
 `CapabilityWorkerSession`, authenticate worker reconnect, or create a durable
@@ -459,7 +463,7 @@ A held process remains `recovery_required`; O1 effects remain denied. The
 launch registry still has no distinct reconnect credential derived from
 trusted persisted state, so no candidate becomes an active worker. The P2
 adoption gate and actual Ozmad process restart fixture remain open. Focused
-checks passed: native process 21/21, cgroup-v2 5/5 and warnings-denied Clippy.
-The restart selector uses a live Linux child and pidfd against a synthetic
+checks passed: native process 22/22, cgroup-v2 5/5 and warnings-denied Clippy.
+The restart selectors use a live Linux child and pidfd against a synthetic
 cgroup-v2 filesystem fixture; it does not claim kernel cgroup containment.
 Journal format 1 has no compatibility path.

@@ -6485,6 +6485,9 @@ serializes owners. Cgroup recovery can inspect an existing private leaf and
 retain an exact identity-checked process by pidfd instead of killing it
 immediately. It rechecks process start time and cgroup membership after
 pidfd_open, and verifies the executable digest and workload credentials.
+If identity proof fails or the cgroup cannot be inspected, populated or
+unreadable cgroups stay untouched and the workload remains Lost. Recovery does
+not call `cleanup_stale`; new launches remove only cgroups confirmed empty.
 
 This is an observed/held recovery candidate only. The development O1 Start
 path passes trusted dispatch ID, authorized generation and the current Ozmad
@@ -6494,7 +6497,7 @@ current trusted lease/fence state is re-resolved, the worker proves a fresh
 reconnect credential distinct from its one-shot launch handle, and an
 adoption receipt is committed. The launch registry does not supply that
 reconnect protocol and production O1 owner composition is not installed.
-Focused native process tests passed 21/21, cgroup-v2 tests passed 5/5, and
+Focused native process tests passed 22/22, cgroup-v2 tests passed 5/5, and
 warnings-denied Clippy passed. The restart test uses a live Linux child and
 pidfd with synthetic cgroup-v2 files; it does not claim kernel containment.
 No actual process-restart adoption or joined P2 pass is claimed. No journal

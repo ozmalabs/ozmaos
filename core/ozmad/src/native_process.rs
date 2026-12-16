@@ -400,15 +400,23 @@ impl NativeProcessBackend {
         for id in stale {
             let workload_id =
                 WorkloadId::parse(id.clone()).map_err(|_| WorkloadError::CorruptState)?;
-            if let Some(pidfd) = self.validate_recovery_candidate(&workload_id)? {
-                self.held_recovery.insert(workload_id, pidfd);
-                continue;
+            match self.validate_recovery_candidate(&workload_id) {
+                Ok(Some(pidfd)) => {
+                    self.held_recovery.insert(workload_id, pidfd);
+                    continue;
+                }
+                Ok(None) | Err(_) => {
+                    // Failed identity proof is not authority to kill a live
+                    // previous owner. Keep populated or unreadable cgroups
+                    // intact and leave the workload Lost.
+                    let manager = &self.cgroup.as_ref().unwrap().manager;
+                    if let Ok(cgroup) = manager.open_existing(&cgroup_leaf(&id)) {
+                        if matches!(cgroup.is_populated(), Ok(false)) {
+                            let _ = cgroup.remove_if_empty();
+                        }
+                    }
+                }
             }
-            self.cgroup
-                .as_ref()
-                .unwrap()
-                .manager
-                .cleanup_stale(&cgroup_leaf(&id), Duration::from_secs(5))?;
         }
         Ok(())
     }
@@ -1393,16 +1401,25 @@ fn cgroup_leaf(workload_id: &str) -> String {
 }
 
 /// A terminal journal record can outlive a failed cgroup launch cleanup. Clear
-/// the private, deterministic workload subtree before creating the next
-/// revision so an empty stale cgroup cannot permanently prevent a retry. Any
-/// residual processes are killed and emptiness is confirmed by the manager.
+/// only an empty private subtree before a new revision; a populated or
+/// unverifiable leaf must not be killed as part of replacement.
 fn create_clean_workload_cgroup(
     manager: &CgroupManager,
     workload_id: &str,
     limits: Limits,
 ) -> io::Result<WorkloadCgroup> {
     let leaf = cgroup_leaf(workload_id);
-    manager.cleanup_stale(&leaf, Duration::from_secs(5))?;
+    match manager.open_existing(&leaf) {
+        Ok(existing) if existing.is_populated()? => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "refusing to replace a populated workload cgroup",
+            ));
+        }
+        Ok(existing) => existing.remove_if_empty()?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     manager.create(&leaf, limits)
 }
 
@@ -1863,17 +1880,6 @@ exec /bin/sleep "$@" 2>> "$log"
         Ok(())
     }
 
-    fn recovery_candidate_backend(
-        fixture: &RecoveryFixture,
-    ) -> Result<NativeProcessBackend, WorkloadError> {
-        let mut backend = NativeProcessBackend::open(
-            &fixture.journal,
-            registry(fixture.executable.clone(), fixture.digest.clone()),
-        )?;
-        configure_recovery_fixture(fixture, &mut backend)?;
-        Ok(backend)
-    }
-
     fn recovery_binding() -> AdoptionBinding {
         AdoptionBinding {
             dispatch_id: "dispatch-test".into(),
@@ -1998,6 +2004,30 @@ exec /bin/sleep "$@" 2>> "$log"
         );
         assert!(fixture.child.try_wait().unwrap().is_none());
         assert_eq!(backend.inspect(&id).unwrap().phase, ObservedPhase::Lost);
+
+        drop(backend);
+        fixture.child.kill().unwrap();
+        fixture.child.wait().unwrap();
+        fs::remove_dir_all(fixture.root).unwrap();
+        fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn unverifiable_populated_cgroup_is_preserved_without_kill_or_replacement() {
+        let mut fixture = recovery_fixture();
+        prepare_recovery_journal(&fixture, None);
+        let mut backend = reopen_recovery_fixture(&fixture).unwrap();
+        let id = WorkloadId::parse("test-sleep").unwrap();
+
+        assert!(backend.held_recovery.is_empty());
+        assert!(backend.recovered_uncertain.contains(&id));
+        assert!(backend.active.is_empty());
+        assert_eq!(backend.inspect(&id).unwrap().phase, ObservedPhase::Lost);
+        assert_eq!(
+            fs::read_to_string(fixture.leaf.join("cgroup.kill")).unwrap(),
+            ""
+        );
+        assert!(fixture.child.try_wait().unwrap().is_none());
 
         drop(backend);
         fixture.child.kill().unwrap();
@@ -2170,16 +2200,15 @@ exec /bin/sleep "$@" 2>> "$log"
             let mut fixture = recovery_fixture();
             prepare_recovery_journal(&fixture, Some(recovery_binding()));
             tamper(&mut fixture);
-            let backend = recovery_candidate_backend(&fixture).unwrap();
+            let mut backend = reopen_recovery_fixture(&fixture).unwrap();
             let id = WorkloadId::parse("test-sleep").unwrap();
-            assert!(
-                backend
-                    .validate_recovery_candidate(&id)
-                    .unwrap_or(None)
-                    .is_none(),
+            assert!(backend.held_recovery.is_empty(), "{name}");
+            assert!(backend.recovered_uncertain.contains(&id), "{name}");
+            assert_eq!(
+                backend.inspect(&id).unwrap().phase,
+                ObservedPhase::Lost,
                 "{name}"
             );
-            assert!(backend.held_recovery.is_empty(), "{name}");
             assert!(backend.active.is_empty(), "{name}");
             assert!(fixture.child.try_wait().unwrap().is_none(), "{name}");
             assert_eq!(
@@ -2196,9 +2225,9 @@ exec /bin/sleep "$@" 2>> "$log"
 
         let mut fixture = recovery_fixture();
         prepare_recovery_journal(&fixture, Some(recovery_binding()));
-        let backend = recovery_candidate_backend(&fixture).unwrap();
+        let backend = reopen_recovery_fixture(&fixture).unwrap();
         let id = WorkloadId::parse("test-sleep").unwrap();
-        assert!(backend.validate_recovery_candidate(&id).unwrap().is_some());
+        assert!(backend.held_recovery.contains_key(&id));
         assert!(!backend
             .recovery_binding_matches(
                 &id,
