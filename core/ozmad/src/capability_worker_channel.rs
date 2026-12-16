@@ -605,6 +605,82 @@ pub fn receive_and_record_readiness(
     Ok((peer, evidence, reply))
 }
 
+/// Receive authenticated readiness, commit or replay its durable journal
+/// receipt, then acknowledge the exact request on the worker stream. A worker
+/// may resend the same readiness frame after an interrupted acknowledgement;
+/// the dispatch journal's request receipt makes that retry idempotent.
+/// `drop_ack` is a deterministic fault-injection hook for QEMU fixtures.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn receive_and_ack_readiness(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    context: ReadinessAcknowledgementContext<'_>,
+    mut drop_ack: impl FnMut(&ReadinessAcknowledgement) -> bool,
+) -> io::Result<(
+    PeerCredentials,
+    ReadinessEvidence,
+    DispatchMutationReply,
+    bool,
+)> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
+    let mut dropped = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "readiness acknowledgement deadline elapsed",
+            ));
+        }
+        let (peer, evidence, mutation) = receive_and_record_readiness(
+            stream,
+            remaining,
+            context.registry,
+            context.session,
+            context.expected_desired_revision,
+            context.request_id,
+            context.control,
+        )?;
+        let acknowledgement = ReadinessAcknowledgement {
+            schema_version: 1,
+            request_id: context.request_id.to_owned(),
+            replayed: mutation.replayed,
+        };
+        if drop_ack(&acknowledgement) {
+            dropped = true;
+            continue;
+        }
+        let ack_deadline = Instant::now()
+            .checked_add(remaining)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
+        broker::write_json_frame_until(
+            stream,
+            &acknowledgement,
+            ack_deadline,
+            MAX_READINESS_FRAME_BYTES - 4,
+        )?;
+        return Ok((peer, evidence, mutation, dropped));
+    }
+}
+
+pub struct ReadinessAcknowledgementContext<'a> {
+    pub registry: &'a Arc<Mutex<CapabilityLaunchRegistry>>,
+    pub session: &'a CapabilityWorkerSession,
+    pub expected_desired_revision: u64,
+    pub request_id: &'a str,
+    pub control: &'a mut CapabilityWorkerControl,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReadinessAcknowledgement {
+    pub schema_version: u16,
+    pub request_id: String,
+    pub replayed: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

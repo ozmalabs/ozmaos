@@ -378,3 +378,27 @@ Containment and worker readiness are unsupported, same-owner endpoint restart
 adoption is unsupported, and A4 provider-effect grants are outside this
 fixture. The synthetic O1 token/provider and membership authority do not
 establish production authorization. Joined P2 remains open.
+
+### Native worker readiness acknowledgement retry (2026-12-16)
+
+The native-process QEMU P2 fixture now sends readiness over its authenticated
+worker session and waits for an acknowledgement. Ozmad first commits the
+readiness receipt, then the fixture intentionally drops that acknowledgement.
+The child retries the identical readiness frame on the same authenticated
+session; the server returns the stored replay acknowledgement. The fixture
+asserts the request ID and `replayed=true`, then reads the worker's process
+status and verifies the O1 observation reports readiness while the cgrouped
+child remains the single running owner. This is a real worker reply-loss retry,
+separate from the O1 Start reply loss and from the later exact journal replay
+assertion.
+
+Focused selector passed:
+`cargo test -p ozmad --features qemu-smoke p2_shared_fixture_runs_with_native_process_and_authenticated_worker_channel -- --nocapture`.
+Full P2 QEMU command:
+`OZMA_QEMU_BOOT_SECONDS=90 scripts/qemu-cgroup-v2-smoke.sh --p2 /tmp/ozmaos-3b-explicit-algorithm-policy-20261215/inputs/provisional-vmlinuz /tmp/ozmaos-p2-o1-worker-ack-20261216-r2`.
+Validated development report `/tmp/ozmaos-p2-o1-worker-ack-20261216-r2/boot-report.json`,
+SHA-256 `82e1fda0b11ccd6371ff094d7a020859bb450bf54dfe2562e8e93aaf47f0704a`;
+guest log SHA-256
+`a41ad5d7cb69ca50ad4fc6dc29aaf6d64123a43cc62cf26f0768eedf350730fe`.
+Qualification remains `none`. Same-owner adoption after actual Ozmad restart,
+production authorization and provider-effect grants, and joined P2 remain open.

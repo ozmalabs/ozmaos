@@ -6195,3 +6195,25 @@ remains unsupported, and A4 provider-effect grants are outside the fixture.
 This greenfield endpoint accepts only the canonical schema-v3 request shape;
 it has no legacy wire reader. Joined P2 remains open and production endpoint
 support is not established.
+
+### O1 native worker readiness acknowledgement retry (2026-12-16)
+
+The native-process P2 QEMU fixture now sends authenticated readiness over the
+worker socket and waits for a durable acknowledgement. The first acknowledgement
+is intentionally dropped after Ozmad commits the readiness receipt; the same
+child resends the exact readiness frame on its still-authenticated session.
+Ozmad replays the receipt and acknowledges the retry. The fixture then verifies
+the O1 observation reports readiness and the actual cgrouped child remains the
+single running owner. This exercises the worker reply-loss path, in addition to
+the separately journaled O1 Start reply loss.
+
+The focused selector
+`cargo test -p ozmad --features qemu-smoke p2_shared_fixture_runs_with_native_process_and_authenticated_worker_channel -- --nocapture`
+passed. Full provisional-kernel QEMU P2 run used
+`OZMA_QEMU_BOOT_SECONDS=90 scripts/qemu-cgroup-v2-smoke.sh --p2 /tmp/ozmaos-3b-explicit-algorithm-policy-20261215/inputs/provisional-vmlinuz /tmp/ozmaos-p2-o1-worker-ack-20261216-r2`.
+Report `/tmp/ozmaos-p2-o1-worker-ack-20261216-r2/boot-report.json` SHA-256
+`82e1fda0b11ccd6371ff094d7a020859bb450bf54dfe2562e8e93aaf47f0704a`; guest
+log SHA-256 `a41ad5d7cb69ca50ad4fc6dc29aaf6d64123a43cc62cf26f0768eedf350730fe`.
+Report validation passed with `qualification=none`. Actual Ozmad process restart
+adoption remains unsupported; the run confirms reconciliation reports this
+without replacement, then exercises signed revoke, fence/drain and cleanup.

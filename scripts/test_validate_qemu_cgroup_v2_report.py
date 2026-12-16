@@ -60,6 +60,7 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
                 "cgroup_populated_during_run": True,
                 "worker_readiness_authenticated": True,
                 "interrupted_readiness_replayed": True,
+                "worker_readiness_ack_retry": "first_reply_dropped_exact_retry_replayed",
                 "readmit_after_restart": "unsupported",
                 "replacement_after_readmit_attempt": False,
                 "fences": 1,
