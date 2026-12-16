@@ -1705,7 +1705,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let launch_count_before_denial = fs::read_to_string(&submit_trace_path)
             .map_err(|error| format!("read launch trace before workload-cap denial: {error}"))?
             .lines()
-            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .filter(|line| line.contains("process:create:ready:pid="))
             .count();
         let denied_service = query_status(&fixture.service_name)
             .map_err(|error| format!("query service before workload-cap denial: {error}"))?;
@@ -1721,7 +1721,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let launch_count_after_denial = fs::read_to_string(&submit_trace_path)
             .map_err(|error| format!("read launch trace after workload-cap denial: {error}"))?
             .lines()
-            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .filter(|line| line.contains("process:create:ready:pid="))
             .count();
         let denied_service_after = query_status(&fixture.service_name)
             .map_err(|error| format!("query service after workload-cap denial: {error}"))?;
@@ -1819,7 +1819,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let launch_count_after_concurrent_start = fs::read_to_string(&submit_trace_path)
             .map_err(|error| format!("read launch trace after concurrent Submit: {error}"))?
             .lines()
-            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .filter(|line| line.contains("process:create:ready:pid="))
             .count();
         if capacity_after_concurrent_start.store_revision != 4
             || capacity_after_concurrent_start.record_count
@@ -1888,7 +1888,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let launches_after_stop_race = fs::read_to_string(&submit_trace_path)
             .map_err(|error| format!("read launch trace after Stop race: {error}"))?
             .lines()
-            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .filter(|line| line.contains("process:create:ready:pid="))
             .count();
         if winner_stopped["desired"]["phase"] != "stopped"
             || winner_stopped["observed"]["phase"] != "stopped"
@@ -4217,7 +4217,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let create_count_before_replay = fs::read_to_string(&submit_trace_path)
             .map_err(|error| format!("read workload launch trace before replay: {error}"))?
             .lines()
-            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .filter(|line| line.contains("process:create:ready:pid="))
             .count();
         let drained_replay = pipe_request(
             &fixture.pipe_name,
@@ -4227,7 +4227,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let create_count_after_replay = fs::read_to_string(&submit_trace_path)
             .map_err(|error| format!("read workload launch trace after replay: {error}"))?
             .lines()
-            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .filter(|line| line.contains("process:create:ready:pid="))
             .count();
         if drained_lost["observed"]["phase"] != "lost"
             || drained_replay["replayed"] != true
@@ -4419,7 +4419,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let signaled_launch_count_before_replay = fs::read_to_string(&submit_trace_path)
             .map_err(|error| format!("read launch trace before signaled-cut replay: {error}"))?
             .lines()
-            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .filter(|line| line.contains("process:create:ready:pid="))
             .count();
         let signaled_replay = pipe_request(
             &fixture.pipe_name,
@@ -4429,7 +4429,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let signaled_launch_count_after_replay = fs::read_to_string(&submit_trace_path)
             .map_err(|error| format!("read launch trace after signaled-cut replay: {error}"))?
             .lines()
-            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .filter(|line| line.contains("process:create:ready:pid="))
             .count();
         if signaled_lost["observed"]["phase"] != "lost"
             || signaled_replay["replayed"] != true

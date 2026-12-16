@@ -43,6 +43,62 @@ CASES = {
     name: "passed"
     for name in VALIDATOR.REQUIRED_CASES
 }
+# Keep the current resource-limit receipt revisions in the shared valid report.
+CASES["workload_active_admission_capacity"] = {
+    "status": "passed",
+    "policy_origin": "trusted_service_config",
+    "max_active_workloads": 2,
+    "client_selected_limit": False,
+    "policy_config_sha256": HASH,
+    "overflow_fault": "resource_exhausted",
+    "overflow_request_id": "1" * 64,
+    "active_records_before_denial": 2,
+    "active_records_after_denial": 2,
+    "state_unchanged_after_denial": True,
+    "receipt_and_store_state_unchanged": True,
+    "launch_count_before_denial": 2,
+    "launch_count_after_denial": 2,
+    "service_pid_before_denial": 10,
+    "service_pid_after_denial": 10,
+    "service_running_after_denial": True,
+    "release_receipt": {"store_revision": 3, "workload_revision": 2},
+    "active_records_after_release": 1,
+    "concurrent_start": {
+        "workload_ids": ["lifecycle-cap-race-a", "lifecycle-cap-race-b"],
+        "accepted_workload_id": "lifecycle-cap-race-a",
+        "denied_workload_id": "lifecycle-cap-race-b",
+        "accepted_request_id": "2" * 64,
+        "accepted_receipt": {"store_revision": 4, "workload_revision": 1},
+        "accepted_observation": "running",
+        "denied_request_id": "3" * 64,
+        "denied_fault": "resource_exhausted",
+        "denied_error": '{"Err":"resource_exhausted"}',
+        "denied_record_and_receipt_absent": True,
+        "active_workloads_after_race": 2,
+    },
+    "stop_at_capacity_race": {
+        "racing_workload_id": "lifecycle-cap-after-stop",
+        "stop_receipt": {"store_revision": 5, "workload_revision": 2},
+        "racing_submit_fault": "resource_exhausted",
+        "racing_submit_error": '{"Err":"resource_exhausted"}',
+        "record_and_receipt_absent_before_stop_commit": True,
+        "launch_count_before_race": 3,
+        "launch_count_after_race": 3,
+        "active_workloads_after_stop": 1,
+        "workload_after_stop": {"desired": {"phase": "stopped"}, "observed": {"phase": "stopped"}},
+    },
+    "replacement_submit_receipt": {"store_revision": 6, "workload_revision": 1},
+    "replacement_observation": "running",
+    "active_records_at_replacement_cap": 2,
+    "replacement_stop_receipt": {"store_revision": 7, "workload_revision": 2},
+    "replacement_final_state": {"desired": {"phase": "stopped"}, "observed": {"phase": "stopped"}},
+    "active_records_after_cleanup": 1,
+    "restored_max_active_workloads": 64,
+    "restored_policy_config_sha256": HASH,
+    "service_pid_before_policy_restore": 10,
+    "service_pid_after_policy_restore": 11,
+    "service_restart_revalidated_policy": True,
+}
 _manifest_path = VALIDATOR.PROJECT_ROOT / "apps/core-dashboard-cli/app-manifest.json"
 _deployment_path = VALIDATOR.PROJECT_ROOT / "apps/core-dashboard-cli/deployment-v1.json"
 _manifest = VALIDATOR.importlib.util.spec_from_file_location(
@@ -798,7 +854,7 @@ CASES["workload_resource_limits"] = {
     "service_pid_before": 10,
     "service_pid_limited": 11,
     "service_pid_restored": 12,
-    "submit_store_revision": 7,
+    "submit_store_revision": 11,
     "submit_workload_revision": 1,
     "configured_readback_marker": (
         "submit:process:job:resource-limits:readback:cpu_rate_basis_points=10000:"
@@ -811,7 +867,7 @@ CASES["workload_resource_limits"] = {
     "root_exited": True,
     "descendant_created": False,
     "stop_workload_revision": 2,
-    "stop_store_revision": 8,
+    "stop_store_revision": 12,
     "restored_active_process_limit": 2,
 }
 CASES["service_stop_workload_drain"] = {
