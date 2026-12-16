@@ -10,7 +10,9 @@ use crate::broker::{BrokerFault, PeerCredentials};
 use crate::capability_control_protocol::{
     CapabilityControlAuthorizer, CapabilityControlOperation, CapabilityControlRequest,
 };
-use crate::capability_dispatch::{CapabilityDispatchRecord, DispatchLifecycle, QualifiedRef};
+use crate::capability_dispatch::{
+    CapabilityDispatchRecord, CapabilityDispatchStore, DispatchLifecycle, QualifiedRef,
+};
 use crate::controller_peer_policy::{ControllerPeerContext, ControllerPeerPolicy};
 
 /// Exact dispatch state resolved from trusted, durable Ozmad state. The
@@ -28,6 +30,25 @@ pub struct ResolvedCapabilityDispatch {
 /// supplied identity fields.
 pub trait CapabilityDispatchResolver {
     fn resolve(&mut self, dispatch_id: &str) -> Result<ResolvedCapabilityDispatch, BrokerFault>;
+}
+
+/// Concrete resolver over the owner-held durable dispatch store. Construct
+/// this only inside the serialized runtime owner; the store's single-writer
+/// lock and immutable read snapshot then cover authorization and effect
+/// handling without a second dispatch owner.
+impl CapabilityDispatchResolver for CapabilityDispatchStore {
+    fn resolve(&mut self, dispatch_id: &str) -> Result<ResolvedCapabilityDispatch, BrokerFault> {
+        let record = self.get(dispatch_id).cloned().ok_or(BrokerFault::Denied)?;
+        let lifecycle = self
+            .lifecycle(dispatch_id)
+            .cloned()
+            .ok_or(BrokerFault::Unavailable)?;
+        Ok(ResolvedCapabilityDispatch {
+            record,
+            lifecycle,
+            recovery_required: self.recovery_required(dispatch_id),
+        })
+    }
 }
 
 /// Verifies an Ozmad controller-to-workload authorization token against
@@ -256,6 +277,39 @@ mod tests {
             },
             recovery_required,
         }
+    }
+
+    #[test]
+    fn durable_store_resolver_returns_exact_record_lifecycle_and_recovery_state() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-control-resolver-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = directory.join("dispatch.json");
+        let record = resolved(false).record;
+        let mut store = CapabilityDispatchStore::open(&path).unwrap();
+        store.prepare("prepare-1", record.clone()).unwrap();
+
+        let resolved = store.resolve(&record.dispatch_id).unwrap();
+        assert_eq!(resolved.record, record);
+        assert_eq!(resolved.lifecycle.phase, DispatchPhase::Prepared);
+        assert!(!resolved.recovery_required);
+        assert_eq!(store.resolve("unknown"), Err(BrokerFault::Denied));
+
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     fn request(operation: CapabilityControlOperation) -> CapabilityControlRequest {

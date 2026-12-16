@@ -5887,15 +5887,18 @@ provider configuration. A4 `provider_grant` is not accepted. Recovery-required
 dispatches deny lifecycle operations except explicit reconcile, and receipt
 scope derives from authenticated controller/peer, dispatch, manifest and
 configured authority without including bearer tokens or mutable lifecycle
-revision. Three focused tests cover the dual/triple gate, recovery denial,
-dispatch and peer mismatch. `cargo check -p ozmad --lib` and the focused test
-selector pass.
+revision. `CapabilityDispatchStore` now implements the resolver directly over
+its owner-held durable snapshot; four focused tests cover exact record and
+lifecycle resolution, the dual/triple gate, recovery denial, dispatch and peer
+mismatch. Cargo formatting, the focused selector and Clippy with warnings
+denied pass.
 
 This does not supply the concrete trusted-time/revision control-grant issuer
-or verifier, production dispatch resolver over the owner’s mutable store,
-receipt-journal installation, handler effect implementation, or `main`
-composition. `DenyAllO1ControlGrantVerifier` is available to keep incomplete
-assemblies fail-closed. O1 and joined P2 remain open.
+or verifier, production receipt-journal installation, handler effect
+implementation, or `main` composition. The resolver still needs to be installed
+inside the owner loop with stable trusted provider configuration.
+`DenyAllO1ControlGrantVerifier` is available to keep incomplete assemblies
+fail-closed. O1 and joined P2 remain open.
 
 ### A4 ABI 1.1 lease delivery validation (2026-12-16)
 
