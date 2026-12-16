@@ -6796,3 +6796,34 @@ O1 authority, so this identifies the intended seam, not a completed or trusted
 endpoint. O1 grant issuance remains blocked on a dedicated provisioned and
 rotatable key; do not reuse node identity, A4 provider-grant, or A6 signing
 keys.
+
+### O1 grant issuance retry: key material blocker (2026-12-17)
+
+`issue_for_control_intent` in `core/ozmad/src/o1_control_grants.rs` currently
+rejects a repeated issuance key. Making an exact retry return the original
+`ozc1_` token after journal reopen requires recoverable ciphertext; the journal
+must continue to index verification by the domain-separated token hash and
+must never persist the plaintext bearer token.
+
+No dedicated, pre-provisioned O1 wrapping key exists in the current
+composition. `NodeIdentityStore` holds a root-owned Ed25519 signing seed, but
+production `main` does not load it for O1, and repurposing it for lifecycle
+token sealing would couple O1 token custody and rotation to node signing
+identity. It must not be silently opened or created for this purpose. A6
+signing keys and A4 `pg1_` provider-effect grants are separate authorities and
+are not wrapping-key sources. Therefore issuance remains fail-closed and
+non-idempotent; no code or journal behavior changed in this increment.
+
+When an O1-only sealing key is explicitly provisioned and loaded by trusted
+configuration, the candidate design is AES-256-GCM wrapping under a
+domain-separated key, with a random per-token nonce. Associated data binds the
+issuer/provider, exact issuer request key, digest of all claims plus TTL,
+expiry, and policy revision. The record retains the token hash used by
+verification and stores only nonce+ciphertext for replay delivery. An exact
+request/body may decrypt and return the same live, unrevoked token after
+reopen; a changed body conflicts; expired, revoked, or mismatched key-ID
+records fail closed. Key rotation must revoke old grants and have explicit
+provision/open semantics; the issuer must not auto-create or rotate this key.
+Focused tests should cover exact retry across reopen, changed-body conflict,
+tampered ciphertext/AAD, expiry/revocation, key mismatch, and absence of the
+plaintext token in serialized journal bytes.
