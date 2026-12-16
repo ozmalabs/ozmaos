@@ -1376,10 +1376,20 @@ fn pin_sqlite_database_path_inner(
         if !*is_directory {
             options.write(true);
         }
-        let current = options
-            .open(object_path)
-            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        let current = options.open(object_path).map_err(|_error| {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!(
+                "pin final reopen path={} error={_error:?}",
+                object_path.display()
+            ));
+            PrivateSettingsBackendError::Denied
+        })?;
         if !same_windows_file_object(handle, &current) {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!(
+                "pin final identity mismatch path={}",
+                object_path.display()
+            ));
             return Err(PrivateSettingsBackendError::Denied);
         }
     }
@@ -1653,7 +1663,14 @@ fn pin_sqlite_database_sidecars_with(
                 {
                     (handle, false)
                 }
-                (Some(_), _) => return Err(PrivateSettingsBackendError::Denied),
+                (Some(_), _result) => {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "pin sidecar existing path={} result={_result:?}",
+                        sidecar_path.display()
+                    ));
+                    return Err(PrivateSettingsBackendError::Denied);
+                }
                 (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
                     use windows_sys::Win32::Storage::FileSystem::{
                         DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -1668,10 +1685,24 @@ fn pin_sqlite_database_sidecars_with(
                         .open(&sidecar_path);
                     match create {
                         Ok(handle) => (handle, true),
-                        Err(_) => return Err(PrivateSettingsBackendError::Denied),
+                        Err(_error) => {
+                            #[cfg(test)]
+                            log_settings_acl_rejection(format!(
+                                "pin sidecar create path={} error={_error:?}",
+                                sidecar_path.display()
+                            ));
+                            return Err(PrivateSettingsBackendError::Denied);
+                        }
                     }
                 }
-                (None, _) => return Err(PrivateSettingsBackendError::Denied),
+                (None, _result) => {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "pin sidecar open path={} result={_result:?}",
+                        sidecar_path.display()
+                    ));
+                    return Err(PrivateSettingsBackendError::Denied);
+                }
             };
             handles.push((handle, created));
             let handle = &handles.last().expect("sidecar handle just inserted").0;
@@ -1686,8 +1717,22 @@ fn pin_sqlite_database_sidecars_with(
             {
                 return Err(PrivateSettingsBackendError::CorruptState);
             }
-            validate_settings_database_path(&sidecar_path, false)?;
-            let current = open().map_err(|_| PrivateSettingsBackendError::Denied)?;
+            if let Err(error) = validate_settings_database_path(&sidecar_path, false) {
+                #[cfg(test)]
+                log_settings_acl_rejection(format!(
+                    "pin sidecar security path={} error={error:?}",
+                    sidecar_path.display()
+                ));
+                return Err(error);
+            }
+            let current = open().map_err(|_error| {
+                #[cfg(test)]
+                log_settings_acl_rejection(format!(
+                    "pin sidecar reopen path={} error={_error:?}",
+                    sidecar_path.display()
+                ));
+                PrivateSettingsBackendError::Denied
+            })?;
             if !same_windows_file_object(&handle, &current) {
                 return Err(PrivateSettingsBackendError::Denied);
             }
