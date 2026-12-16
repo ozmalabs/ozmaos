@@ -59,3 +59,35 @@ durability, measured boot, health appraisal, power-loss behavior, or production
 anti-rollback. The development selector checks through `ProtectedRollbackFloor`
 but no qualified adapter is supplied; atomic boot-metadata commit/advance is
 not wired into `UpdateTransaction` or production `main`.
+
+## Candidate dual-slot TPM NV protocol (model only)
+
+`core/ozmad/src/tpm_nv_boot_authority.rs` contains a transport-independent
+state machine for a future UEFI `OzmaBoot` authority. One TPM NV monotonic
+counter is the commit sequence. Counter value `n` selects only NV slot
+`n mod 2`. The selected record contains the complete active/trial/recovery
+metadata set and the generation rollback floor. To publish an update, the
+writer validates the current sequence and expected snapshot, writes the full
+next record to the other slot, reads it back and validates it, then increments
+the TPM counter. The increment is the commit point. A cut before increment
+leaves the old slot selected; after increment the new record is selected. A
+lost increment response is resolved by reading the counter and selected slot.
+Floor advancement uses the same record and counter, so it cannot race a boot
+metadata commit through this API.
+
+This is a host-testable protocol model, not a TPM transport or hardware
+claim. NV indices and counter must be provisioned externally; runtime code
+must never initialize missing indices. A real implementation must enforce
+the complete record size against the TPM's reported slot capacity, serialize
+all trusted writers, authenticate NV writes with platform policy, detect TPM
+clear/index replacement, and fail closed on unavailable, malformed, or
+counter-mismatched state. UEFI `OzmaBoot` must read the selected TPM record
+before consulting any fallback source, verify the record and every signed
+generation, and ensure active, trial, and recovery entries satisfy the
+selected floor. ESP `loader.conf` and `LoaderEntryOneShot` cannot remain an
+independent boot-selection authority. NV authorization must prevent an
+untrusted OS process from rewriting the current record or lowering the floor;
+the monotonic counter alone does not authorize metadata contents. Firmware
+integration, TPM policy/provisioning, TPM clear recovery, NV endurance and
+capacity, signed trial appraisal, and hardware power-loss evidence remain
+open. `swtpm` tests would establish emulator behavior only.

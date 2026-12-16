@@ -6439,6 +6439,29 @@ production selection, atomic metadata publication, and anti-rollback remain
 open. This is API/test evidence only, not boot qualification. See
 [`pqc-alignment.md`](pqc-alignment.md) and the `signed-update-metadata` ledger.
 
+### Dual-slot TPM NV boot-authority state machine (model only)
+
+Candidate `codex/tpm-nv-boot-authority` adds a host-testable transport contract
+and state machine for the direct predeployment design: one TPM NV counter
+selects one of two slots containing the complete active/trial/recovery set and
+rollback floor. Writers stage and read back the inactive slot before
+incrementing the counter; the increment is the commit point, and lost replies
+are resolved from counter and selected-record readback. Metadata commits and
+floor advances use this same counter sequence. Crash-cut tests exercise the
+before/after increment states, torn staging, stale staged transactions,
+unavailable records, and rollback-floor validation.
+
+This is protocol-model evidence only. There is no TPM transport, NV-index
+provisioning or authorization policy, UEFI `OzmaBoot` reader, hardware-backed
+write lock, or production caller. A real boot chain must select only the
+counter-designated record, verify ML-DSA generation envelopes and every
+selectable entry against the protected floor, and fail closed on TPM clear,
+missing or malformed indices, or readback uncertainty. ESP loader files and
+one-shot UEFI variables cannot remain a second selection authority. `swtpm`
+can exercise transport behavior but cannot qualify hardware protection,
+firmware integration, NV endurance, or physical power-loss recovery. Keep
+production anti-rollback and boot qualification open.
+
 ### A6 portable-app greenfield runtime signer gate (2026-12-16)
 
 The OzmaOS-owned portable-app runtime trust boundary now accepts only
