@@ -2840,6 +2840,8 @@ exec /bin/sleep "$@" 2>> "$log"
             sdk_leases: vec![crate::capability_dispatch::SdkServiceDispatchLease {
                 resource_id: "grid".into(),
                 lease_id: "sdk-grid-lease".into(),
+                use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                epoch: Some(1),
                 scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
                 scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                     crate::capability_dispatch::QualifiedRef {
@@ -3112,6 +3114,8 @@ exec /bin/sleep "$@" 2>> "$log"
         let sdk_lease = SdkServiceDispatchLease {
             resource_id: "grid".into(),
             lease_id: "sdk-grid-process-restart".into(),
+            use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+            epoch: Some(1),
             scope_kind: SdkLeaseScopeKind::Session,
             scope: SdkLeaseScope::Qualified(QualifiedRef {
                 mesh: "mesh-test".into(),
@@ -3124,7 +3128,7 @@ exec /bin/sleep "$@" 2>> "$log"
             .prepare(
                 "restart-dispatch-prepare",
                 CapabilityDispatchRecord {
-                    schema_version: 5,
+                    schema_version: 6,
                     controller_id: "controller-restart-fixture".into(),
                     dispatch_id: DISPATCH_ID.into(),
                     manifest_digest: "a".repeat(64),
@@ -3534,6 +3538,8 @@ exec /bin/sleep "$@" 2>> "$log"
         let sdk_lease = SdkServiceDispatchLease {
             resource_id: "grid".into(),
             lease_id: "sdk-grid-lease".into(),
+            use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+            epoch: Some(1),
             scope_kind: SdkLeaseScopeKind::Session,
             scope: SdkLeaseScope::Qualified(QualifiedRef {
                 mesh: "mesh-test".into(),
@@ -3544,7 +3550,7 @@ exec /bin/sleep "$@" 2>> "$log"
             .prepare(
                 "dispatch-prepare",
                 CapabilityDispatchRecord {
-                    schema_version: 5,
+                    schema_version: 6,
                     controller_id: "controller-test".into(),
                     dispatch_id: dispatch_id.into(),
                     manifest_digest: "a".repeat(64),
@@ -4465,6 +4471,8 @@ exec /bin/sleep "$@" 2>> "$log"
             sdk_leases: vec![crate::capability_dispatch::SdkServiceDispatchLease {
                 resource_id: "pty".into(),
                 lease_id: "sdk-lease-e2e".into(),
+                use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                epoch: Some(1),
                 scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
                 scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                     crate::capability_dispatch::QualifiedRef {

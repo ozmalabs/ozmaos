@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_ID_BYTES: usize = 128;
-const DISPATCH_STORE_VERSION: u32 = 6;
+const DISPATCH_STORE_VERSION: u32 = 7;
 const MAX_DISPATCH_STORE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DISPATCH_RECORDS: usize = 4096;
 const MAX_DISPATCH_RECEIPTS: usize = 8192;
@@ -48,6 +48,13 @@ pub enum SdkLeaseScopeKind {
     Mesh,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SdkLeaseUse {
+    Exclusive,
+    Shared,
+}
+
 /// A qualified identity scope or a mesh-wide shared-lease domain. The JSON
 /// representation is the qualified `{mesh,id}` object for identity scopes
 /// and a mesh ID string for mesh scope, matching service-dispatch/1.
@@ -73,14 +80,33 @@ pub struct SdkServiceDispatchLease {
     /// Resource identifier from the SDK service-dispatch template.
     pub resource_id: String,
     pub lease_id: String,
+    pub use_kind: SdkLeaseUse,
+    /// SDK service-dispatch epoch; independent of the Ozma resource fence.
+    /// Shared leases may omit the epoch where the contract does not define one.
+    #[serde(deserialize_with = "deserialize_required_epoch")]
+    pub epoch: Option<u64>,
     pub scope_kind: SdkLeaseScopeKind,
     pub scope: SdkLeaseScope,
+}
+
+fn deserialize_required_epoch<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer)
 }
 
 impl SdkServiceDispatchLease {
     pub(crate) fn validate(&self) -> Result<(), DispatchRecordError> {
         validate_component(&self.resource_id, "SDK lease resource id")?;
         validate_component(&self.lease_id, "SDK lease id")?;
+        if !matches!(
+            (self.use_kind, self.epoch),
+            (SdkLeaseUse::Exclusive, Some(epoch)) if epoch > 0
+        ) && !matches!((self.use_kind, self.epoch), (SdkLeaseUse::Shared, None))
+        {
+            return Err(DispatchRecordError::Invalid("SDK lease epoch"));
+        }
         self.scope.validate()
     }
 }
@@ -110,7 +136,7 @@ pub struct CapabilityDispatchRecord {
 
 impl CapabilityDispatchRecord {
     pub fn validate(&self) -> Result<(), DispatchRecordError> {
-        if self.schema_version != 5 {
+        if self.schema_version != 6 {
             return Err(DispatchRecordError::UnsupportedVersion);
         }
         validate_component(&self.dispatch_id, "dispatch id")?;
@@ -1593,7 +1619,7 @@ mod tests {
 
     fn record() -> CapabilityDispatchRecord {
         CapabilityDispatchRecord {
-            schema_version: 5,
+            schema_version: 6,
             controller_id: "controller-test".into(),
             dispatch_id: "dispatch-1".into(),
             manifest_digest: "a".repeat(64),
@@ -1614,6 +1640,8 @@ mod tests {
                 SdkServiceDispatchLease {
                     resource_id: "pty".into(),
                     lease_id: "sdk-lease-1".into(),
+                    use_kind: SdkLeaseUse::Exclusive,
+                    epoch: Some(1),
                     scope_kind: SdkLeaseScopeKind::Session,
                     scope: SdkLeaseScope::Qualified(QualifiedRef {
                         mesh: "mesh-a".into(),
@@ -1623,6 +1651,8 @@ mod tests {
                 SdkServiceDispatchLease {
                     resource_id: "host-keys".into(),
                     lease_id: "sdk-lease-2".into(),
+                    use_kind: SdkLeaseUse::Shared,
+                    epoch: None,
                     scope_kind: SdkLeaseScopeKind::Principal,
                     scope: SdkLeaseScope::Qualified(QualifiedRef {
                         mesh: "mesh-a".into(),
@@ -1702,6 +1732,8 @@ mod tests {
                 SdkServiceDispatchLease {
                     resource_id: "pty".into(),
                     lease_id: "sdk-lease-1".into(),
+                    use_kind: SdkLeaseUse::Exclusive,
+                    epoch: Some(1),
                     scope_kind: SdkLeaseScopeKind::Session,
                     scope: SdkLeaseScope::Qualified(QualifiedRef {
                         mesh: "mesh-a".into(),
@@ -1711,6 +1743,8 @@ mod tests {
                 SdkServiceDispatchLease {
                     resource_id: "host-keys".into(),
                     lease_id: "sdk-lease-2".into(),
+                    use_kind: SdkLeaseUse::Shared,
+                    epoch: None,
                     scope_kind: SdkLeaseScopeKind::Principal,
                     scope: SdkLeaseScope::Qualified(QualifiedRef {
                         mesh: "mesh-a".into(),
@@ -1731,6 +1765,7 @@ mod tests {
         let value = serde_json::to_value(&record).unwrap();
         assert_eq!(value["sdk_leases"][0]["resource_id"], "pty");
         assert_eq!(value["sdk_leases"][0]["lease_id"], "sdk-lease-1");
+        assert_eq!(value["sdk_leases"][0]["epoch"], 1);
         assert_eq!(value["ozma_resource_lease_id"], "resource-lease-9");
         assert_ne!(
             value["sdk_leases"][0]["lease_id"],
@@ -1739,6 +1774,7 @@ mod tests {
         let readiness = serde_json::to_value(ready_evidence(ReadinessOutcome::Ready)).unwrap();
         assert_eq!(readiness["sdk_leases"][0]["resource_id"], "pty");
         assert_eq!(readiness["sdk_leases"][0]["lease_id"], "sdk-lease-1");
+        assert_eq!(readiness["sdk_leases"][0]["epoch"], 1);
         assert_eq!(readiness["sdk_leases"][0]["scope_kind"], "session");
         assert_eq!(readiness["sdk_leases"][0]["scope"]["mesh"], "mesh-a");
         assert_eq!(readiness["sdk_leases"][1]["resource_id"], "host-keys");
@@ -1751,6 +1787,30 @@ mod tests {
         );
         assert_eq!(value["principal"]["mesh"], "mesh-a");
         assert_eq!(value["session"]["id"], "session-1");
+    }
+
+    #[test]
+    fn readiness_must_echo_exact_sdk_lease_epochs() {
+        let record = record();
+        let evidence = ready_evidence(ReadinessOutcome::Ready);
+        assert!(readiness_matches(&record, &evidence, 3, 7));
+        let mut mismatched_epoch = evidence;
+        mismatched_epoch.sdk_leases[0].epoch = Some(2);
+        assert!(!readiness_matches(&record, &mismatched_epoch, 3, 7));
+    }
+
+    #[test]
+    fn sdk_lease_epoch_is_required_only_for_exclusive_use() {
+        let mut lease = record().sdk_leases.remove(0);
+        lease.epoch = None;
+        assert!(lease.validate().is_err());
+        lease.epoch = Some(0);
+        assert!(lease.validate().is_err());
+        lease.use_kind = SdkLeaseUse::Shared;
+        lease.epoch = None;
+        assert!(lease.validate().is_ok());
+        lease.epoch = Some(1);
+        assert!(lease.validate().is_err());
     }
 
     #[test]
@@ -1811,6 +1871,20 @@ mod tests {
             empty.validate(),
             Err(DispatchRecordError::Invalid("SDK lease bindings"))
         );
+
+        let mut zero_epoch = record();
+        zero_epoch.sdk_leases[0].epoch = Some(0);
+        assert_eq!(
+            zero_epoch.validate(),
+            Err(DispatchRecordError::Invalid("SDK lease epoch"))
+        );
+
+        let mut legacy = serde_json::to_value(record()).unwrap();
+        legacy["sdk_leases"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("epoch");
+        assert!(serde_json::from_value::<CapabilityDispatchRecord>(legacy).is_err());
     }
 
     #[test]
@@ -1819,6 +1893,8 @@ mod tests {
         mesh_scope.sdk_leases.push(SdkServiceDispatchLease {
             resource_id: "shared-cache".into(),
             lease_id: "sdk-mesh-lease".into(),
+            use_kind: SdkLeaseUse::Shared,
+            epoch: None,
             scope_kind: SdkLeaseScopeKind::Mesh,
             scope: SdkLeaseScope::Mesh("mesh-a".into()),
         });
@@ -1845,7 +1921,7 @@ mod tests {
     #[test]
     fn rejects_unknown_versions_and_unknown_fields() {
         let mut newer = record();
-        newer.schema_version = 6;
+        newer.schema_version = 5;
         assert_eq!(
             newer.validate(),
             Err(DispatchRecordError::UnsupportedVersion)

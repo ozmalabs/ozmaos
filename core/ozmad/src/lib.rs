@@ -28,6 +28,7 @@ pub mod capability_control_receipts;
 pub mod capability_dispatch;
 pub mod capability_launch;
 pub mod capability_lease_delivery;
+#[cfg(unix)]
 pub mod capability_lease_handoff;
 #[cfg(feature = "qemu-smoke")]
 pub mod capability_p2_cgroup_qemu;

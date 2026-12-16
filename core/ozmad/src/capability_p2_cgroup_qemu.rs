@@ -1133,7 +1133,7 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend + Send>(
             // snapshot above.
             ResolvedCapabilityDispatch {
                 record: CapabilityDispatchRecord {
-                    schema_version: 5,
+                    schema_version: 6,
                     controller_id: prepare.intent.controller_id.clone(),
                     dispatch_id: prepare.intent.dispatch_id.clone(),
                     manifest_digest: prepare.intent.manifest_digest.clone(),
@@ -1447,6 +1447,8 @@ mod tests {
                 sdk_leases: vec![SdkServiceDispatchLease {
                     resource_id: "pty".into(),
                     lease_id: "sdk-lease-1".into(),
+                    use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                    epoch: Some(1),
                     scope_kind: SdkLeaseScopeKind::Session,
                     scope: crate::capability_dispatch::SdkLeaseScope::Qualified(QualifiedRef {
                         mesh: "mesh-a".into(),
@@ -1465,7 +1467,7 @@ mod tests {
         };
         let snapshot = ResolvedCapabilityDispatch {
             record: CapabilityDispatchRecord {
-                schema_version: 5,
+                schema_version: 6,
                 controller_id: trusted_prepare.intent.controller_id.clone(),
                 dispatch_id: trusted_prepare.intent.dispatch_id.clone(),
                 manifest_digest: trusted_prepare.intent.manifest_digest.clone(),
@@ -1610,6 +1612,10 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         .as_str()
         .ok_or_else(|| invalid("SDK lease ID"))?
         .to_owned();
+    let sdk_lease_epoch = fixture["identity"]["serviceDispatchLease"]["epoch"]
+        .as_u64()
+        .filter(|epoch| *epoch > 0)
+        .ok_or_else(|| invalid("SDK lease epoch"))?;
     let generation = fixture["steps"]
         .as_array()
         .and_then(|steps| steps.iter().find(|step| step["name"] == "start"))
@@ -1632,6 +1638,8 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         sdk_leases: vec![SdkServiceDispatchLease {
             resource_id: "pty".into(),
             lease_id: sdk_lease_id.clone(),
+            use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+            epoch: Some(sdk_lease_epoch),
             scope_kind: SdkLeaseScopeKind::Session,
             scope: serde_json::from_value::<crate::capability_dispatch::SdkLeaseScope>(
                 fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
@@ -1795,6 +1803,8 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         sdk_leases: vec![SdkServiceDispatchLease {
             resource_id: "pty".into(),
             lease_id: sdk_lease_id.clone(),
+            use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+            epoch: Some(sdk_lease_epoch),
             scope_kind: SdkLeaseScopeKind::Session,
             scope: serde_json::from_value::<crate::capability_dispatch::SdkLeaseScope>(
                 fixture["identity"]["serviceDispatchLease"]["scope"].clone(),

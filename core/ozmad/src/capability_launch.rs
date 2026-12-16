@@ -55,6 +55,16 @@ impl CapabilityLaunchBinding {
             || self.sdk_leases.iter().any(|lease| {
                 !valid_id(&lease.resource_id)
                     || !valid_id(&lease.lease_id)
+                    || (!matches!(
+                        (lease.use_kind, lease.epoch),
+                        (
+                            crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                            Some(epoch)
+                        ) if epoch > 0
+                    ) && !matches!(
+                        (lease.use_kind, lease.epoch),
+                        (crate::capability_dispatch::SdkLeaseUse::Shared, None)
+                    ))
                     || lease.scope.validate().is_err()
                     || !resources.insert(&lease.resource_id)
             })
@@ -501,6 +511,8 @@ mod tests {
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "pty".into(),
                     lease_id: "sdk-lease-a".into(),
+                    use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                    epoch: Some(1),
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
                     scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                         crate::capability_dispatch::QualifiedRef {
@@ -512,6 +524,8 @@ mod tests {
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "host-keys".into(),
                     lease_id: "sdk-lease-b".into(),
+                    use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                    epoch: Some(1),
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Principal,
                     scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                         crate::capability_dispatch::QualifiedRef {

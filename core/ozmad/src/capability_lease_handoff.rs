@@ -18,7 +18,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -45,11 +45,13 @@ pub struct HandoffRecord {
     pub old_dispatch_id: String,
     pub old_sdk_lease_id: String,
     pub old_sdk_lease_epoch: u64,
+    pub old_sdk_resource_id: String,
     pub old_resource_lease_id: String,
     pub old_resource_fencing_epoch: u64,
     pub successor_dispatch_id: String,
     pub successor_sdk_lease_id: String,
     pub successor_sdk_lease_epoch: u64,
+    pub successor_sdk_resource_id: String,
     pub phase: HandoffPhase,
     pub revision: u64,
 }
@@ -67,17 +69,40 @@ pub enum HandoffRecovery {
 pub fn reconcile_handoff(
     handoff: &HandoffRecord,
     old_dispatch: &CapabilityDispatchRecord,
+    successor_dispatch: Option<&CapabilityDispatchRecord>,
     old_lifecycle: &DispatchLifecycle,
     old_resource_lease: &ResourceLease,
 ) -> Result<HandoffRecovery, HandoffError> {
-    if handoff.old_dispatch_id != old_dispatch.dispatch_id
-        || handoff.old_sdk_lease_id != old_dispatch.sdk_lease.lease_id
+    if old_dispatch.validate().is_err()
+        || handoff.old_dispatch_id != old_dispatch.dispatch_id
+        || !dispatch_contains_lease(
+            old_dispatch,
+            &handoff.old_sdk_resource_id,
+            &handoff.old_sdk_lease_id,
+            handoff.old_sdk_lease_epoch,
+        )
         || handoff.old_resource_lease_id != old_dispatch.ozma_resource_lease_id
         || handoff.old_resource_fencing_epoch != old_dispatch.ozma_resource_fencing_epoch
         || handoff.old_resource_lease_id != old_resource_lease.lease_id
         || old_resource_lease.fencing_token != handoff.old_resource_fencing_epoch
     {
         return Err(HandoffError::WrongOwner);
+    }
+    match (
+        matches!(handoff.phase, HandoffPhase::SuccessorGranted { .. }),
+        successor_dispatch,
+    ) {
+        (true, Some(dispatch))
+            if dispatch.validate().is_ok()
+                && dispatch.dispatch_id == handoff.successor_dispatch_id
+                && dispatch_contains_lease(
+                    dispatch,
+                    &handoff.successor_sdk_resource_id,
+                    &handoff.successor_sdk_lease_id,
+                    handoff.successor_sdk_lease_epoch,
+                ) => {}
+        (false, None) => {}
+        _ => return Err(HandoffError::WrongOwner),
     }
     let Some(accepted) = (match handoff.phase {
         HandoffPhase::OldOwnerFencedAndDrained {
@@ -234,11 +259,13 @@ impl CapabilityLeaseHandoffStore {
         old_dispatch_id: &str,
         old_sdk_lease_id: &str,
         old_sdk_lease_epoch: u64,
+        old_sdk_resource_id: &str,
         old_resource_lease_id: &str,
         old_resource_fencing_epoch: u64,
         successor_dispatch_id: &str,
         successor_sdk_lease_id: &str,
         successor_sdk_lease_epoch: u64,
+        successor_sdk_resource_id: &str,
     ) -> Result<&HandoffRecord, HandoffError> {
         if successor_sdk_lease_epoch <= old_sdk_lease_epoch {
             return Err(HandoffError::EpochNotAdvanced);
@@ -248,11 +275,13 @@ impl CapabilityLeaseHandoffStore {
             old_dispatch_id: old_dispatch_id.into(),
             old_sdk_lease_id: old_sdk_lease_id.into(),
             old_sdk_lease_epoch,
+            old_sdk_resource_id: old_sdk_resource_id.into(),
             old_resource_lease_id: old_resource_lease_id.into(),
             old_resource_fencing_epoch,
             successor_dispatch_id: successor_dispatch_id.into(),
             successor_sdk_lease_id: successor_sdk_lease_id.into(),
             successor_sdk_lease_epoch,
+            successor_sdk_resource_id: successor_sdk_resource_id.into(),
             phase: HandoffPhase::RouteWithdrawalIntent,
             revision: 1,
         };
@@ -477,9 +506,11 @@ fn validate(r: &HandoffRecord) -> Result<(), HandoffError> {
         &r.handoff_id,
         &r.old_dispatch_id,
         &r.old_sdk_lease_id,
+        &r.old_sdk_resource_id,
         &r.old_resource_lease_id,
         &r.successor_dispatch_id,
         &r.successor_sdk_lease_id,
+        &r.successor_sdk_resource_id,
     ]
     .iter()
     .any(|s| s.is_empty() || s.len() > 128)
@@ -511,11 +542,27 @@ fn same_handoff_identity(a: &HandoffRecord, b: &HandoffRecord) -> bool {
         && a.old_dispatch_id == b.old_dispatch_id
         && a.old_sdk_lease_id == b.old_sdk_lease_id
         && a.old_sdk_lease_epoch == b.old_sdk_lease_epoch
+        && a.old_sdk_resource_id == b.old_sdk_resource_id
         && a.old_resource_lease_id == b.old_resource_lease_id
         && a.old_resource_fencing_epoch == b.old_resource_fencing_epoch
         && a.successor_dispatch_id == b.successor_dispatch_id
         && a.successor_sdk_lease_id == b.successor_sdk_lease_id
         && a.successor_sdk_lease_epoch == b.successor_sdk_lease_epoch
+        && a.successor_sdk_resource_id == b.successor_sdk_resource_id
+}
+
+fn dispatch_contains_lease(
+    dispatch: &CapabilityDispatchRecord,
+    resource_id: &str,
+    lease_id: &str,
+    epoch: u64,
+) -> bool {
+    dispatch.sdk_leases.iter().any(|lease| {
+        lease.use_kind == crate::capability_dispatch::SdkLeaseUse::Exclusive
+            && lease.resource_id == resource_id
+            && lease.lease_id == lease_id
+            && lease.epoch == Some(epoch)
+    })
 }
 
 #[cfg(unix)]
@@ -581,7 +628,9 @@ fn open_snapshot(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capability_dispatch::{QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease};
+    use crate::capability_dispatch::{
+        QualifiedRef, SdkLeaseScope, SdkLeaseScopeKind, SdkServiceDispatchLease,
+    };
     use crate::placement_model::ResourceVector;
     use std::collections::BTreeSet;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -602,8 +651,10 @@ mod tests {
         dir.join("handoff.json")
     }
     fn begin(s: &mut CapabilityLeaseHandoffStore) {
-        s.begin("h1", "d1", "sdk1", 8, "os1", 40, "d2", "sdk2", 9)
-            .unwrap();
+        s.begin(
+            "h1", "d1", "sdk1", 8, "grid", "os1", 40, "d2", "sdk2", 9, "grid",
+        )
+        .unwrap();
     }
     fn cleanup(path: &Path) {
         let _ = fs::remove_file(path);
@@ -675,7 +726,7 @@ mod tests {
         store.acknowledge_old_owner("h1", "os1", 41, true).unwrap();
         let handoff = store.get("h1").unwrap();
         let dispatch = CapabilityDispatchRecord {
-            schema_version: 3,
+            schema_version: 6,
             controller_id: "controller".into(),
             dispatch_id: "d1".into(),
             manifest_digest: "a".repeat(64),
@@ -692,14 +743,17 @@ mod tests {
                 mesh: "m".into(),
                 id: "s".into(),
             },
-            sdk_lease: SdkServiceDispatchLease {
+            sdk_leases: vec![SdkServiceDispatchLease {
+                resource_id: "grid".into(),
                 lease_id: "sdk1".into(),
+                use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                epoch: Some(8),
                 scope_kind: SdkLeaseScopeKind::Session,
-                scope: QualifiedRef {
+                scope: SdkLeaseScope::Qualified(QualifiedRef {
                     mesh: "m".into(),
                     id: "s".into(),
-                },
-            },
+                }),
+            }],
             ozma_workload_id: "workload1".into(),
             ozma_resource_lease_id: "os1".into(),
             ozma_resource_fencing_epoch: 40,
@@ -732,8 +786,14 @@ mod tests {
             },
             readiness: None,
         };
+        let mut mismatched_old = dispatch.clone();
+        mismatched_old.sdk_leases[0].epoch = Some(7);
+        assert!(
+            reconcile_handoff(handoff, &mismatched_old, None, &lifecycle, &resource_lease,)
+                .is_err()
+        );
         assert_eq!(
-            reconcile_handoff(handoff, &dispatch, &lifecycle, &resource_lease).unwrap(),
+            reconcile_handoff(handoff, &dispatch, None, &lifecycle, &resource_lease).unwrap(),
             HandoffRecovery::SuccessorBlocked
         );
         let released = ResourceLease {
@@ -747,12 +807,44 @@ mod tests {
             ..lifecycle
         };
         assert_eq!(
-            reconcile_handoff(handoff, &dispatch, &stopped, &released).unwrap(),
+            reconcile_handoff(handoff, &dispatch, None, &stopped, &released).unwrap(),
             HandoffRecovery::OldOwnerReleased
         );
         store.grant_successor("h1", "d2", "sdk2", 9).unwrap();
+        let successor = CapabilityDispatchRecord {
+            dispatch_id: "d2".into(),
+            sdk_leases: vec![SdkServiceDispatchLease {
+                resource_id: "grid".into(),
+                lease_id: "sdk2".into(),
+                use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                epoch: Some(9),
+                scope_kind: SdkLeaseScopeKind::Session,
+                scope: SdkLeaseScope::Qualified(QualifiedRef {
+                    mesh: "m".into(),
+                    id: "s".into(),
+                }),
+            }],
+            ..dispatch.clone()
+        };
+        let mut mismatched_successor = successor.clone();
+        mismatched_successor.sdk_leases[0].epoch = Some(8);
+        assert!(reconcile_handoff(
+            store.get("h1").unwrap(),
+            &dispatch,
+            Some(&mismatched_successor),
+            &stopped,
+            &released,
+        )
+        .is_err());
         assert_eq!(
-            reconcile_handoff(store.get("h1").unwrap(), &dispatch, &stopped, &released).unwrap(),
+            reconcile_handoff(
+                store.get("h1").unwrap(),
+                &dispatch,
+                Some(&successor),
+                &stopped,
+                &released,
+            )
+            .unwrap(),
             HandoffRecovery::SuccessorGranted
         );
         drop(store);

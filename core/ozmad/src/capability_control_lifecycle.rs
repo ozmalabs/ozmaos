@@ -801,6 +801,8 @@ mod authorization_boundary_tests {
                 sdk_leases: vec![SdkServiceDispatchLease {
                     resource_id: "pty".into(),
                     lease_id: "sdk-lease-a".into(),
+                    use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                    epoch: Some(1),
                     scope_kind: SdkLeaseScopeKind::Session,
                     scope: crate::capability_dispatch::SdkLeaseScope::Qualified(qualified(
                         "session-a",

@@ -261,7 +261,7 @@ dispatch result or qualification is claimed; see the A4 row in
 |---|---|---|
 | Caller and grants | The QEMU O1 framed-transport probe binds kernel PID/UID/GID to a fixture-only allowlist and fixed test context. Existing local broker paths bind peer credentials and app/session context. | Production controller identity and authenticated provider grant are not composed. Verify both controller scope and provider grant at every effect boundary, including revocation/in-flight-effect behavior. |
 | Manifest to instance and lease | `CapabilityDispatchRecord` durably joins qualified controller/principal/instance/session identities, manifest/template, SDK lease ID/scope, workload ID, `ResourceLease` ID and OS fencing epoch. The shared P2 fixture supplies trusted manifest/admission decisions synthetically. | No production controller capability-manifest/dispatch-template resolver or authenticated admission mapping. The A44 QREF/provider-grant proposal remains a candidate, not an agreed/promoted consumer contract. |
-| Lease delivery and launch | QEMU/native P2 gives a one-use launch secret to the exact authenticated child. `register_worker_leases` validates a complete SDK lease vector against a typed resolver and can deliver a development ABI 1.1 registration frame. `ResourceLease` and fence records reserve and drain OS resources. | No production trusted manifest/grant resolver or provider enforcement of SDK epochs on every effect. A one-use launch secret is not a service lease, and the OS fencing epoch cannot substitute for an SDK lease epoch. Hot-swap needs old-owner fence plus exact drain acknowledgement before next-owner grant; Ozmad has no generic handoff record. |
+| Lease delivery and launch | QEMU/native P2 gives a one-use launch secret to the exact authenticated child. `register_worker_leases` validates a complete SDK lease vector against a typed resolver and can deliver a development ABI 1.1 registration frame. `SdkServiceDispatchLease.epoch` is durable and is bound through launch and readiness; the worker handshake candidate is version 7. `ResourceLease` and fence records reserve and drain OS resources. | No production trusted manifest/grant resolver or provider enforcement of SDK epochs on every effect. A one-use launch secret is not a service lease, and the OS fencing epoch cannot substitute for an SDK lease epoch. Hot-swap handoff has a durable model but is not connected to route withdrawal, O1 lifecycle, successor reservation, or effects. |
 | Dispatch to mutation | O1 framed `UnixStream::pair` exercises Capabilities, Prepare, Start/exact retry, Observe, Reconcile, Revoke, Stop and Cancel against the development lifecycle handler. Prepare receives a trusted fixture-resolved `CapabilityPrepareRequest` out of band, commits the desired revision/resource lease with no spawn, and persists through the QEMU receipt wrapper. A dropped Start reply replays the exact terminal response after journal reopen with one inner start effect and one owner. Reconcile reports recovery without readmission/replacement; Revoke uses signed revocation and fence/drain. The fixture-only authorizer and grant are synthetic. | Production manifest/admission and provider-grant resolution, receipt policy/durability, production endpoint installation, actual Ozmad Supervisor restart adoption, and Kiro's `WorkloadBackend` adapter remain separate gates. |
 | Mutation to observed state and cleanup | Authenticated worker readiness is bound to exact child/dispatch/generation/lease and replayed after journal reopen. Revoke, fence/drain, late-readiness denial and cgroup cleanup are covered; same-owner readmission returns `RecoveryRequired` without replacement. | No controller event/state correlation through the Kiro adapter, no Ozmad Supervisor restart adoption, and no proof of stale-handle rejection across the joined production boundary. Hard containment is proven only in the opt-in cgroup guest. |
 
@@ -631,9 +631,9 @@ OzmaOS-only fixture result is recorded in
 [`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).
 The development P2 sequence is captured in
 [`capability-worker-lifecycle-v1.json`](test-vectors/capability-worker-lifecycle-v1.json).
-Its latest revision adds a request ID for O1 Reconcile; SHA-256 is
-`545bde19801149c67da641cdcbe1d743b6b202d5fd2308f2228e8dc6e6c1dfbc`.
-Earlier evidence uses the preceding fixture digest
+The current candidate adds SDK lease epoch 1; SHA-256 is
+`8066c71575d29bd5cde9b0040b8db06d18dd27379175cdd0df7e0ff9feeece73`.
+Earlier QEMU evidence used fixture digest
 `e9af0784cba805531ccea53c3698aeec421bf5f740bcbc8d76edcc8903033b69`. This is
 a candidate shared fixture for Kiro's host adapter and Ozmad, not an SDK wire
 contract; it uses synthetic test grants and calls out the A44 identity proposal
@@ -5872,19 +5872,21 @@ generation/epoch anti-reuse guard are volatile across Supervisor restart.
 Restart therefore fails closed without same-owner worker adoption. Durable
 hot-swap reservation and transfer remain open.
 
-**A4.4 hand-off candidate (2026-12-17).** `core/ozmad/src/capability_lease_handoff.rs`
-adds a versioned, single-writer durable barrier for `overlap: forbid`: persist
+**A4.4 hand-off candidate (2026-12-17).** Unix builds expose
+`core/ozmad/src/capability_lease_handoff.rs`, a versioned, flock-protected,
+single-writer durable barrier for `overlap: forbid`: persist
 route-withdrawal intent, record withdrawal, persist a newer OS fencing intent,
 accept only an exact old resource-lease acknowledgement with effects drained,
 then grant the named successor only at a strictly newer SDK lease epoch. The
-SDK lease epoch and `ResourceLease.fencing_token` are separate fields and
-checks. Reopen tests cut after each durable phase; reconciliation cross-checks
-the hand-off journal against the old dispatch lifecycle and resource-lease
-journal. This is a candidate state machine, not yet composed with route
-withdrawal, `CapabilityWorkerControl`, successor reservation, or the O1
-effect path. The successor SDK epoch is recorded by the hand-off journal; the
-dispatch/worker lease record does not yet carry it. Therefore effect-wide
-epoch enforcement and production hand-off remain open.
+SDK epoch is stored in `SdkServiceDispatchLease` and carried by the worker
+launch binding and readiness echo; the dispatch envelope and record schemas
+are bumped with no legacy reader. `ResourceLease.fencing_token` remains a
+separate value. Reopen tests cut after each hand-off phase; reconciliation
+cross-checks old and successor dispatch records plus the resource-lease
+journal, including exact SDK lease IDs and epochs. This candidate state
+machine is not yet composed with route withdrawal, `CapabilityWorkerControl`,
+successor reservation, or the O1 effect path. Provider-side epoch enforcement
+and production hand-off remain open.
 
 Hosted run `49708538876` on `c520950` passed the joined 3B settings/fallback
 slice, provisional 2K source-report linkage, module-loader QEMU exercise,
@@ -6987,15 +6989,14 @@ synthetic fixture now match the current ordered lifecycle, all 88 unit tests
 pass, and the retained report validates locally with that correction. A hosted
 rerun is pending; keep 2C `in_progress` and qualification `none`.
 
-
 ### O1 lifecycle handler production build surface (2026-12-17)
 
 The durable capability launch, worker-control, receipt and lifecycle-handler
 modules are now available to ordinary Unix production builds instead of being
 hidden behind `test`/`qemu-smoke` cfg gates. This exposes the existing
-operation handler as a production composition surface; it does not install an
-authorized effect path. Production `main` still installs deny-all O1
-authorization and handling. Worker-channel peer checks, reconnect proof, and
+operation handler as a production composition surface; it does not install a
+lifecycle effect path. Production loads root-owned O1 authorization inputs
+when all are available and otherwise remains deny-all. Worker-channel peer checks, reconnect proof, and
 native-process recovery-candidate inspection and trusted existing-lease
 readmission proof are production-visible on Linux/macOS; native-process
 ownership transfer, the
@@ -7024,3 +7025,25 @@ provide grant issuance or a provider-grant effect gate. The `O1RuntimeConfig`
 strict-shape selector passed locally. Kiro's joined controller adapter P2 is
 still blocked on this no-effect backend composition and trusted membership and
 admission context; no P2 closure or qualification is claimed.
+### A4.4 SDK epoch binding follow-up (2026-12-17)
+
+The current Unix candidate persists `SdkServiceDispatchLease.epoch` in
+dispatch record schema 6 and dispatch journal envelope 7. Worker handshake
+version 7 carries use and epoch inside the exact launch lease vector; readiness
+must echo that vector unchanged. Exclusive leases require a nonzero epoch;
+shared leases require an absent epoch. The epoch field itself is required in
+serialized records, so omission is distinct from a shared lease's explicit
+`null`. Lease delivery matches the trusted manifest's use and checks the
+resolver's delivered epoch against the dispatch binding. The hand-off
+recovery check now requires the old dispatch's exact SDK resource/lease/epoch,
+then requires an exact successor dispatch and strictly newer SDK epoch before
+it reports `SuccessorGranted`. These SDK epochs are distinct from
+`ResourceLease.fencing_token`.
+
+Focused dispatch, delivery, worker-channel, launch-registry, worker-control,
+and hand-off selectors pass. The durable hand-off module is available only on
+Unix, where its single-writer lock and private-file checks are implemented.
+Actual route withdrawal, successor lease reservation/grant composition, and
+provider effect-bound SDK epoch enforcement remain unwired and are still
+required for end-to-end A4.4 closure. No production hand-off or joined P2
+acceptance is claimed.

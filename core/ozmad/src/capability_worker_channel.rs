@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 6;
+pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 7;
 /// Local owner work may include fsync-backed lease readmission and receipt
 /// publication; it has its own bound after the client frame is received.
 pub const CAPABILITY_WORKER_RECONNECT_OWNER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -908,6 +908,8 @@ mod tests {
             sdk_leases: vec![crate::capability_dispatch::SdkServiceDispatchLease {
                 resource_id: "grid".into(),
                 lease_id: "sdk-grid".into(),
+                use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                epoch: Some(1),
                 scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
                 scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                     crate::capability_dispatch::QualifiedRef {
@@ -1052,6 +1054,8 @@ mod tests {
             sdk_leases: vec![crate::capability_dispatch::SdkServiceDispatchLease {
                 resource_id: "grid".into(),
                 lease_id: "sdk-grid".into(),
+                use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                epoch: Some(1),
                 scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
                 scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                     crate::capability_dispatch::QualifiedRef {
@@ -1185,6 +1189,8 @@ mod tests {
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "pty".into(),
                     lease_id: "sdk-worker".into(),
+                    use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                    epoch: Some(1),
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
                     scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                         crate::capability_dispatch::QualifiedRef {
@@ -1196,6 +1202,8 @@ mod tests {
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "host-keys".into(),
                     lease_id: "sdk-worker-2".into(),
+                    use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                    epoch: Some(1),
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Principal,
                     scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                         crate::capability_dispatch::QualifiedRef {
@@ -1281,6 +1289,8 @@ mod tests {
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "pty".into(),
                     lease_id: "sdk-worker".into(),
+                    use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                    epoch: Some(44),
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
                     scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                         crate::capability_dispatch::QualifiedRef {
@@ -1292,6 +1302,8 @@ mod tests {
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "host-keys".into(),
                     lease_id: "sdk-worker-2".into(),
+                    use_kind: crate::capability_dispatch::SdkLeaseUse::Shared,
+                    epoch: None,
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Principal,
                     scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                         crate::capability_dispatch::QualifiedRef {
@@ -1407,6 +1419,8 @@ mod tests {
             sdk_leases: vec![crate::capability_dispatch::SdkServiceDispatchLease {
                 resource_id: "pty".into(),
                 lease_id: "sdk-worker".into(),
+                use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                epoch: Some(1),
                 scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
                 scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                     crate::capability_dispatch::QualifiedRef {
@@ -1468,6 +1482,8 @@ mod tests {
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "pty".into(),
                     lease_id: "sdk-worker".into(),
+                    use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                    epoch: Some(1),
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
                     scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                         crate::capability_dispatch::QualifiedRef {
@@ -1479,6 +1495,8 @@ mod tests {
                 crate::capability_dispatch::SdkServiceDispatchLease {
                     resource_id: "host-keys".into(),
                     lease_id: "sdk-worker-2".into(),
+                    use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                    epoch: Some(1),
                     scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Principal,
                     scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                         crate::capability_dispatch::QualifiedRef {
@@ -1560,6 +1578,16 @@ mod tests {
 
         wrong.sdk_leases = binding.sdk_leases.clone();
         wrong.sdk_leases.pop();
+        write_json_frame(&mut client, &wrong);
+        assert_eq!(
+            receive_bound_readiness(&mut server, Duration::from_secs(1), &registry, &session, 9,)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        wrong.sdk_leases = binding.sdk_leases.clone();
+        wrong.sdk_leases[0].epoch = Some(2);
         write_json_frame(&mut client, &wrong);
         assert_eq!(
             receive_bound_readiness(&mut server, Duration::from_secs(1), &registry, &session, 9,)

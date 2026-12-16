@@ -23,6 +23,8 @@
     "templateId": "grid.read",
     "serviceDispatchLease": {
       "leaseId": "sdk-lease-p2-grid",
+      "epoch": 1,
+      "useKind": "exclusive",
       "scopeKind": "session",
       "scope": {
         "mesh": "mesh-a",

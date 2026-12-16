@@ -335,7 +335,7 @@ mod tests {
             id: "session-1".into(),
         };
         CapabilityDispatchRecord {
-            schema_version: 5,
+            schema_version: 6,
             controller_id: controller_id.into(),
             dispatch_id: "dispatch-1".into(),
             manifest_digest: "a".repeat(64),
@@ -352,6 +352,8 @@ mod tests {
             sdk_leases: vec![SdkServiceDispatchLease {
                 resource_id: "pty".into(),
                 lease_id: "sdk-lease-1".into(),
+                use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                epoch: Some(1),
                 scope_kind: SdkLeaseScopeKind::Session,
                 scope: crate::capability_dispatch::SdkLeaseScope::Qualified(session),
             }],

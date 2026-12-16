@@ -1804,6 +1804,12 @@ pub(crate) mod tests {
         SdkServiceDispatchLease {
             resource_id: "pty".into(),
             lease_id: lease["leaseId"].as_str().unwrap().to_owned(),
+            use_kind: match lease["useKind"].as_str().unwrap() {
+                "exclusive" => crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                "shared" => crate::capability_dispatch::SdkLeaseUse::Shared,
+                value => panic!("unknown fixture SDK lease use {value}"),
+            },
+            epoch: lease["epoch"].as_u64().filter(|epoch| *epoch > 0),
             scope_kind: match lease["scopeKind"].as_str().unwrap() {
                 "principal" => SdkLeaseScopeKind::Principal,
                 "session" => SdkLeaseScopeKind::Session,
@@ -2828,6 +2834,10 @@ pub(crate) mod tests {
                                 .as_str()
                                 .unwrap()
                                 .to_owned(),
+                            use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                            epoch: fixture["identity"]["serviceDispatchLease"]["epoch"]
+                                .as_u64()
+                                .filter(|epoch| *epoch > 0),
                             scope_kind: match fixture["identity"]["serviceDispatchLease"]
                                 ["scopeKind"]
                                 .as_str()
@@ -3322,6 +3332,8 @@ pub(crate) mod tests {
                         sdk_leases: vec![SdkServiceDispatchLease {
                             resource_id: sdk_lease.resource_id.clone(),
                             lease_id: sdk_lease.lease_id.clone(),
+                            use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                            epoch: Some(1),
                             scope_kind: SdkLeaseScopeKind::Session,
                             scope: serde_json::from_value::<SdkLeaseScope>(
                                 fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
@@ -3685,6 +3697,8 @@ pub(crate) mod tests {
         let sdk_lease = SdkServiceDispatchLease {
             resource_id: "pty".into(),
             lease_id: "sdk-lease-1".into(),
+            use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+            epoch: Some(1),
             scope_kind: SdkLeaseScopeKind::Session,
             scope: crate::capability_dispatch::SdkLeaseScope::Qualified(QualifiedRef {
                 mesh: "mesh-a".into(),
@@ -3895,6 +3909,8 @@ pub(crate) mod tests {
                         sdk_leases: vec![SdkServiceDispatchLease {
                             resource_id: "pty".into(),
                             lease_id: "sdk-lease-revoke".into(),
+                            use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                            epoch: Some(1),
                             scope_kind: SdkLeaseScopeKind::Session,
                             scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                                 QualifiedRef {
@@ -4050,6 +4066,8 @@ pub(crate) mod tests {
                         sdk_leases: vec![SdkServiceDispatchLease {
                             resource_id: "pty".into(),
                             lease_id: "sdk-lease-uncertain".into(),
+                            use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                            epoch: Some(1),
                             scope_kind: SdkLeaseScopeKind::Session,
                             scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                                 QualifiedRef {
@@ -5636,6 +5654,8 @@ pub(crate) mod tests {
         let sdk_lease = SdkServiceDispatchLease {
             resource_id: "grid".into(),
             lease_id: "sdk-grid-lease".into(),
+            use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+            epoch: Some(1),
             scope_kind: SdkLeaseScopeKind::Session,
             scope: SdkLeaseScope::Qualified(QualifiedRef {
                 mesh: "mesh-local".into(),

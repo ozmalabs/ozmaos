@@ -844,6 +844,8 @@ mod tests {
             sdk_leases: vec![crate::capability_dispatch::SdkServiceDispatchLease {
                 resource_id: "pty".into(),
                 lease_id: "sdk-lease-1".into(),
+                use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                epoch: Some(1),
                 scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
                 scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                     crate::capability_dispatch::QualifiedRef {
@@ -1456,7 +1458,7 @@ mod tests {
             id: "session-1".into(),
         };
         let dispatch_record = CapabilityDispatchRecord {
-            schema_version: 5,
+            schema_version: 6,
             controller_id: "controller-east".into(),
             dispatch_id: DISPATCH.into(),
             manifest_digest: "a".repeat(64),
@@ -1473,6 +1475,8 @@ mod tests {
             sdk_leases: vec![SdkServiceDispatchLease {
                 resource_id: "grid".into(),
                 lease_id: "sdk-grid-lease".into(),
+                use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                epoch: Some(1),
                 scope_kind: SdkLeaseScopeKind::Session,
                 scope: SdkLeaseScope::Qualified(session),
             }],

@@ -5,7 +5,7 @@
 //! input, resolve provider grants, or enforce the granted resource. Callers
 //! must keep those responsibilities at their respective trust boundaries.
 
-use crate::capability_dispatch::SdkServiceDispatchLease;
+use crate::capability_dispatch::{SdkLeaseUse, SdkServiceDispatchLease};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
@@ -112,7 +112,30 @@ impl ResolvedCapabilityLeaseDelivery {
         if required != bound || required.len() != self.manifest_leases.len() {
             return Err(LeaseDeliveryError::BindingMismatch);
         }
-        validate_delivery(&self.manifest_leases, &self.delivered_leases)
+        validate_delivery(&self.manifest_leases, &self.delivered_leases)?;
+        for sdk in &request.sdk_leases {
+            let requirement = self
+                .manifest_leases
+                .iter()
+                .find(|lease| lease.id == sdk.resource_id)
+                .ok_or(LeaseDeliveryError::Missing)?;
+            let expected_use = match requirement.use_kind {
+                LeaseUse::Exclusive => SdkLeaseUse::Exclusive,
+                LeaseUse::Shared => SdkLeaseUse::Shared,
+            };
+            if sdk.use_kind != expected_use {
+                return Err(LeaseDeliveryError::EpochMismatch);
+            }
+            let delivered = self
+                .delivered_leases
+                .iter()
+                .find(|grant| grant.id == sdk.resource_id)
+                .ok_or(LeaseDeliveryError::Missing)?;
+            if delivered.epoch != sdk.epoch {
+                return Err(LeaseDeliveryError::EpochMismatch);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -445,6 +468,8 @@ mod tests {
         let sdk_lease = SdkServiceDispatchLease {
             resource_id: "resource-a".into(),
             lease_id: "sdk-lease-a".into(),
+            use_kind: SdkLeaseUse::Exclusive,
+            epoch: Some(73),
             scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
             scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
                 crate::capability_dispatch::QualifiedRef {
@@ -471,6 +496,20 @@ mod tests {
         };
         assert_eq!(resolved.validate_for(&request), Ok(()));
 
+        let mismatched_use = ResolvedCapabilityLeaseDelivery {
+            dispatch_id: request.dispatch_id.clone(),
+            generation: request.generation,
+            request_id: request.request_id.clone(),
+            manifest_digest: request.manifest_digest.clone(),
+            sdk_leases: request.sdk_leases.clone(),
+            manifest_leases: manifest(LeaseKind::Storage, LeaseUse::Shared),
+            delivered_leases: vec![grant(LeaseKind::Storage, Some(73))],
+        };
+        assert_eq!(
+            mismatched_use.validate_for(&request),
+            Err(LeaseDeliveryError::EpochMismatch)
+        );
+
         let mut changed_request = request.clone();
         changed_request.request_id = "register-a-9".into();
         assert_eq!(
@@ -482,6 +521,12 @@ mod tests {
         assert_eq!(
             resolved.validate_for(&changed_generation),
             Err(LeaseDeliveryError::BindingMismatch)
+        );
+        let mut changed_grant_epoch = resolved;
+        changed_grant_epoch.delivered_leases[0].epoch = Some(74);
+        assert_eq!(
+            changed_grant_epoch.validate_for(&request),
+            Err(LeaseDeliveryError::EpochMismatch)
         );
     }
 
