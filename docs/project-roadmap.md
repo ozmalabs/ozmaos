@@ -5634,3 +5634,14 @@ completion. The existing runtime listener has a same-thread polling seam, but
 the effect handler must be integrated into `RuntimeHandler` and its current
 admitted workload/backend owner. The development lifecycle handler cannot be
 placed alongside it because that would introduce a second mutable owner.
+
+Hosted Rust Core run `49701050240` on `ebc3757` is still exercising QEMU and
+native Windows jobs. Its Core local-conformance job failed workspace Clippy
+under Rust 1.100 on `filter_map(bool::then)` in provider recovery,
+`collapsible_if` in Prepared admission, and an eight-argument lifecycle
+authorization constructor. Those three diagnostics are corrected in the
+current tree: Pending effects use filter/map, the Prepared condition is
+collapsed, and lifecycle authorization receives a named trusted context
+record. Local `cargo clippy -p ozmad --all-targets --features qemu-smoke --
+-D warnings`, O1 control tests (28), and the synthetic P2 lifecycle test pass;
+the pushed rerun is still needed for workspace and hosted verification.

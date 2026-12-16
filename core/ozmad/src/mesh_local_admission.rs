@@ -2901,6 +2901,7 @@ mod tests {
     fn p2_shared_fixture_runs_with_native_process_and_authenticated_worker_channel() {
         use crate::capability_control_lifecycle::{
             AuthorizedCapabilityLifecycle, CapabilityLifecycleHandler,
+            VerifiedCapabilityLifecycleContext,
         };
         use crate::capability_control_protocol::{
             CapabilityControlHandler, CapabilityControlOperation, CapabilityControlRequest,
@@ -3134,14 +3135,16 @@ mod tests {
         let mut start_request = |operation_name: &str| {
             let request_id = step_request(operation_name);
             let authorization = AuthorizedCapabilityLifecycle::from_verified_policy(
-                CapabilityControlOperation::Start,
-                "controller-test",
-                dispatch_id.clone(),
-                request_id.clone(),
-                generation,
-                membership.clone(),
-                trusted.clone(),
-                time,
+                VerifiedCapabilityLifecycleContext {
+                    operation: CapabilityControlOperation::Start,
+                    controller_id: "controller-test".into(),
+                    dispatch_id: dispatch_id.clone(),
+                    request_id: request_id.clone(),
+                    generation,
+                    credential: membership.clone(),
+                    trusted: trusted.clone(),
+                    time,
+                },
             )
             .unwrap();
             let request = CapabilityControlRequest {
@@ -3213,14 +3216,16 @@ mod tests {
         assert!(exact_retry.replayed);
         let o1_observation = {
             let authorization = AuthorizedCapabilityLifecycle::from_verified_policy(
-                CapabilityControlOperation::Observe,
-                "controller-test",
-                dispatch_id.clone(),
-                "p2-native-observe-ready",
-                generation,
-                membership.clone(),
-                trusted.clone(),
-                time,
+                VerifiedCapabilityLifecycleContext {
+                    operation: CapabilityControlOperation::Observe,
+                    controller_id: "controller-test".into(),
+                    dispatch_id: dispatch_id.clone(),
+                    request_id: "p2-native-observe-ready".into(),
+                    generation,
+                    credential: membership.clone(),
+                    trusted: trusted.clone(),
+                    time,
+                },
             )
             .unwrap();
             let request = CapabilityControlRequest {
@@ -3330,14 +3335,16 @@ mod tests {
         let stop_request_id = step_request("stop");
         let stop_result = {
             let authorization = AuthorizedCapabilityLifecycle::from_verified_policy(
-                CapabilityControlOperation::Stop,
-                "controller-test",
-                dispatch_id.clone(),
-                stop_request_id.clone(),
-                generation,
-                membership.clone(),
-                trusted.clone(),
-                time,
+                VerifiedCapabilityLifecycleContext {
+                    operation: CapabilityControlOperation::Stop,
+                    controller_id: "controller-test".into(),
+                    dispatch_id: dispatch_id.clone(),
+                    request_id: stop_request_id.clone(),
+                    generation,
+                    credential: membership.clone(),
+                    trusted: trusted.clone(),
+                    time,
+                },
             )
             .unwrap();
             let request = CapabilityControlRequest {

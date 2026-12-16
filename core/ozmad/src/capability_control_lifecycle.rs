@@ -42,21 +42,32 @@ pub struct AuthorizedCapabilityLifecycle {
     prepare_request: Option<CapabilityPrepareRequest>,
 }
 
+pub(crate) struct VerifiedCapabilityLifecycleContext {
+    pub operation: CapabilityControlOperation,
+    pub controller_id: String,
+    pub dispatch_id: String,
+    pub request_id: String,
+    pub generation: u64,
+    pub credential: SignedMembershipCredential,
+    pub trusted: TrustedMeshLeaseContext,
+    pub time: LocalAdmissionTime,
+}
+
 impl AuthorizedCapabilityLifecycle {
     #[allow(dead_code)] // Called by the trusted O1 authorizer when composed.
     pub(crate) fn from_verified_policy(
-        operation: CapabilityControlOperation,
-        controller_id: impl Into<String>,
-        dispatch_id: impl Into<String>,
-        request_id: impl Into<String>,
-        generation: u64,
-        credential: SignedMembershipCredential,
-        trusted: TrustedMeshLeaseContext,
-        time: LocalAdmissionTime,
+        context: VerifiedCapabilityLifecycleContext,
     ) -> Result<Self, BrokerFault> {
-        let dispatch_id = dispatch_id.into();
-        let controller_id = controller_id.into();
-        let request_id = request_id.into();
+        let VerifiedCapabilityLifecycleContext {
+            operation,
+            controller_id,
+            dispatch_id,
+            request_id,
+            generation,
+            credential,
+            trusted,
+            time,
+        } = context;
         if !matches!(
             operation,
             CapabilityControlOperation::Capabilities
@@ -548,28 +559,32 @@ mod authorization_boundary_tests {
         let (credential, trusted, time) = trusted();
         assert_eq!(
             AuthorizedCapabilityLifecycle::from_verified_policy(
-                CapabilityControlOperation::Start,
-                "controller-test",
-                "dispatch-a",
-                "request-a",
-                0,
-                credential.clone(),
-                trusted.clone(),
-                time,
+                VerifiedCapabilityLifecycleContext {
+                    operation: CapabilityControlOperation::Start,
+                    controller_id: "controller-test".into(),
+                    dispatch_id: "dispatch-a".into(),
+                    request_id: "request-a".into(),
+                    generation: 0,
+                    credential: credential.clone(),
+                    trusted: trusted.clone(),
+                    time,
+                },
             )
             .err(),
             Some(BrokerFault::InvalidRequest)
         );
         assert_eq!(
             AuthorizedCapabilityLifecycle::from_verified_policy(
-                CapabilityControlOperation::Start,
-                "controller-test",
-                "",
-                "request-a",
-                1,
-                credential.clone(),
-                trusted.clone(),
-                time,
+                VerifiedCapabilityLifecycleContext {
+                    operation: CapabilityControlOperation::Start,
+                    controller_id: "controller-test".into(),
+                    dispatch_id: "".into(),
+                    request_id: "request-a".into(),
+                    generation: 1,
+                    credential: credential.clone(),
+                    trusted: trusted.clone(),
+                    time,
+                },
             )
             .err(),
             Some(BrokerFault::InvalidRequest)
@@ -578,14 +593,16 @@ mod authorization_boundary_tests {
         invalid_trusted.request_id.clear();
         assert_eq!(
             AuthorizedCapabilityLifecycle::from_verified_policy(
-                CapabilityControlOperation::Observe,
-                "controller-test",
-                "dispatch-a",
-                "request-a",
-                0,
-                credential,
-                invalid_trusted,
-                time,
+                VerifiedCapabilityLifecycleContext {
+                    operation: CapabilityControlOperation::Observe,
+                    controller_id: "controller-test".into(),
+                    dispatch_id: "dispatch-a".into(),
+                    request_id: "request-a".into(),
+                    generation: 0,
+                    credential,
+                    trusted: invalid_trusted,
+                    time,
+                },
             )
             .err(),
             Some(BrokerFault::InvalidRequest)
@@ -596,14 +613,16 @@ mod authorization_boundary_tests {
     fn prepare_request_must_bind_to_authorized_request_dispatch_and_operation() {
         let (credential, trusted, time) = trusted();
         let authorization = AuthorizedCapabilityLifecycle::from_verified_policy(
-            CapabilityControlOperation::Prepare,
-            "controller-test",
-            "dispatch-a",
-            "request-a",
-            0,
-            credential.clone(),
-            trusted.clone(),
-            time,
+            VerifiedCapabilityLifecycleContext {
+                operation: CapabilityControlOperation::Prepare,
+                controller_id: "controller-test".into(),
+                dispatch_id: "dispatch-a".into(),
+                request_id: "request-a".into(),
+                generation: 0,
+                credential: credential.clone(),
+                trusted: trusted.clone(),
+                time,
+            },
         )
         .unwrap();
         assert!(authorization
@@ -619,14 +638,16 @@ mod authorization_boundary_tests {
             .is_ok());
 
         let non_prepare = AuthorizedCapabilityLifecycle::from_verified_policy(
-            CapabilityControlOperation::Observe,
-            "controller-test",
-            "dispatch-a",
-            "request-a",
-            0,
-            credential,
-            trusted,
-            time,
+            VerifiedCapabilityLifecycleContext {
+                operation: CapabilityControlOperation::Observe,
+                controller_id: "controller-test".into(),
+                dispatch_id: "dispatch-a".into(),
+                request_id: "request-a".into(),
+                generation: 0,
+                credential,
+                trusted,
+                time,
+            },
         )
         .unwrap();
         assert!(non_prepare

@@ -5,7 +5,7 @@
 use crate::broker::{BrokerFault, PeerCredentials};
 use crate::broker_listener::BrokerListener;
 use crate::capability_control_lifecycle::{
-    AuthorizedCapabilityLifecycle, CapabilityLifecycleHandler,
+    AuthorizedCapabilityLifecycle, CapabilityLifecycleHandler, VerifiedCapabilityLifecycleContext,
 };
 use crate::capability_control_protocol::{
     self, CapabilityControlAuthorizer, CapabilityControlOperation, CapabilityControlRequest,
@@ -677,14 +677,16 @@ impl CapabilityControlAuthorizer for FixtureO1Authorizer {
             return Err(BrokerFault::Denied);
         }
         let authorized = AuthorizedCapabilityLifecycle::from_verified_policy(
-            request.operation,
-            "controller-test",
-            self.dispatch_id.clone(),
-            request.request_id.clone(),
-            self.generation,
-            self.credential.clone(),
-            self.trusted.clone(),
-            self.time,
+            VerifiedCapabilityLifecycleContext {
+                operation: request.operation,
+                controller_id: "controller-test".into(),
+                dispatch_id: self.dispatch_id.clone(),
+                request_id: request.request_id.clone(),
+                generation: self.generation,
+                credential: self.credential.clone(),
+                trusted: self.trusted.clone(),
+                time: self.time,
+            },
         )?;
         if request.operation == CapabilityControlOperation::Prepare {
             authorized.with_trusted_prepare_request(

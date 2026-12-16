@@ -615,19 +615,18 @@ impl ProviderGrantRegistry {
     pub fn pending_effects(&self) -> Vec<PendingProviderEffect> {
         self.effects
             .iter()
-            .filter_map(|(key, record)| {
-                matches!(record.state, EffectState::Pending).then(|| PendingProviderEffect {
-                    admission: EffectAdmission {
-                        controller: key.controller.clone(),
-                        target_capability: key.target_capability.clone(),
-                        target_generation: key.target_generation,
-                        request_or_delivery_id: key.request_or_delivery_id.clone(),
-                        effect_id: key.effect_id.clone(),
-                        target: record.target.clone(),
-                        payload_sha256: record.digest,
-                    },
+            .filter(|(_, record)| matches!(record.state, EffectState::Pending))
+            .map(|(key, record)| PendingProviderEffect {
+                admission: EffectAdmission {
+                    controller: key.controller.clone(),
+                    target_capability: key.target_capability.clone(),
+                    target_generation: key.target_generation,
+                    request_or_delivery_id: key.request_or_delivery_id.clone(),
+                    effect_id: key.effect_id.clone(),
                     target: record.target.clone(),
-                })
+                    payload_sha256: record.digest,
+                },
+                target: record.target.clone(),
             })
             .collect()
     }

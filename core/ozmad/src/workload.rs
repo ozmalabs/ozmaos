@@ -843,17 +843,17 @@ impl LocalWorkloadStore {
             {
                 return Err(WorkloadError::AdmissionReservationRequired);
             }
-            if record.desired.phase == DesiredPhase::Prepared && phase == DesiredPhase::Running {
-                if record.observed.phase == ObservedPhase::Running
+            if record.desired.phase == DesiredPhase::Prepared
+                && phase == DesiredPhase::Running
+                && (record.observed.phase == ObservedPhase::Running
                     || record.observed.phase == ObservedPhase::Failed
                     || record.observed.phase == ObservedPhase::Lost
                     || record.desired.backend != backend
                     || record.desired.artifact_digest != artifact_digest
                     || record.desired.requirements != requirements
-                    || record.desired.admission_reservation_id != admission_reservation_id
-                {
-                    return Err(WorkloadError::Lost);
-                }
+                    || record.desired.admission_reservation_id != admission_reservation_id)
+            {
+                return Err(WorkloadError::Lost);
             }
         }
 
