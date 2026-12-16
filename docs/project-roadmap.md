@@ -5396,10 +5396,8 @@ reached. The report SHA-256 is
 `5abc640e50f8d954f37df1b87ef92b9b89fc6d85f42443a991bf225bdfd771b4`; cleanup
 later succeeded, but the artifact has no last-state or service trace, so the
 cause remains unknown. Diagnostic capture now records the last SCM status or
-query error, workload startup/shutdown trace, and recent SCM System events in
-the hosted artifact. The Windows GNU test binary compiles without warnings;
-the diagnostic change still needs a native Windows rerun before attributing
-the cause or accepting the SCM gate.
+query error, workload startup/shutdown trace, and attempts to collect recent
+SCM System events. The Windows GNU test binary compiles without warnings.
 
 ### Hosted SCM diagnostic rerun (2026-12-16)
 
@@ -5412,9 +5410,13 @@ qualification=none. The previously failing `file_entry_cursor_authorization`
 case passed with successful signed grant revocation and restoration; the
 file-entry capacity and service-stop workload-drain cases also passed. The
 stop timeout did not reproduce, so the added last-status/trace/event
-diagnostics were not needed to explain this rerun. This is native development
-evidence only; full 2C remains open for the wider provider, concurrency,
-retention, other Windows editions, and physical durability matrix.
+diagnostics were not needed to explain this rerun. The artifact contained the
+validated lifecycle report but omitted the event file because the collector
+matched no events. Commit `460dc9c` now guarantees an explicit JSON `[]` file
+for that case; hosted validation of that collector change remains pending.
+This is native development evidence only; full 2C remains open for the wider
+provider, concurrency, retention, other Windows editions, and physical
+durability matrix.
 
 ### SDK A4 candidate conformance correction (2026-12-16)
 
