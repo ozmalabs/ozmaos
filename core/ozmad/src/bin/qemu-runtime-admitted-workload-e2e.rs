@@ -168,9 +168,12 @@ fn run_positive() -> io::Result<()> {
         || stopped["execution"] != "stopped"
         || stopped["capacity"] != "released"
     {
-        return Err(invalid(
-            "stop did not record observed termination and release admission capacity",
-        ));
+        return Err(invalid_owned(format!(
+            "stop response did not record observed termination and release admission capacity: disposition={:?}, execution={:?}, capacity={:?}",
+            stopped.get("disposition"),
+            stopped.get("execution"),
+            stopped.get("capacity"),
+        )));
     }
     let stopped_observed = exchange(
         "workload-get-after-stop",
@@ -215,9 +218,11 @@ fn run_positive() -> io::Result<()> {
     )
     .map_err(|error| invalid_owned(format!("reclaimed workload stop failed: {error}")))?;
     if reclaimed_stop["execution"] != "stopped" || reclaimed_stop["capacity"] != "released" {
-        return Err(invalid(
-            "reclaimed workload did not stop and release its claim",
-        ));
+        return Err(invalid_owned(format!(
+            "reclaimed workload did not stop and release its claim: execution={:?}, capacity={:?}",
+            reclaimed_stop.get("execution"),
+            reclaimed_stop.get("capacity"),
+        )));
     }
     std::fs::write(MARKER, b"storage-exclusive-conflict-stop-reclaim-passed\n")?;
     Ok(())
