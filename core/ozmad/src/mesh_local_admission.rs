@@ -1955,7 +1955,15 @@ pub(crate) mod tests {
             "ozma-mesh-local-admission-{}-{timestamp}-{sequence}",
             std::process::id()
         ));
-        fs::create_dir(&directory).unwrap();
+        fixtures_at(directory)
+    }
+
+    /// Reopen the deterministic development authority fixture from another
+    /// Supervisor process. The directory contains the durable lease and
+    /// workload journals; signing material remains test-only and is recreated
+    /// from fixed fixture bytes rather than persisted as production authority.
+    pub(crate) fn fixtures_at(directory: std::path::PathBuf) -> Fixtures {
+        fs::create_dir_all(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
         Fixtures {
             directory,

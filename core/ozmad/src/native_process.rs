@@ -2305,7 +2305,20 @@ static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "qemu-smoke")]
+    use crate::capability_launch::CapabilityLaunchRegistry;
+    #[cfg(feature = "qemu-smoke")]
+    use crate::capability_worker_channel::{
+        serve_worker_hello_shared_with_reconnect, NativeProcessWorkerPeerPolicy,
+    };
+    #[cfg(feature = "qemu-smoke")]
+    use serde_json::json;
+    #[cfg(feature = "qemu-smoke")]
+    use std::io::Read;
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(feature = "qemu-smoke")]
+    use std::os::unix::net::UnixListener;
     use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
@@ -2416,6 +2429,53 @@ exec /bin/sleep "$@" 2>> "$log"
         root: PathBuf,
         leaf: PathBuf,
         child: Child,
+    }
+
+    impl Drop for RecoveryFixture {
+        fn drop(&mut self) {
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    struct ChildGuard(Child);
+
+    #[cfg(feature = "qemu-smoke")]
+    impl std::ops::Deref for ChildGuard {
+        type Target = Child;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    impl std::ops::DerefMut for ChildGuard {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    struct DirectoryGuard(PathBuf);
+
+    #[cfg(feature = "qemu-smoke")]
+    impl Drop for DirectoryGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     type IdentityTamper = Box<dyn Fn(&mut RecoveryFixture)>;
@@ -2558,6 +2618,54 @@ exec /bin/sleep "$@" 2>> "$log"
         )?;
         configure_recovery_fixture(fixture, &mut backend)?;
         backend.recover_cgroup_ownership()?;
+        Ok(backend)
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    fn restart_fixture_backend(root: &Path) -> io::Result<NativeProcessBackend> {
+        let executable = std::env::current_exe()?;
+        let digest = digest_file(&executable)?;
+        let mut artifacts = ArtifactRegistry::new(unsafe { libc::geteuid() });
+        artifacts
+            .register(
+                RegisteredArtifact::new(
+                    digest,
+                    executable,
+                    vec![
+                        "--exact".into(),
+                        "native_process::tests::supervisor_process_restart_adopts_retained_worker"
+                            .into(),
+                        "--nocapture".into(),
+                    ],
+                    BTreeMap::new(),
+                )
+                .map_err(io::Error::other)?,
+            )
+            .map_err(io::Error::other)?;
+        let mut backend = NativeProcessBackend::open(root.join("native-process.json"), artifacts)
+            .map_err(io::Error::other)?;
+        let manager = CgroupManager::open_delegated(root.join("recovery-cgroup-root"), unsafe {
+            libc::geteuid()
+        })?;
+        let uid_allocator = WorkloadUidAllocator::open(
+            root.join("recovery-uids.json"),
+            100_000,
+            100_010,
+            unsafe { libc::geteuid() },
+        )?;
+        backend.cgroup = Some(CgroupLaunchConfig {
+            manager,
+            uid_allocator,
+            limits: Limits {
+                cpu_quota_us: 50_000,
+                cpu_period_us: 100_000,
+                memory_max_bytes: 1 << 20,
+                pids_max: 8,
+            },
+        });
+        backend
+            .recover_cgroup_ownership()
+            .map_err(io::Error::other)?;
         Ok(backend)
     }
 
@@ -2713,7 +2821,7 @@ exec /bin/sleep "$@" 2>> "$log"
         drop(backend);
         fixture.child.kill().unwrap();
         fixture.child.wait().unwrap();
-        fs::remove_dir_all(fixture.root).unwrap();
+        fs::remove_dir_all(&fixture.root).unwrap();
         fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
     }
 
@@ -2858,8 +2966,486 @@ exec /bin/sleep "$@" 2>> "$log"
         assert!(!reopened.adopted.contains_key(&id));
         assert_eq!(reopened.inspect(&id).unwrap().phase, ObservedPhase::Stopped);
         drop(reopened);
-        fs::remove_dir_all(fixture.root).unwrap();
+        fs::remove_dir_all(&fixture.root).unwrap();
         fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    #[test]
+    fn supervisor_process_restart_adopts_retained_worker() {
+        use crate::capability_dispatch::{
+            CapabilityDispatchRecord, CapabilityDispatchStore, QualifiedRef, SdkLeaseScope,
+            SdkLeaseScopeKind, SdkServiceDispatchLease,
+        };
+        use crate::mesh_local_admission::{tests as mesh_tests, MeshWorkloadSubmit};
+        use crate::resource_graph_lease::{FenceAcknowledgement, FenceCommand, ResourceLease};
+        use crate::workload::{BackendKind, WorkloadId};
+        use std::process::Stdio;
+
+        const TEST_NAME: &str =
+            "native_process::tests::supervisor_process_restart_adopts_retained_worker";
+        const DISPATCH_ID: &str = "dispatch-process-restart";
+        const WORKLOAD_ID: &str = "test-sleep";
+
+        if let Ok(role) = std::env::var("O1_RESTART_ROLE") {
+            let root = PathBuf::from(std::env::var_os("O1_RESTART_ROOT").unwrap());
+            match role.as_str() {
+                "worker" => restart_fixture_worker(&root),
+                "supervisor-one" => restart_fixture_supervisor_one(&root),
+                "supervisor-two" => restart_fixture_supervisor_two(&root, DISPATCH_ID, WORKLOAD_ID),
+                other => panic!("unknown restart fixture role: {other}"),
+            }
+            return;
+        }
+
+        fn wait_for(path: &Path, process: &mut Child) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if path.is_file() {
+                    return;
+                }
+                if let Some(status) = process.try_wait().unwrap() {
+                    panic!("fixture process exited before {}: {status}", path.display());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for {}", path.display());
+        }
+
+        let (old_journal, obsolete_artifact, _) = fixture();
+        let _ = fs::remove_file(obsolete_artifact);
+        let root = old_journal.parent().unwrap().to_path_buf();
+        let _directory_guard = DirectoryGuard(root.clone());
+        let executable = std::env::current_exe().unwrap();
+        let digest = digest_file(&executable).unwrap();
+        let journal = root.join("native-process.json");
+        let cgroup_root = root.join("recovery-cgroup-root");
+        let manager = fake_cgroup_manager(&cgroup_root);
+        let leaf = manager
+            .create(
+                &cgroup_leaf(WORKLOAD_ID),
+                Limits {
+                    cpu_quota_us: 50_000,
+                    cpu_period_us: 100_000,
+                    memory_max_bytes: 1 << 20,
+                    pids_max: 8,
+                },
+            )
+            .unwrap()
+            .path()
+            .to_path_buf();
+
+        let worker = Command::new(&executable)
+            .arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--nocapture")
+            .env("O1_RESTART_ROLE", "worker")
+            .env("O1_RESTART_ROOT", &root)
+            .env("OZMA_CAPABILITY_RECONNECT_HANDLE", TEST_RECONNECT_HANDLE)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        fs::write(leaf.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(leaf.join("cgroup.procs"), format!("{}\n", worker.id())).unwrap();
+
+        let mut fixture = RecoveryFixture {
+            journal: journal.clone(),
+            executable: executable.clone(),
+            digest: digest.clone(),
+            root: cgroup_root,
+            leaf,
+            child: worker,
+        };
+        // Persist the exact resource lease and dispatch that both fresh
+        // Supervisor processes must re-open and validate.
+        let mesh_dir = root.join("mesh-fixture");
+        let mesh = mesh_tests::fixtures_at(mesh_dir.clone());
+        let credential = mesh_tests::workload_credential(&mesh);
+        let mut trusted = mesh_tests::context(mesh.identity.clone());
+        trusted.request_id = "restart-owner-request".into();
+        trusted.workload_digest = digest.clone();
+        trusted.ttl_ms = 30_000;
+        let time = mesh_tests::admission_time(mesh.now, 1_800_000_100_000);
+        struct PrepareOnlyBackend;
+        impl crate::local_lease_coordinator::LocalLeaseBackend for PrepareOnlyBackend {
+            fn start(&mut self, _lease: &ResourceLease) -> Result<(), String> {
+                Err("unexpected start during restart fixture preparation".into())
+            }
+
+            fn fence_and_drain(
+                &mut self,
+                lease: &ResourceLease,
+                command: &FenceCommand,
+            ) -> Result<Option<FenceAcknowledgement>, String> {
+                Ok(Some(FenceAcknowledgement {
+                    node_id: lease.node_id.clone(),
+                    accepted_token: command.required_token,
+                    outstanding_effects_drained: true,
+                }))
+            }
+        }
+        let mut service = mesh_tests::build_workload_service(&mesh, false);
+        let lease = service
+            .prepare(
+                &mut PrepareOnlyBackend,
+                &credential,
+                &trusted,
+                MeshWorkloadSubmit {
+                    selected_node_id: "node-local".into(),
+                    request_id: "restart-workload-prepare".into(),
+                    expected_store_revision: 0,
+                    workload_id: WorkloadId::parse(WORKLOAD_ID).unwrap(),
+                    backend: BackendKind::NativeProcess,
+                    artifact_digest: digest.clone(),
+                },
+                time,
+            )
+            .unwrap();
+        let binding = AdoptionBinding {
+            dispatch_id: DISPATCH_ID.into(),
+            generation: 7,
+            fencing_epoch: lease.fencing_token,
+        };
+        prepare_recovery_journal_for_pid(&fixture, Some(binding), fixture.child.id());
+        fs::write(root.join("expected-resource-lease"), &lease.lease_id).unwrap();
+        let sdk_lease = SdkServiceDispatchLease {
+            resource_id: "grid".into(),
+            lease_id: "sdk-grid-process-restart".into(),
+            scope_kind: SdkLeaseScopeKind::Session,
+            scope: SdkLeaseScope::Qualified(QualifiedRef {
+                mesh: "mesh-test".into(),
+                id: "session-test".into(),
+            }),
+        };
+        let dispatch_path = root.join("dispatch.json");
+        let mut dispatches = CapabilityDispatchStore::open(&dispatch_path).unwrap();
+        dispatches
+            .prepare(
+                "restart-dispatch-prepare",
+                CapabilityDispatchRecord {
+                    schema_version: 5,
+                    controller_id: "controller-restart-fixture".into(),
+                    dispatch_id: DISPATCH_ID.into(),
+                    manifest_digest: "a".repeat(64),
+                    template_id: "grid.read".into(),
+                    principal: QualifiedRef {
+                        mesh: "mesh-test".into(),
+                        id: "principal-test".into(),
+                    },
+                    instance: QualifiedRef {
+                        mesh: "mesh-test".into(),
+                        id: "instance-test".into(),
+                    },
+                    session: QualifiedRef {
+                        mesh: "mesh-test".into(),
+                        id: "session-test".into(),
+                    },
+                    sdk_leases: vec![sdk_lease],
+                    ozma_workload_id: WORKLOAD_ID.into(),
+                    ozma_resource_lease_id: lease.lease_id.clone(),
+                    ozma_resource_fencing_epoch: lease.fencing_token,
+                },
+            )
+            .unwrap();
+        dispatches
+            .record_launch_issued("restart-launch", DISPATCH_ID, 7)
+            .unwrap();
+        dispatches
+            .record_start_intent(
+                "restart-start",
+                DISPATCH_ID,
+                7,
+                &lease.lease_id,
+                lease.fencing_token,
+            )
+            .unwrap();
+        dispatches
+            .record_uncertain("restart-uncertain", DISPATCH_ID)
+            .unwrap();
+        drop(dispatches);
+        drop(service);
+
+        let start_helper = |role: &str| {
+            Command::new(&executable)
+                .arg("--exact")
+                .arg(TEST_NAME)
+                .arg("--nocapture")
+                .env("O1_RESTART_ROLE", role)
+                .env("O1_RESTART_ROOT", &root)
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap()
+        };
+        let mut supervisor_one = ChildGuard(start_helper("supervisor-one"));
+        wait_for(&root.join("supervisor-one-ready"), &mut supervisor_one);
+        supervisor_one.kill().unwrap();
+        supervisor_one.wait().unwrap();
+
+        let mut supervisor_two = ChildGuard(start_helper("supervisor-two"));
+        wait_for(&root.join("supervisor-two-ready"), &mut supervisor_two);
+        fs::write(root.join("allow-worker-reconnect"), "go").unwrap();
+        wait_for(
+            &root.join("supervisor-two-adopted.json"),
+            &mut supervisor_two,
+        );
+
+        let audit: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("supervisor-two-adopted.json")).unwrap())
+                .unwrap();
+        assert_eq!(audit["pid"].as_u64(), Some(fixture.child.id() as u64));
+        assert_eq!(audit["held_or_adopted_owners"].as_u64(), Some(1));
+        assert_eq!(audit["receipt_replayed"], true);
+        assert_eq!(audit["dispatch_record_reopened"], true);
+        assert_eq!(audit["resource_lease_reopened"], true);
+        assert_eq!(audit["first_receipt"], audit["retry_receipt"]);
+        let starts = fs::read_to_string(root.join("worker-starts")).unwrap();
+        assert_eq!(starts.lines().count(), 1, "worker must not be relaunched");
+        assert_eq!(starts.trim(), fixture.child.id().to_string());
+
+        // The report is written only after a second authenticated reconnect
+        // returned the exact receipt committed by the first lost reply.
+        let persisted: PersistedJournal =
+            serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        let record = persisted
+            .records
+            .iter()
+            .find(|record| record.workload_id == WORKLOAD_ID)
+            .unwrap();
+        assert_eq!(record.pid, Some(fixture.child.id()));
+        assert_eq!(record.state, JournalState::Running);
+        let durable_receipt = record
+            .identity
+            .as_ref()
+            .and_then(|identity| identity.adoption_receipt.as_ref())
+            .map(|receipt| receipt.receipt_digest.as_str());
+        assert_eq!(durable_receipt, audit["retry_receipt"].as_str());
+        assert_eq!(
+            unsafe { libc::kill(fixture.child.id() as libc::pid_t, 0) },
+            0
+        );
+        eprintln!(
+            "p2-supervisor-process-restart=passed supervisor_one_pid={} supervisor_two_pid={} worker_pid={} launch_count=1 dispatch_reopened=true resource_lease_reopened=true receipt_replayed=true receipt_digest={} containment=synthetic-cgroup qualification=none",
+            supervisor_one.id(),
+            supervisor_two.id(),
+            fixture.child.id(),
+            durable_receipt.unwrap()
+        );
+
+        fixture.child.kill().unwrap();
+        fixture.child.wait().unwrap();
+        supervisor_two.kill().unwrap();
+        supervisor_two.wait().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    fn restart_fixture_worker(root: &Path) {
+        let pid = std::process::id();
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("worker-starts"))
+            .unwrap()
+            .write_all(format!("{pid}\n").as_bytes())
+            .unwrap();
+        while !root.join("allow-worker-reconnect").exists() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let socket = root.join("worker.sock");
+        let reconnect = std::env::var("OZMA_CAPABILITY_RECONNECT_HANDLE").unwrap();
+        for attempt in 0..20 {
+            let mut stream = match UnixStream::connect(&socket) {
+                Ok(stream) => stream,
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            };
+            let body = serde_json::to_vec(&json!({
+                "schema_version": crate::capability_worker_channel::CAPABILITY_WORKER_HANDSHAKE_VERSION,
+                "launch_handle": null,
+                "reconnect_handle": reconnect,
+            }))
+            .unwrap();
+            stream
+                .write_all(&(body.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&body).unwrap();
+            if attempt == 0 {
+                // Simulate a lost acceptance reply after the Supervisor has
+                // durably committed adoption.
+                stream.shutdown(std::net::Shutdown::Read).unwrap();
+                thread::sleep(Duration::from_millis(250));
+                drop(stream);
+                continue;
+            }
+            let mut prefix = [0u8; 4];
+            stream.read_exact(&mut prefix).unwrap();
+            let length = u32::from_be_bytes(prefix) as usize;
+            assert!((1..=4096).contains(&length));
+            let mut response = vec![0; length];
+            stream.read_exact(&mut response).unwrap();
+            let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
+            if response["accepted"] != true {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            assert_eq!(
+                response["binding"]["dispatch_id"],
+                "dispatch-process-restart"
+            );
+            assert_eq!(response["binding"]["generation"], 7);
+            fs::write(root.join("worker-accepted"), pid.to_string()).unwrap();
+            loop {
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+        panic!("worker did not reconnect to restarted Supervisor");
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    fn restart_fixture_supervisor_one(root: &Path) {
+        let backend = restart_fixture_backend(root).unwrap();
+        let id = crate::workload::WorkloadId::parse("test-sleep").unwrap();
+        assert_eq!(backend.held_recovery.len(), 1);
+        assert!(backend.held_recovery.contains_key(&id));
+        fs::write(root.join("supervisor-one-ready"), "holding previous owner").unwrap();
+        loop {
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    fn restart_fixture_supervisor_two(root: &Path, dispatch_id: &str, workload_id: &str) {
+        let backend = Arc::new(Mutex::new(restart_fixture_backend(root).unwrap()));
+        let id = crate::workload::WorkloadId::parse(workload_id).unwrap();
+        assert_eq!(backend.lock().unwrap().held_recovery.len(), 1);
+        let mesh = crate::mesh_local_admission::tests::fixtures_at(root.join("mesh-fixture"));
+        let credential = crate::mesh_local_admission::tests::workload_credential(&mesh);
+        let mut trusted = crate::mesh_local_admission::tests::context(mesh.identity.clone());
+        trusted.request_id = "restart-owner-request".into();
+        let record: PersistedJournal =
+            serde_json::from_slice(&fs::read(root.join("native-process.json")).unwrap()).unwrap();
+        trusted.workload_digest = record.records[0].artifact_digest.clone();
+        trusted.ttl_ms = 30_000;
+        let time = crate::mesh_local_admission::tests::admission_time(mesh.now, 1_800_000_100_000);
+        let service = crate::mesh_local_admission::tests::build_workload_service(&mesh, false);
+        let control = crate::capability_worker_control::CapabilityWorkerControl::open(
+            root.join("dispatch.json"),
+        )
+        .unwrap();
+        let entries = control.recovery_entries();
+        assert_eq!(
+            entries.len(),
+            1,
+            "fresh Supervisor must reopen one dispatch"
+        );
+        assert!(entries[0].recovery_required);
+        assert_eq!(entries[0].record.dispatch_id, dispatch_id);
+        assert_eq!(entries[0].record.ozma_workload_id, workload_id);
+        let expected_lease_id = fs::read_to_string(root.join("expected-resource-lease")).unwrap();
+        assert_eq!(entries[0].record.ozma_resource_lease_id, expected_lease_id);
+        let owner = crate::capability_control_lifecycle::QemuCapabilityWorkerReconnectOwner::new(
+            control,
+            service,
+            Arc::clone(&backend),
+        );
+        let authorized = crate::capability_control_lifecycle::AuthorizedCapabilityLifecycle::from_verified_policy(
+            crate::capability_control_lifecycle::VerifiedCapabilityLifecycleContext {
+                operation: crate::capability_control_protocol::CapabilityControlOperation::Reconcile,
+                controller_id: "controller-restart-fixture".into(),
+                dispatch_id: dispatch_id.into(),
+                request_id: "restart-current-authority".into(),
+                generation: 7,
+                credential,
+                trusted,
+                time,
+            },
+        )
+        .unwrap();
+        owner.set_current_authority(&authorized).unwrap();
+        let socket = root.join("worker.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let registry = Arc::new(Mutex::new(
+            CapabilityLaunchRegistry::new(socket.to_string_lossy().into_owned()).unwrap(),
+        ));
+        fs::write(root.join("supervisor-two-ready"), "fresh owner listening").unwrap();
+        let mut first_receipt = None;
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let policy_backend = Arc::clone(&backend);
+                    let mut policy = NativeProcessWorkerPeerPolicy::new(policy_backend);
+                    let result = serve_worker_hello_shared_with_reconnect(
+                        &mut stream,
+                        Duration::from_secs(2),
+                        &registry,
+                        &mut policy,
+                        Some(&owner),
+                    );
+                    let receipt = backend
+                        .lock()
+                        .unwrap()
+                        .records
+                        .get(&id)
+                        .and_then(|record| record.identity.as_ref())
+                        .and_then(|identity| identity.adoption_receipt.as_ref())
+                        .map(|receipt| receipt.receipt_digest.clone());
+                    let Some(receipt) = receipt else {
+                        assert!(result.is_err(), "worker must not authenticate before proof");
+                        continue;
+                    };
+                    if let Some(first) = first_receipt.as_ref() {
+                        if let Ok(session) = result {
+                            assert_eq!(first, &receipt, "exact retry must replay receipt");
+                            assert_eq!(session.binding().dispatch_id, dispatch_id);
+                            assert_eq!(
+                                backend.lock().unwrap().adopted.len(),
+                                1,
+                                "restart retry must preserve one backend owner"
+                            );
+                            let report = json!({
+                                "pid": session.peer().pid,
+                                "dispatch_id": dispatch_id,
+                                "generation": session.binding().generation,
+                                "held_or_adopted_owners": backend.lock().unwrap().adopted.len(),
+                                "receipt_replayed": true,
+                                "first_receipt": first,
+                                "retry_receipt": receipt,
+                                "dispatch_record_reopened": true,
+                                "resource_lease_reopened": true,
+                                "resource_lease_id": expected_lease_id,
+                            });
+                            fs::write(
+                                root.join("supervisor-two-adopted.json"),
+                                serde_json::to_vec_pretty(&report).unwrap(),
+                            )
+                            .unwrap();
+                            loop {
+                                thread::sleep(Duration::from_secs(1));
+                            }
+                        }
+                    } else {
+                        first_receipt = Some(receipt.clone());
+                        // Close an unexpectedly successful first response;
+                        // the worker intentionally does not read it and must
+                        // retry the same secret on a fresh stream.
+                        if let Ok(session) = result {
+                            registry.lock().unwrap().close_session(&session);
+                        }
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => panic!("restarted worker listener failed: {error}"),
+            }
+        }
     }
 
     #[cfg(feature = "qemu-smoke")]
@@ -3098,7 +3684,7 @@ exec /bin/sleep "$@" 2>> "$log"
         drop(owner);
         drop(registry);
         drop(policy);
-        fs::remove_dir_all(fixture.root).unwrap();
+        fs::remove_dir_all(&fixture.root).unwrap();
         fixture.child.kill().unwrap();
         fixture.child.wait().unwrap();
         fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
@@ -3129,7 +3715,7 @@ exec /bin/sleep "$@" 2>> "$log"
         drop(backend);
         fixture.child.kill().unwrap();
         fixture.child.wait().unwrap();
-        fs::remove_dir_all(fixture.root).unwrap();
+        fs::remove_dir_all(&fixture.root).unwrap();
         fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
     }
 
@@ -3292,7 +3878,7 @@ exec /bin/sleep "$@" 2>> "$log"
         drop(backend);
         fixture.child.kill().unwrap();
         fixture.child.wait().unwrap();
-        fs::remove_dir_all(fixture.root).unwrap();
+        fs::remove_dir_all(&fixture.root).unwrap();
         fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
     }
 
@@ -3483,7 +4069,7 @@ exec /bin/sleep "$@" 2>> "$log"
             drop(backend);
             fixture.child.kill().unwrap();
             fixture.child.wait().unwrap();
-            fs::remove_dir_all(fixture.root).unwrap();
+            fs::remove_dir_all(&fixture.root).unwrap();
             fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
         }
 
@@ -3504,7 +4090,7 @@ exec /bin/sleep "$@" 2>> "$log"
         drop(backend);
         fixture.child.kill().unwrap();
         fixture.child.wait().unwrap();
-        fs::remove_dir_all(fixture.root).unwrap();
+        fs::remove_dir_all(&fixture.root).unwrap();
         fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
     }
 
@@ -3531,7 +4117,7 @@ exec /bin/sleep "$@" 2>> "$log"
         drop(first);
         fixture.child.kill().unwrap();
         fixture.child.wait().unwrap();
-        fs::remove_dir_all(fixture.root).unwrap();
+        fs::remove_dir_all(&fixture.root).unwrap();
         fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
     }
 

@@ -6831,3 +6831,24 @@ ciphertext, expiry/revocation, rotation and retirement, and absence of the
 plaintext token in serialized journal bytes. This increment supplies the
 registry/keyring primitive; trusted production issuer configuration and
 composition remain open.
+
+### O1 retained-worker fresh-process adoption fixture (2026-12-17)
+
+The qemu-smoke selector
+`native_process::tests::supervisor_process_restart_adopts_retained_worker`
+now exercises a retained worker across two fresh Supervisor helper processes.
+The first helper opens and holds the identity-checked process candidate, then
+is killed. The second reopens the same native, dispatch, and resource-lease
+journals, verifies the recovery-required bindings, authenticates the worker's
+separate reconnect handle, commits and replays one durable adoption receipt,
+and establishes a session for the same PID. The first reply is deliberately
+lost; the exact retry returns the same receipt, and the worker start marker
+shows one launch. The focused test, formatting, diff checks, and
+warnings-denied qemu-smoke Clippy pass.
+
+This is a test/development process-boundary fixture with a pre-seeded live
+worker journal, synthetic cgroup-v2 filesystem and synthetic authority. It
+does not run `run_supervisor()`, boot QEMU, exercise the first-process launch
+path, establish kernel containment, or complete joined P2. Production O1
+issuer/owner composition, provider-grant effect authorization, Kiro's backend
+adapter and lease hot-swap transfer remain open.

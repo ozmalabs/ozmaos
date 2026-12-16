@@ -568,3 +568,36 @@ issuance, production listener composition, Kiro's `WorkloadBackend` adapter,
 provider grants/effect authorization, real cross-process Supervisor restart,
 and joined P2 acceptance remain open. Do not count this as A4 dispatch-to-
 workload or production O1 completion.
+
+### Fresh-process Supervisor owner restart fixture (2026-12-17)
+
+The qemu-smoke-only selector
+`native_process::tests::supervisor_process_restart_adopts_retained_worker`
+now exercises a real OS process boundary. The test seeds one live worker PID
+and the matching native-process, dispatch, and resource-lease journals. A
+separate Supervisor helper process opens the backend, identity-checks and
+holds that exact candidate, then the harness kills it. A second fresh process
+reopens the same journal files, verifies the persisted recovery-required
+dispatch and resource-lease identity, and starts the reconnect owner. The
+retained worker connects with its separate reconnect handle. Its first
+acceptance reply is deliberately lost; an exact retry establishes a session
+with the same PID and the same durable adoption receipt. The worker start log
+contains exactly one process launch.
+
+The focused test passed 1/1 in 19.40 seconds, formatting and diff checks
+passed, warnings-denied qemu-smoke Clippy passed, and the preceding in-process
+lost-acceptance retry selector passed 1/1. The emitted result recorded
+Supervisor helper PIDs `99574` and `100041`, retained worker PID `99567`,
+`dispatch_reopened=true`, `resource_lease_reopened=true`, `launch_count=1`,
+and receipt digest
+`b281a47bedb9e135985715b6e357d99ba9d919482a683585aee3ee772615aaf0`.
+
+This proves the development backend and reconnect owner can transfer the
+same retained process across two fresh helper processes using the same durable
+dispatch and lease records. The harness seeds the prior live-worker journal;
+it does not boot `run_supervisor()`, exercise the full launch path in the first
+process, or run in a QEMU guest. Its cgroup-v2 filesystem, membership and
+controller authority are synthetic. Production owner installation, trusted
+O1 issuer/policy, provider-effect grants, hard kernel containment, controller
+adapter integration, A4.4 hot-swap transfer, and joined P2 acceptance remain
+open; qualification remains `none`.
