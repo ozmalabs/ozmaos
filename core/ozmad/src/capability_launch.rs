@@ -137,6 +137,7 @@ pub struct CapabilityWorkerSession {
     key: [u8; 32],
     binding: CapabilityLaunchBinding,
     peer: PeerCredentials,
+    reconnected: bool,
 }
 
 impl CapabilityWorkerSession {
@@ -147,6 +148,12 @@ impl CapabilityWorkerSession {
     pub fn peer(&self) -> PeerCredentials {
         self.peer
     }
+
+    /// True only when this session was issued after the trusted retained-worker
+    /// adoption path, rather than a fresh one-use launch handle.
+    pub fn was_reconnected(&self) -> bool {
+        self.reconnected
+    }
 }
 
 impl std::fmt::Debug for CapabilityWorkerSession {
@@ -156,6 +163,7 @@ impl std::fmt::Debug for CapabilityWorkerSession {
             .field("key", &"[REDACTED]")
             .field("binding", &self.binding)
             .field("peer", &self.peer)
+            .field("reconnected", &self.reconnected)
             .finish()
     }
 }
@@ -311,6 +319,7 @@ impl CapabilityLaunchRegistry {
             key: session_key,
             binding,
             peer,
+            reconnected: false,
         })
     }
 
@@ -358,6 +367,7 @@ impl CapabilityLaunchRegistry {
             key: session_key,
             binding,
             peer,
+            reconnected: true,
         })
     }
 
@@ -573,6 +583,7 @@ mod tests {
             .authenticate(&handle, peer(), &mut CurrentUidPolicy)
             .unwrap();
         assert_eq!(session.binding(), &expected);
+        assert!(!session.was_reconnected());
         assert!(registry.session_is_active(&session, peer()));
         assert_eq!(registry.active_sessions(), 1);
         assert_eq!(
@@ -585,6 +596,20 @@ mod tests {
         assert_eq!(registry.fence_generation("dispatch-a", 7), Ok(1));
         assert!(!registry.session_is_active(&session, peer()));
         assert_eq!(registry.active_sessions(), 0);
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    #[test]
+    fn retained_worker_session_is_marked_reconnected() {
+        let mut registry =
+            CapabilityLaunchRegistry::new("/run/ozmad/capability.sock".into()).unwrap();
+        let expected = binding(7);
+        let session = registry
+            .open_reconnected_session(expected.clone(), peer())
+            .unwrap();
+        assert!(session.was_reconnected());
+        assert_eq!(session.binding(), &expected);
+        assert!(registry.session_is_active(&session, peer()));
     }
 
     #[test]

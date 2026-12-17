@@ -67,6 +67,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 const START_SCOPE: &str = "mesh.lease.start";
 const STOP_SCOPE: &str = "mesh.lease.stop";
@@ -490,6 +491,22 @@ impl CapabilityWorkerChannelHandler for ReadinessHandler {
         registry: Arc<Mutex<CapabilityLaunchRegistry>>,
         shutdown: Arc<AtomicBool>,
     ) {
+        if session.was_reconnected() {
+            let _ = fs::write(
+                self.debug_directory.join("server-stage"),
+                "worker_reconnected",
+            );
+            while !shutdown.load(Ordering::Acquire)
+                && !self.closed.load(Ordering::Acquire)
+                && registry
+                    .lock()
+                    .map(|guard| guard.session_is_active(session, session.peer()))
+                    .unwrap_or(false)
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            return;
+        }
         if let Err(error) = self
             .control_closed_rx
             .lock()
@@ -631,17 +648,25 @@ pub fn worker_entrypoint() -> io::Result<()> {
 
 fn worker_entrypoint_inner() -> io::Result<()> {
     worker_stage("read_launch_environment");
-    let socket = std::env::var(crate::workload::LaunchSecret::SOCKET_ENV)
-        .map_err(|_| invalid("launch socket env"))?;
-    let handle = std::env::var(crate::workload::LaunchSecret::HANDLE_ENV)
-        .map_err(|_| invalid("launch handle env"))?;
+    let socket = Zeroizing::new(
+        std::env::var(crate::workload::LaunchSecret::SOCKET_ENV)
+            .map_err(|_| invalid("launch socket env"))?,
+    );
+    let handle = Zeroizing::new(
+        std::env::var(crate::workload::LaunchSecret::HANDLE_ENV)
+            .map_err(|_| invalid("launch handle env"))?,
+    );
+    let reconnect_handle = std::env::var(crate::workload::LaunchSecret::RECONNECT_HANDLE_ENV)
+        .ok()
+        .map(Zeroizing::new);
     let evidence = std::env::var("P2_WORKER_READINESS").map_err(|_| invalid("readiness env"))?;
     worker_stage("connect");
-    let mut stream = UnixStream::connect(socket).map_err(|error| stage_error("connect", error))?;
+    let mut stream =
+        UnixStream::connect(socket.as_str()).map_err(|error| stage_error("connect", error))?;
     worker_stage("hello_write");
-    write_frame(
+    write_sensitive_worker_frame(
         &mut stream,
-        &json!({"schema_version":crate::capability_worker_channel::CAPABILITY_WORKER_HANDSHAKE_VERSION,"launch_handle":handle}),
+        &json!({"schema_version":crate::capability_worker_channel::CAPABILITY_WORKER_HANDSHAKE_VERSION,"launch_handle":handle.as_str()}),
     )
     .map_err(|error| stage_error("hello_write", error))?;
     worker_stage("hello_reply_read");
@@ -650,6 +675,7 @@ fn worker_entrypoint_inner() -> io::Result<()> {
     if response["accepted"] != true || response["binding"].is_null() {
         return Err(invalid("worker hello rejected"));
     }
+    let accepted_binding = response["binding"].clone();
     let mut evidence: serde_json::Value =
         serde_json::from_str(&evidence).map_err(|_| invalid("readiness JSON"))?;
     let binding = &response["binding"];
@@ -707,15 +733,112 @@ fn worker_entrypoint_inner() -> io::Result<()> {
     write_frame(&mut stream, &process_status)
         .map_err(|error| stage_error("process_status_write", error))?;
     worker_stage("wait_for_revoke_close");
-    let mut byte = [0; 1];
-    if stream
-        .read(&mut byte)
-        .map_err(|error| stage_error("wait_for_revoke_close", error))?
-        != 0
-    {
-        return Err(invalid("worker session did not close after revoke"));
+    wait_for_worker_session_close(
+        stream,
+        socket.as_str(),
+        reconnect_handle.as_deref().map(String::as_str),
+        &accepted_binding,
+    )
+}
+
+fn wait_for_worker_session_close(
+    mut stream: UnixStream,
+    socket: &str,
+    reconnect_handle: Option<&str>,
+    accepted_binding: &serde_json::Value,
+) -> io::Result<()> {
+    loop {
+        let mut byte = [0; 1];
+        match stream.read(&mut byte) {
+            Ok(0) => {}
+            Ok(_) => return Err(invalid("unexpected worker session data after readiness")),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::NotConnected
+                ) => {}
+            Err(error) => return Err(stage_error("worker_session_read", error)),
+        }
+        let reconnect_handle =
+            reconnect_handle.ok_or_else(|| invalid("worker reconnect handle unavailable"))?;
+        worker_stage("worker_reconnect_attempt");
+        stream = reconnect_worker_session(socket, reconnect_handle, accepted_binding)?;
+        worker_stage("worker_reconnected");
     }
-    Ok(())
+}
+
+fn reconnect_worker_session(
+    socket: &str,
+    reconnect_handle: &str,
+    accepted_binding: &serde_json::Value,
+) -> io::Result<UnixStream> {
+    let mut delay = Duration::from_millis(50);
+    loop {
+        let mut stream = match UnixStream::connect(socket) {
+            Ok(stream) => stream,
+            Err(_) => {
+                thread::sleep(delay);
+                delay = delay.saturating_mul(2).min(Duration::from_secs(2));
+                continue;
+            }
+        };
+        let io_timeout = Duration::from_secs(5);
+        stream.set_read_timeout(Some(io_timeout))?;
+        stream.set_write_timeout(Some(io_timeout))?;
+        let hello = json!({
+            "schema_version": crate::capability_worker_channel::CAPABILITY_WORKER_HANDSHAKE_VERSION,
+            "launch_handle": null,
+            "reconnect_handle": reconnect_handle,
+        });
+        if write_sensitive_worker_frame(&mut stream, &hello).is_err() {
+            thread::sleep(delay);
+            delay = delay.saturating_mul(2).min(Duration::from_secs(2));
+            continue;
+        }
+        let response = match read_frame(&mut stream) {
+            Ok(response) => response,
+            Err(_) => {
+                // The owner may have committed adoption before its reply was
+                // lost. Retry the same token; the durable receipt makes this
+                // exact retry idempotent.
+                thread::sleep(delay);
+                delay = delay.saturating_mul(2).min(Duration::from_secs(2));
+                continue;
+            }
+        };
+        if response["accepted"] == true {
+            if &response["binding"] != accepted_binding {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "reconnected worker binding changed",
+                ));
+            }
+            stream.set_read_timeout(None)?;
+            stream.set_write_timeout(None)?;
+            return Ok(stream);
+        }
+        thread::sleep(delay);
+        delay = delay.saturating_mul(2).min(Duration::from_secs(2));
+    }
+}
+
+fn write_sensitive_worker_frame(
+    stream: &mut UnixStream,
+    value: &serde_json::Value,
+) -> io::Result<()> {
+    let body = Zeroizing::new(serde_json::to_vec(value).map_err(io::Error::other)?);
+    if body.is_empty() || body.len() > 4096 {
+        return Err(invalid("sensitive worker frame bounds"));
+    }
+    stream
+        .write_all(&(body.len() as u32).to_be_bytes())
+        .map_err(|error| stage_error("sensitive_frame_length_write", error))?;
+    stream
+        .write_all(&body)
+        .map_err(|error| stage_error("sensitive_frame_body_write", error))
 }
 
 fn write_frame(stream: &mut UnixStream, value: &serde_json::Value) -> io::Result<()> {
@@ -1384,6 +1507,67 @@ fn read_o1_bytes_until(
 #[allow(clippy::items_after_test_module)] // The executable runner follows its shared fixture tests.
 mod tests {
     use super::*;
+
+    fn reconnect_socket(label: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "ozma-reconnect-{label}-{}-{nonce}.sock",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn worker_reconnect_retries_denial_with_same_token_and_rejects_binding_change() {
+        let binding = json!({"dispatch_id":"dispatch-a","generation":7});
+        let path = reconnect_socket("retry");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let expected_binding = binding.clone();
+        let server = thread::spawn(move || {
+            for (accepted, response_binding) in
+                [(false, serde_json::Value::Null), (true, expected_binding)]
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let hello = read_frame(&mut stream).unwrap();
+                assert_eq!(hello["reconnect_handle"], "original-secret");
+                assert!(hello["launch_handle"].is_null());
+                write_frame(
+                    &mut stream,
+                    &json!({"accepted":accepted,"binding":response_binding}),
+                )
+                .unwrap();
+            }
+        });
+        let stream =
+            reconnect_worker_session(path.to_str().unwrap(), "original-secret", &binding).unwrap();
+        server.join().unwrap();
+        drop(stream);
+        fs::remove_file(&path).unwrap();
+
+        let changed_path = reconnect_socket("changed-binding");
+        let listener = std::os::unix::net::UnixListener::bind(&changed_path).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let hello = read_frame(&mut stream).unwrap();
+            assert_eq!(hello["reconnect_handle"], "original-secret");
+            write_frame(
+                &mut stream,
+                &json!({
+                    "accepted":true,
+                    "binding":{"dispatch_id":"dispatch-b","generation":7}
+                }),
+            )
+            .unwrap();
+        });
+        let error =
+            reconnect_worker_session(changed_path.to_str().unwrap(), "original-secret", &binding)
+                .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        fs::remove_file(changed_path).unwrap();
+    }
 
     fn peer() -> PeerCredentials {
         PeerCredentials {

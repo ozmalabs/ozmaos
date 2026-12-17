@@ -8430,3 +8430,57 @@ OzmaOS durable renewal/fencing/retained-memory accounting, SDK RL1 fixtures,
 and Ozagia B3 consuming host authority while keeping `taskClaim.claimEpoch`
 separate from host `leaseEpoch` and `ResourceLease.fencing_token`. RL1/B3 and
 production O1 composition remain open; pins and approval gates are unchanged.
+
+### GE12 isolated replay revalidation (2026-12-18)
+
+On local main HEAD `a7e914a29f28a8af884a3cf590ab2746abc50580`, isolated
+replay passed `resource_graph_lease::durable_tests` 13/13,
+`local_lease_coordinator::tests` 5/5, and
+`native_process::tests::reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit`
+1/1. The worktree also contained separate uncommitted O1 protocol edits in
+`capability_launch.rs` and `capability_p2_cgroup_qemu.rs`; GE12 implementation
+files were unchanged.
+
+Coverage includes durable lease renewal/restart fencing with separate lease
+and OS fencing epochs, reservation release distinguished from sampled
+reclamation evidence, retained-sample recovery, denial before creating a fifth
+synthetic burst lease, and protected-service authorization through reopen and
+burst. Graphic Equalisation: recipient outcome is protected-service
+availability in isolated replay; host contribution is durable renewal,
+fencing, retained-capacity hold and restart-recoverable sample evidence;
+alternative cost is a 4 GiB request waiting for a competing claim to be fenced
+and drained, plus replay/recovery overhead. No live pressure was triggered.
+
+This remains model and fixture evidence: physical shared-allocation
+reclamation and real protected-service backend restart/recovery are not
+established. Handoff remains OzmaOS durable lease renewal, fencing and
+retained-memory accounting; SDK RL1 fixtures; and Ozagia B3 consuming host
+authority while keeping `taskClaim.claimEpoch` distinct from `leaseEpoch` and
+`ResourceLease.fencing_token`. Production O1 composition, SDK RL1 and Ozagia B3
+integration remain open. Pins and approval gates are unchanged; no hosted run,
+publication, merge, tag or pin change.
+
+### O1 retained-worker reconnect validation (2026-12-18)
+
+The local O1 worker-channel patch now retains the zeroized reconnect credential
+in the worker process, retries after a transient owner denial, and accepts a
+reconnect only when the returned launch binding exactly matches the original.
+A retained worker receives a session explicitly marked as reconnected so the
+QEMU readiness handler holds it for the adoption owner instead of waiting for a
+fresh Start. Fresh launch sessions remain distinguishable.
+
+On the local tree based on source HEAD `a7e914a29f28a8af884a3cf590ab2746abc50580` with O1 reconnect edits, the QEMU-gated supervisor process-restart/adoption replay
+passed 1/1 with launch count one and receipt digest
+`5fcbeeb439879e24473a866e5799523f66f81cb1f8eea83cc95b3637f3eb366c`. Focused
+reconnect retry/binding checks and the session marker check passed 1/1 each.
+`scripts/preflight.sh` and `CI=true scripts/check.sh` passed on the same
+worktree: 823 workspace tests, 26 SQLite tests, Clippy, release/musl builds,
+and build-only guest helpers. An initial compile failure for serializing
+`Zeroizing<String>` was corrected by serializing its string view.
+
+This is a synthetic-cgroup development replay, not a QEMU boot or production
+O1 endpoint adoption. The endpoint must still own the reconnect listener and
+recovery state across its own restart; production containment, trusted launch
+authority, and joined controller P2 remain open. The hosted O1 and 2C runs are
+successful on separate SHAs and do not attest this unpublished local candidate. No
+hosted run, push, publication, merge, tag, or pin change was made.
