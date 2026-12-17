@@ -354,6 +354,7 @@ impl LocalLeaseCoordinator {
         if !self.leases.authorize(
             &lease.lease_id,
             &lease.node_id,
+            lease.lease_epoch,
             lease.fencing_token,
             "start",
             now_ms,
@@ -449,12 +450,19 @@ impl LocalLeaseCoordinator {
         &self,
         lease_id: &str,
         node_id: &str,
+        lease_epoch: u64,
         fencing_token: u64,
         operation: &str,
         now_ms: u64,
     ) -> bool {
-        self.leases
-            .authorize(lease_id, node_id, fencing_token, operation, now_ms)
+        self.leases.authorize(
+            lease_id,
+            node_id,
+            lease_epoch,
+            fencing_token,
+            operation,
+            now_ms,
+        )
     }
 
     pub fn held_capacity(&self, node_id: &str) -> Option<ResourceVector> {
@@ -589,6 +597,7 @@ mod tests {
             issued_at_ms: 1,
             expires_at_ms: 100,
             fencing_token: 1,
+            lease_epoch: 1,
             phase: LeasePhase::Active,
         };
         {

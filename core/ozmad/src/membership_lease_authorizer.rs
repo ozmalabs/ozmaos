@@ -40,6 +40,7 @@ pub struct LeaseAuthorizationContext<'a> {
     pub expected_owner: &'a str,
     pub expected_issuer: &'a EnrollmentIdentity,
     pub operation: &'a str,
+    pub lease_epoch: u64,
     pub fencing_token: u64,
     pub now: SystemTime,
     pub now_ms: u64,
@@ -64,6 +65,7 @@ pub fn authorize_lease_operation(
     if !graph.authorize(
         context.lease_id,
         &credential.identity().node_id.0,
+        context.lease_epoch,
         context.fencing_token,
         context.operation,
         context.now_ms,
@@ -86,6 +88,9 @@ fn authorize_fields(
     }
     if lease.owner != context.expected_owner {
         return Err(MembershipLeaseError::OwnerMismatch);
+    }
+    if lease.lease_epoch != context.lease_epoch {
+        return Err(MembershipLeaseError::LeaseDenied);
     }
     if lease.issuer != context.expected_issuer.node_id.0
         || lease.node_id != context.expected_issuer.node_id.0
@@ -267,6 +272,7 @@ mod tests {
                 expected_owner: "tenant.app",
                 expected_issuer: &identity,
                 operation: "start",
+                lease_epoch: lease.lease_epoch,
                 fencing_token: lease.fencing_token,
                 now,
                 now_ms: 1_800_000_100_000,
@@ -284,6 +290,7 @@ mod tests {
                     expected_owner: "tenant.other",
                     expected_issuer: &identity,
                     operation: "start",
+                    lease_epoch: lease.lease_epoch,
                     fencing_token: lease.fencing_token,
                     now,
                     now_ms: 1_800_000_100_000,
@@ -306,6 +313,7 @@ mod tests {
                     expected_owner: "tenant.app",
                     expected_issuer: &identity,
                     operation: "start",
+                    lease_epoch: lease.lease_epoch,
                     fencing_token: lease.fencing_token,
                     now,
                     now_ms: 1_800_000_100_000,
@@ -326,6 +334,7 @@ mod tests {
                     expected_owner: "tenant.app",
                     expected_issuer: &identity,
                     operation: "start",
+                    lease_epoch: lease.lease_epoch,
                     fencing_token: lease.fencing_token,
                     now,
                     now_ms: 1_800_000_100_000,
@@ -344,6 +353,7 @@ mod tests {
                     expected_owner: "tenant.app",
                     expected_issuer: &identity,
                     operation: "delete",
+                    lease_epoch: lease.lease_epoch,
                     fencing_token: lease.fencing_token,
                     now,
                     now_ms: 1_800_000_100_000,
@@ -376,6 +386,7 @@ mod tests {
                     expected_owner: "tenant.app",
                     expected_issuer: &identity,
                     operation: "start",
+                    lease_epoch: lease.lease_epoch,
                     fencing_token: lease.fencing_token,
                     now,
                     now_ms: 1_800_000_100_000,

@@ -7349,10 +7349,10 @@ through journal reopen and synthetic burst admission. The focused
 the fifth is refused before a lease record is created. The protected service
 remains authorizable across reopen and after another lease is fenced and
 drained so the denied request can be admitted. This is isolated model replay,
-not live pressure or a backend recovery test. The current main model does not
-implement durable lease renewal or a separate lease epoch, so this run adds no
-renewal evidence; those remain open alongside host-measured retained-memory
-accounting and reclamation.
+not live pressure or a backend recovery test. At commit `a107a51` the current
+main model did not implement durable lease renewal or a separate lease epoch;
+the follow-up below adds model-level renewal evidence. Host-measured
+retained-memory accounting and reclamation remain open.
 
 Graphic Equalisation at this checkpoint: recipient outcome—the protected
 service keeps an authorized reservation through the modeled burst; host
@@ -7360,6 +7360,30 @@ contribution—the reserve and durable lease hold, with explicit fence and drain
 before reuse; alternative cost—one 4 GiB client waits until a competing claim
 is fenced and drained. Released reservation headroom is not measured
 reclamation. No live pressure was triggered.
+
+### GE12 durable lease renewal increment (2026-12-17)
+
+The current main worktree ports the already-reviewed renewal model into the
+local ResourceLease graph. `ResourceLeaseRenewalRequest` is an exact CAS over
+lease ID, owner, host `lease_epoch`, OS `fencing_token`, and prior expiry. A
+successful renewal extends expiry and increments only `lease_epoch`; it does
+not change the OS fencing token. Operation authorization requires both the
+current lease epoch and fencing token, so a stale pre-renewal epoch is denied.
+Renewal receipts persist with the graph so an exact retry after reopen returns
+the committed lease while changed and stale CAS requests fail. The graph
+journal format is version 2; version 1 snapshots fail closed as corrupt and
+are not silently rewritten.
+
+The durable graph selector passed 7/7, including renewal/reopen/retry, stale
+epoch denial, unchanged fencing token, expiry fencing after reopen, fenced
+release without reclamation, and protected-service burst recovery. All `ozmad`
+test targets compiled; `scripts/preflight.sh` and `CI=true scripts/check.sh`
+passed on the same source worktree. This is local model evidence; no hosted run
+was started for the change. SDK pins remain unchanged. Renewal is not yet
+composed into the production O1 endpoint or Ozagia B3, and the journal still
+has no persisted clock/boot epoch. Cross-supervisor monotonic continuity,
+cross-boot recovery, host-measured retained-memory accounting, physical
+reclamation, and real backend protected-service recovery remain open.
 
 ### Consolidated O1 / 2C hosted checkpoint (2026-12-17)
 

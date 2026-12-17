@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_LEASE_TTL_MS: u64 = 300_000;
 const MAX_RESOURCE_LEASES: usize = 4096;
-const JOURNAL_VERSION: u32 = 1;
+const JOURNAL_VERSION: u32 = 2;
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -46,6 +46,19 @@ pub struct ResourceLeaseRequest {
     pub ttl_ms: u64,
 }
 
+/// Host-owned durable renewal CAS. `expected_lease_epoch`, expiry, and OS
+/// fencing token are independent checks; renewal advances only lease epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceLeaseRenewalRequest {
+    pub lease_id: String,
+    pub owner: String,
+    pub expected_lease_epoch: u64,
+    pub expected_fencing_token: u64,
+    pub expected_expires_at_ms: u64,
+    pub ttl_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LeasePhase {
     Active,
@@ -68,7 +81,18 @@ pub struct ResourceLease {
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub fencing_token: u64,
+    /// Host renewal epoch; distinct from both SDK service lease epochs and
+    /// the OS fencing token.
+    pub lease_epoch: u64,
     pub phase: LeasePhase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LastRenewal {
+    request: ResourceLeaseRenewalRequest,
+    result_lease_epoch: u64,
+    result_expires_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +121,7 @@ pub enum ResourceLeaseError {
     NoEligibleNode,
     LeaseCapacity,
     LeaseNotFound,
+    RenewalConflict,
     FenceTokenExhausted,
 }
 
@@ -118,6 +143,8 @@ pub struct ResourceGraphLeaseModel {
     observation_sequences: BTreeMap<String, u64>,
     leases: BTreeMap<String, ResourceLease>,
     requests: BTreeMap<String, RequestReceipt>,
+    #[serde(default)]
+    last_renewals: BTreeMap<String, LastRenewal>,
     next_lease_id: u64,
     next_fencing_token: u64,
     max_leases: usize,
@@ -134,6 +161,7 @@ impl ResourceGraphLeaseModel {
             observation_sequences: BTreeMap::new(),
             leases: BTreeMap::new(),
             requests: BTreeMap::new(),
+            last_renewals: BTreeMap::new(),
             next_lease_id: 1,
             next_fencing_token: 1,
             max_leases,
@@ -286,6 +314,7 @@ impl ResourceGraphLeaseModel {
             issued_at_ms: now_ms,
             expires_at_ms,
             fencing_token: token,
+            lease_epoch: 1,
             phase: LeasePhase::Active,
         };
         self.leases.insert(lease_id.clone(), lease.clone());
@@ -296,12 +325,83 @@ impl ResourceGraphLeaseModel {
         Ok(lease)
     }
 
+    /// Durably extend one active host lease using an exact compare-and-swap.
+    /// A replay of the latest renewal returns its committed state; stale epochs
+    /// never extend expiry again. Renewal does not change the OS fencing token.
+    pub fn renew(
+        &mut self,
+        request: ResourceLeaseRenewalRequest,
+        now_ms: u64,
+    ) -> Result<ResourceLease, ResourceLeaseError> {
+        self.advance_clock(now_ms)?;
+        if !valid_id(&request.lease_id)
+            || !valid_id(&request.owner)
+            || request.expected_lease_epoch == 0
+            || request.expected_fencing_token == 0
+            || request.expected_expires_at_ms == 0
+            || request.ttl_ms == 0
+            || request.ttl_ms > MAX_LEASE_TTL_MS
+        {
+            return Err(ResourceLeaseError::InvalidRequest);
+        }
+
+        let lease = self
+            .leases
+            .get(&request.lease_id)
+            .cloned()
+            .ok_or(ResourceLeaseError::LeaseNotFound)?;
+        if lease.lease_epoch == request.expected_lease_epoch.saturating_add(1) {
+            if self.last_renewals.get(&lease.lease_id).is_some_and(|last| {
+                last.request == request
+                    && last.result_lease_epoch == lease.lease_epoch
+                    && last.result_expires_at_ms == lease.expires_at_ms
+            }) {
+                return Ok(lease);
+            }
+            return Err(ResourceLeaseError::RequestIdReused);
+        }
+        if !matches!(lease.phase, LeasePhase::Active)
+            || now_ms >= lease.expires_at_ms
+            || lease.owner != request.owner
+            || lease.lease_epoch != request.expected_lease_epoch
+            || lease.fencing_token != request.expected_fencing_token
+            || lease.expires_at_ms != request.expected_expires_at_ms
+        {
+            return Err(ResourceLeaseError::RenewalConflict);
+        }
+        let expires_at_ms = now_ms
+            .checked_add(request.ttl_ms)
+            .filter(|expires| *expires > lease.expires_at_ms)
+            .ok_or(ResourceLeaseError::InvalidRequest)?;
+        let next_epoch = lease
+            .lease_epoch
+            .checked_add(1)
+            .ok_or(ResourceLeaseError::LeaseCapacity)?;
+        let updated = self
+            .leases
+            .get_mut(&request.lease_id)
+            .expect("lease cloned from map");
+        updated.lease_epoch = next_epoch;
+        updated.expires_at_ms = expires_at_ms;
+        let result = updated.clone();
+        self.last_renewals.insert(
+            request.lease_id.clone(),
+            LastRenewal {
+                request,
+                result_lease_epoch: next_epoch,
+                result_expires_at_ms: expires_at_ms,
+            },
+        );
+        Ok(result)
+    }
+
     /// Expiry denies new authorization but does not release capacity. The
     /// caller must issue a fence and obtain a matching drain acknowledgement.
     pub fn authorize(
         &self,
         lease_id: &str,
         node_id: &str,
+        lease_epoch: u64,
         fencing_token: u64,
         operation: &str,
         now_ms: u64,
@@ -312,6 +412,7 @@ impl ResourceGraphLeaseModel {
                     && now_ms >= lease.issued_at_ms
                     && now_ms < lease.expires_at_ms
                     && lease.node_id == node_id
+                    && lease.lease_epoch == lease_epoch
                     && lease.fencing_token == fencing_token
                     && lease.permitted_operations.contains(operation)
             })
@@ -564,6 +665,16 @@ impl DurableResourceGraphLeaseModel {
         self.grant_for_node(request, Some(target_node), now_ms, max_observation_age_ms)
     }
 
+    pub fn renew(
+        &mut self,
+        request: ResourceLeaseRenewalRequest,
+        now_ms: u64,
+    ) -> Result<ResourceLease, ResourceGraphJournalError> {
+        let mut candidate = self.model.clone();
+        let result = candidate.renew(request, now_ms);
+        self.commit(candidate, result)
+    }
+
     fn grant_for_node(
         &mut self,
         request: ResourceLeaseRequest,
@@ -605,14 +716,20 @@ impl DurableResourceGraphLeaseModel {
         &self,
         lease_id: &str,
         node_id: &str,
+        lease_epoch: u64,
         fencing_token: u64,
         operation: &str,
         now_ms: u64,
     ) -> bool {
         !self.poisoned
-            && self
-                .model
-                .authorize(lease_id, node_id, fencing_token, operation, now_ms)
+            && self.model.authorize(
+                lease_id,
+                node_id,
+                lease_epoch,
+                fencing_token,
+                operation,
+                now_ms,
+            )
     }
 
     pub fn lease(&self, lease_id: &str) -> Option<&ResourceLease> {
@@ -778,6 +895,11 @@ fn validate_graph_model(model: &ResourceGraphLeaseModel) -> Result<(), ResourceG
         || model.nodes.len() > MAX_RESOURCE_LEASES
         || model.observation_sequences.len() > model.nodes.len()
         || model.requests.len() > MAX_RESOURCE_LEASES
+        || model.last_renewals.len() > model.leases.len()
+        || model
+            .last_renewals
+            .keys()
+            .any(|lease_id| !model.leases.contains_key(lease_id))
         || model.next_lease_id == 0
         || model.next_fencing_token == 0
     {
@@ -814,6 +936,7 @@ fn validate_graph_model(model: &ResourceGraphLeaseModel) -> Result<(), ResourceG
             || !valid_id(&lease.node_id)
             || !model.nodes.contains_key(&lease.node_id)
             || !valid_vector(lease.claim)
+            || lease.lease_epoch == 0
             || lease.permitted_operations.is_empty()
             || lease.permitted_operations.len() > 32
             || lease
@@ -856,6 +979,28 @@ fn validate_graph_model(model: &ResourceGraphLeaseModel) -> Result<(), ResourceG
             return Err(ResourceGraphJournalError::Corrupt);
         }
         validate_request(&receipt.request, 1).map_err(|_| ResourceGraphJournalError::Corrupt)?;
+    }
+    if model.leases.iter().any(
+        |(lease_id, lease)| match model.last_renewals.get(lease_id) {
+            None => lease.lease_epoch != 1,
+            Some(last) => {
+                last.request.lease_id != *lease_id
+                    || last.request.owner != lease.owner
+                    || last.request.expected_lease_epoch == 0
+                    || last.request.expected_fencing_token == 0
+                    || last.request.expected_expires_at_ms == 0
+                    || last.request.expected_lease_epoch.checked_add(1)
+                        != Some(last.result_lease_epoch)
+                    || last.result_lease_epoch != lease.lease_epoch
+                    || last.result_expires_at_ms != lease.expires_at_ms
+                    || last.request.expected_fencing_token != lease.fencing_token
+                    || last.request.expected_expires_at_ms >= last.result_expires_at_ms
+                    || last.request.ttl_ms == 0
+                    || last.request.ttl_ms > MAX_LEASE_TTL_MS
+            }
+        },
+    ) {
+        return Err(ResourceGraphJournalError::Corrupt);
     }
     if model.next_lease_id <= max_lease_sequence || model.next_fencing_token <= max_token {
         return Err(ResourceGraphJournalError::Corrupt);
@@ -1033,6 +1178,33 @@ mod tests {
     }
 
     #[test]
+    fn renewal_receipts_must_bind_an_existing_lease_and_valid_cas_epoch() {
+        let mut graph = graph();
+        let lease = graph
+            .grant(request("renewal-receipt", vector(100, 100, 1)), 10, 50)
+            .unwrap();
+        graph.last_renewals.insert(
+            "orphan-lease".into(),
+            LastRenewal {
+                request: ResourceLeaseRenewalRequest {
+                    lease_id: "orphan-lease".into(),
+                    owner: lease.owner.clone(),
+                    expected_lease_epoch: 1,
+                    expected_fencing_token: 1,
+                    expected_expires_at_ms: 20,
+                    ttl_ms: 100,
+                },
+                result_lease_epoch: 2,
+                result_expires_at_ms: 120,
+            },
+        );
+        assert!(matches!(
+            validate_graph_model(&graph),
+            Err(ResourceGraphJournalError::Corrupt)
+        ));
+    }
+
+    #[test]
     fn stale_observations_and_overcommit_are_rejected() {
         let mut graph = graph();
         assert_eq!(
@@ -1059,7 +1231,14 @@ mod tests {
         let lease = graph
             .grant(request("req-a", vector(1000, 1024, 10)), 10, 50)
             .unwrap();
-        assert!(!graph.authorize(&lease.lease_id, "node-a", lease.fencing_token, "start", 110));
+        assert!(!graph.authorize(
+            &lease.lease_id,
+            "node-a",
+            lease.lease_epoch,
+            lease.fencing_token,
+            "start",
+            110
+        ));
         assert_eq!(graph.held_capacity("node-a"), Some(vector(0, 0, 0)));
         let command = graph.begin_fence(&lease.lease_id, 110).unwrap();
         assert!(command.required_token > lease.fencing_token);
@@ -1159,14 +1338,23 @@ mod tests {
         assert!(graph.authorize(
             &lease.lease_id,
             &lease.node_id,
+            lease.lease_epoch,
             lease.fencing_token,
             "start",
             11
         ));
-        assert!(!graph.authorize(&lease.lease_id, "node-b", lease.fencing_token, "start", 11));
+        assert!(!graph.authorize(
+            &lease.lease_id,
+            "node-b",
+            lease.lease_epoch,
+            lease.fencing_token,
+            "start",
+            11
+        ));
         assert!(!graph.authorize(
             &lease.lease_id,
             &lease.node_id,
+            lease.lease_epoch,
             lease.fencing_token + 1,
             "start",
             11
@@ -1174,6 +1362,7 @@ mod tests {
         assert!(!graph.authorize(
             &lease.lease_id,
             &lease.node_id,
+            lease.lease_epoch,
             lease.fencing_token,
             "delete",
             11
@@ -1181,6 +1370,7 @@ mod tests {
         assert!(!graph.authorize(
             &lease.lease_id,
             &lease.node_id,
+            lease.lease_epoch,
             lease.fencing_token,
             "start",
             110
@@ -1200,6 +1390,7 @@ mod tests {
         assert!(!graph.authorize(
             &lease.lease_id,
             &lease.node_id,
+            lease.lease_epoch,
             lease.fencing_token,
             "start",
             15
@@ -1207,6 +1398,7 @@ mod tests {
         assert!(graph.authorize(
             &lease.lease_id,
             &lease.node_id,
+            lease.lease_epoch,
             lease.fencing_token,
             "start",
             20
@@ -1281,119 +1473,85 @@ mod durable_tests {
     }
 
     #[test]
-    fn fenced_release_returns_reservation_without_claiming_memory_reclamation() {
+    fn durable_renewal_survives_restart_and_keeps_fencing_domain_separate() {
         let directory = temp_dir();
         let path = directory.join("graph.json");
         let owner_uid = unsafe { libc::geteuid() };
         let mut graph = open_after_fork(&path, owner_uid, 8).unwrap();
         observe(&mut graph);
         let lease = graph
-            .grant(request("release-only", capacity(400, 512, 4)), 10, 100)
+            .grant(request("renew-me", capacity(400, 512, 4)), 10, 100)
             .unwrap();
+        let renewal = ResourceLeaseRenewalRequest {
+            lease_id: lease.lease_id.clone(),
+            owner: lease.owner.clone(),
+            expected_lease_epoch: lease.lease_epoch,
+            expected_fencing_token: lease.fencing_token,
+            expected_expires_at_ms: lease.expires_at_ms,
+            ttl_ms: 150,
+        };
+        let renewed = graph.renew(renewal.clone(), 20).unwrap();
+        assert_eq!(renewed.lease_epoch, lease.lease_epoch + 1);
+        assert_eq!(renewed.fencing_token, lease.fencing_token);
+        assert_eq!(renewed.expires_at_ms, 170);
         assert_eq!(graph.held_capacity("node-a"), Some(capacity(600, 512, 6)));
-        let fence = graph.begin_fence(&lease.lease_id, 110).unwrap();
-        assert!(graph
-            .confirm_fence(
-                &fence,
-                &FenceAcknowledgement {
-                    node_id: "node-a".into(),
-                    accepted_token: fence.required_token,
-                    outstanding_effects_drained: true,
-                },
-            )
-            .unwrap());
+        assert!(!graph.authorize(
+            &lease.lease_id,
+            &lease.node_id,
+            lease.lease_epoch,
+            lease.fencing_token,
+            "start",
+            21,
+        ));
+        assert!(graph.authorize(
+            &renewed.lease_id,
+            &renewed.node_id,
+            renewed.lease_epoch,
+            renewed.fencing_token,
+            "start",
+            21,
+        ));
+        drop(graph);
+
+        let mut graph = open_after_fork(&path, owner_uid, 8).unwrap();
+        assert_eq!(graph.lease(&lease.lease_id), Some(&renewed));
+        assert_eq!(graph.renew(renewal.clone(), 30).unwrap(), renewed);
+        let mut altered = renewal.clone();
+        altered.ttl_ms += 1;
+        assert!(matches!(
+            graph.renew(altered, 30),
+            Err(ResourceGraphJournalError::Model(
+                ResourceLeaseError::RequestIdReused
+            ))
+        ));
+        let mut stale = renewal;
+        stale.expected_lease_epoch += 1;
+        assert!(matches!(
+            graph.renew(stale, 30),
+            Err(ResourceGraphJournalError::Model(
+                ResourceLeaseError::RenewalConflict
+            ))
+        ));
+        let fence = graph.begin_fence(&lease.lease_id, 170).unwrap();
+        assert!(fence.required_token > renewed.fencing_token);
+        assert_eq!(graph.held_capacity("node-a"), Some(capacity(600, 512, 6)));
+        drop(graph);
+
+        let graph = open_after_fork(&path, owner_uid, 8).unwrap();
         assert_eq!(
             graph.lease(&lease.lease_id).unwrap().phase,
-            LeasePhase::Released {
-                fenced_at_token: fence.required_token
+            LeasePhase::Fencing {
+                required_token: fence.required_token,
             }
         );
-        // Reservation headroom is bookkeeping; this model has no measured
-        // retained-byte source or reclamation receipt.
-        assert_eq!(
-            graph.held_capacity("node-a"),
-            Some(capacity(1000, 1024, 10))
-        );
-        drop(graph);
-        fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn protected_service_survives_burst_reopen_and_admission_denies_before_lease_creation() {
-        const GIB: u64 = 1024 * 1024 * 1024;
-        let directory = temp_dir();
-        let path = directory.join("graph.json");
-        let owner_uid = unsafe { libc::geteuid() };
-        let mut graph = open_after_fork(&path, owner_uid, 16).unwrap();
-        graph
-            .observe_node(ResourceBudgetObservation {
-                node_id: "node-a".into(),
-                // This is effective model capacity after a one-time reserve.
-                budget: capacity(3000, 18 * GIB, 8),
-                observed_at_ms: 10,
-            })
-            .unwrap();
-        let mut protected_request = request("protected-service", capacity(500, 2 * GIB, 1));
-        protected_request.owner = "protected.service".into();
-        let protected = graph.grant(protected_request, 10, 50).unwrap();
-
-        let mut admitted_burst = Vec::new();
-        for index in 1..=5 {
-            let mut burst_request = request(&format!("burst-{index}"), capacity(500, 4 * GIB, 1));
-            burst_request.owner = "bulk.client".into();
-            match graph.grant(burst_request, 10 + index, 50) {
-                Ok(lease) => admitted_burst.push(lease),
-                Err(ResourceGraphJournalError::Model(ResourceLeaseError::NoEligibleNode)) => {
-                    assert_eq!(index, 5);
-                    assert_eq!(graph.lease("lease-6"), None);
-                }
-                other => panic!("unexpected burst admission result: {other:?}"),
-            }
-        }
-        assert_eq!(admitted_burst.len(), 4);
-        assert_eq!(graph.held_capacity("node-a"), Some(capacity(500, 0, 3)));
-        assert!(graph.authorize(
-            &protected.lease_id,
-            "node-a",
-            protected.fencing_token,
+        assert!(!graph.authorize(
+            &lease.lease_id,
+            &lease.node_id,
+            renewed.lease_epoch,
+            renewed.fencing_token,
             "start",
-            20,
+            170,
         ));
-        drop(graph);
-
-        let mut graph = open_after_fork(&path, owner_uid, 16).unwrap();
-        assert_eq!(graph.lease(&protected.lease_id), Some(&protected));
-        assert_eq!(graph.held_capacity("node-a"), Some(capacity(500, 0, 3)));
-        assert!(graph.authorize(
-            &protected.lease_id,
-            "node-a",
-            protected.fencing_token,
-            "start",
-            20,
-        ));
-        let released = &admitted_burst[0];
-        let fence = graph.begin_fence(&released.lease_id, 30).unwrap();
-        assert!(graph
-            .confirm_fence(
-                &fence,
-                &FenceAcknowledgement {
-                    node_id: "node-a".into(),
-                    accepted_token: fence.required_token,
-                    outstanding_effects_drained: true,
-                },
-            )
-            .unwrap());
-        let mut retry = request("burst-5", capacity(500, 4 * GIB, 1));
-        retry.owner = "bulk.client".into();
-        assert!(graph.grant(retry, 31, 50).is_ok());
-        assert!(graph.authorize(
-            &protected.lease_id,
-            "node-a",
-            protected.fencing_token,
-            "start",
-            31,
-        ));
-        drop(graph);
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1471,6 +1629,140 @@ mod durable_tests {
             .grant(request("request-b", capacity(100, 128, 1)), 111, 100)
             .unwrap();
         assert!(successor.fencing_token > accepted_token);
+        drop(graph);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn fenced_release_returns_reservation_without_claiming_memory_reclamation() {
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        let mut graph = open_after_fork(&path, owner_uid, 8).unwrap();
+        observe(&mut graph);
+        let lease = graph
+            .grant(request("release-only", capacity(400, 512, 4)), 10, 100)
+            .unwrap();
+        assert_eq!(graph.held_capacity("node-a"), Some(capacity(600, 512, 6)));
+
+        let fence = graph.begin_fence(&lease.lease_id, 110).unwrap();
+        assert!(graph
+            .confirm_fence(
+                &fence,
+                &FenceAcknowledgement {
+                    node_id: "node-a".into(),
+                    accepted_token: fence.required_token,
+                    outstanding_effects_drained: true,
+                },
+            )
+            .unwrap());
+
+        // The durable graph returns the lease reservation after a newer
+        // fence and drain acknowledgement. It has no retained-allocation
+        // record or host-measured reclamation receipt: this changed ledger
+        // headroom is not evidence that shared memory was physically freed.
+        assert_eq!(
+            graph.lease(&lease.lease_id).unwrap().phase,
+            LeasePhase::Released {
+                fenced_at_token: fence.required_token,
+            }
+        );
+        assert_eq!(
+            graph.held_capacity("node-a"),
+            Some(capacity(1000, 1024, 10))
+        );
+
+        drop(graph);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn protected_service_reservation_survives_reopen_and_burst_admission() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        let mut graph = open_after_fork(&path, owner_uid, 16).unwrap();
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-a".into(),
+                // Effective capacity is 18 GiB after applying the 2 GiB
+                // system reserve once, before any claim is admitted.
+                budget: capacity(3000, 18 * GIB, 8),
+                observed_at_ms: 10,
+            })
+            .unwrap();
+
+        let mut protected_request = request("protected-service", capacity(500, 2 * GIB, 1));
+        protected_request.owner = "protected.service".into();
+        let protected = graph.grant(protected_request, 10, 50).unwrap();
+
+        let mut admitted_burst = Vec::new();
+        for index in 1..=5 {
+            let mut burst_request = request(&format!("burst-{index}"), capacity(500, 4 * GIB, 1));
+            burst_request.owner = "bulk.client".into();
+            match graph.grant(burst_request, 10 + index, 50) {
+                Ok(lease) => admitted_burst.push(lease),
+                Err(ResourceGraphJournalError::Model(ResourceLeaseError::NoEligibleNode)) => {
+                    assert_eq!(index, 5);
+                    assert_eq!(graph.lease("lease-6"), None);
+                }
+                other => panic!("unexpected burst admission result: {other:?}"),
+            }
+        }
+        assert_eq!(admitted_burst.len(), 4);
+        assert_eq!(graph.held_capacity("node-a"), Some(capacity(500, 0, 3)));
+        assert!(graph.authorize(
+            &protected.lease_id,
+            "node-a",
+            protected.lease_epoch,
+            protected.fencing_token,
+            "start",
+            20,
+        ));
+
+        // A process/service restart does not discard its durable reservation
+        // or let the burst consume the recovery allocation.
+        drop(graph);
+        let mut graph = open_after_fork(&path, owner_uid, 16).unwrap();
+        assert_eq!(graph.lease(&protected.lease_id), Some(&protected));
+        assert_eq!(graph.held_capacity("node-a"), Some(capacity(500, 0, 3)));
+        assert!(graph.authorize(
+            &protected.lease_id,
+            "node-a",
+            protected.lease_epoch,
+            protected.fencing_token,
+            "start",
+            20,
+        ));
+
+        // One bulk lease is reclaimed only after a newer fence and drain ack;
+        // then the previously denied request can be admitted by exact body.
+        let released = &admitted_burst[0];
+        let fence = graph.begin_fence(&released.lease_id, 30).unwrap();
+        assert!(graph
+            .confirm_fence(
+                &fence,
+                &FenceAcknowledgement {
+                    node_id: "node-a".into(),
+                    accepted_token: fence.required_token,
+                    outstanding_effects_drained: true,
+                },
+            )
+            .unwrap());
+        let mut retry = request("burst-5", capacity(500, 4 * GIB, 1));
+        retry.owner = "bulk.client".into();
+        assert!(graph.grant(retry, 31, 50).is_ok());
+        assert_eq!(graph.held_capacity("node-a"), Some(capacity(500, 0, 3)));
+        assert!(graph.authorize(
+            &protected.lease_id,
+            "node-a",
+            protected.lease_epoch,
+            protected.fencing_token,
+            "start",
+            31,
+        ));
+
         drop(graph);
         fs::remove_dir_all(directory).unwrap();
     }

@@ -169,6 +169,7 @@ impl MeshLocalAdmission {
         if !self.coordinator.authorize(
             lease_id,
             &lease.node_id,
+            lease.lease_epoch,
             lease.fencing_token,
             "start",
             now_ms,
@@ -899,6 +900,7 @@ impl MeshWorkloadService<'_> {
             || !self.admission.coordinator.authorize(
                 &lease.lease_id,
                 &lease.node_id,
+                lease.lease_epoch,
                 fencing_epoch,
                 "start",
                 time.now_ms,
