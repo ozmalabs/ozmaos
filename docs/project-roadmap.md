@@ -7634,4 +7634,7 @@ observations after boot change. Reservation release is not measured memory
 reclamation; no retained-byte measurement source or reclamation receipt exists.
 Real backend protected-service recovery, production O1 composition, SDK RL1
 integration and Ozagia B3 integration remain open. SDK pins are unchanged; no
-publication, merge, tag or approval gate was altered.
+publication, merge, tag or approval gate was altered. The committed tree then
+passed `scripts/preflight.sh` at `2414dd79c7959af4d3ef635b7350b3edad9e2aa3`,
+including formatting, pinned digests, selector suites, contract references,
+threat and mesh selectors, resource-observation/lease selectors, and whitespace.
