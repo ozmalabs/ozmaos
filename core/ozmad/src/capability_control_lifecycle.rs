@@ -202,21 +202,20 @@ impl CapabilityWorkerReconnectOwner {
         &self,
         authorized: &AuthorizedCapabilityLifecycle,
     ) -> Result<(), BrokerFault> {
-        if authorized.operation != CapabilityControlOperation::Reconcile
-            || self
-                .state
-                .lock()
-                .map_err(|_| BrokerFault::BackendUnavailable)?
-                .control
-                .dispatch_controller_id(&authorized.dispatch_id)
-                .is_none_or(|controller_id| controller_id != authorized.controller_id)
-        {
+        if authorized.operation != CapabilityControlOperation::Reconcile {
             return Err(BrokerFault::Denied);
         }
         let mut state = self
             .state
             .lock()
             .map_err(|_| BrokerFault::BackendUnavailable)?;
+        if state
+            .control
+            .dispatch_controller_id(&authorized.dispatch_id)
+            .is_none_or(|controller_id| controller_id != authorized.controller_id)
+        {
+            return Err(BrokerFault::Denied);
+        }
         state.authority.insert(
             authorized.dispatch_id.clone(),
             ReconnectAuthorityInput {

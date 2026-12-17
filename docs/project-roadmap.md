@@ -9369,3 +9369,14 @@ service, native backend, launch registry and receipts. Opening a second
 `CapabilityWorkerControl` for the same journal would violate that owner model.
 This is a design constraint for the next O1/P2 implementation slice; no
 restart capability or production effect is claimed here.
+
+Follow-up: `CapabilityWorkerReconnectOwner::set_current_authority` now checks
+the Reconcile operation, validates the current dispatch controller and stores
+that authority while holding one state lock. This removes the former
+check/reacquire window in which dispatch state could change between validation
+and installation. The retained-worker restart adoption selector passed 1/1 in
+20.23 seconds on source based on commit `5a237705213e014ec88d446d7f78025efdd464f9`
+(implementation diff SHA-256
+`30c12adcd522d436a407752d96e80329afae4527e81b45caa9a4dd6cc4599750`). This
+exercises synthetic-cgroup restart adoption only; it does not compose this
+owner with the joined controller endpoint or enable production O1 effects.
