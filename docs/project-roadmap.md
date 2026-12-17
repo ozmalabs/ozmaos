@@ -8216,3 +8216,28 @@ was started. No push, publication, merge, tag or pin change.
 The current O1/runtime source candidate (code HEAD `58c522e59a4b78c2f41a1f3a6b6647fed8e54c2b`; current local `main` is `319cbbd714bff609908c7e8cbbdfc58b0203b0de` with documentation-only follow-up) passed `scripts/qemu-runtime-app-catalog-smoke.sh` under QEMU 8.2.2. It booted provisional Linux 6.8.0-155 and BusyBox inputs, confirmed the signed catalog app launch, and observed the expected timeout after 25 seconds. The guest correctly reported no provisioning seed and O1 authority disabled; the O1 socket remained fail-closed. Independent checks verified report classification `development-only`, qualification `none`, expected exit 124, guest-log and initramfs digests, and required launch/readiness markers.
 
 Report `/tmp/ozmaos-qemu-current-319cbbd/runtime-app-catalog-report.json` SHA-256 `d896d20e77f83d4e34770f749ef2063ae3a6d979ddae6a57749904bbe6c4db54`; guest log SHA-256 `be046e9bee79824d604da05fbdd8d0e422205643732953733b9d126c085826ee`; compressed initramfs SHA-256 `f7fa5e3e7e41c929d3b5d445e23cd1a3cac66c8aad47e00163bbb915df24920b`. This exercises the fixed admission/autostart fixture on the current runtime binary, not production O1 authority, kernel qualification, or production isolation. The smoke did not trigger memory pressure. No hosted workflow was active; no hosted run, push, publication, merge, tag or pin change.
+
+### Current-tree P2 cgroup/O1 lifecycle replay (2026-12-18)
+
+On source HEAD `e27fafd00002f552a63edfb5a0fe5c975cbd7c9c`,
+`scripts/qemu-cgroup-v2-smoke.sh --p2` passed under QEMU 8.2.2 with provisional
+Linux 6.8.0-155. The validated development-only report records one live owner,
+one committed start effect, authenticated worker readiness, interrupted-reply
+exact retry, durable outer receipt replay after journal reopen, revoke with one
+fence/drain, late-readiness denial, zero active sessions and removed/empty
+cgroup cleanup. Prepare committed without spawning; the restart reconcile path
+records recovery required, readmission unsupported and zero replacement starts.
+No live pressure was triggered.
+
+Report `/tmp/ozmaos-qemu-p2-current-e27fafd/boot-report.json` SHA-256
+`59ccee3ffec4c8f59bfe6fc7388da83728b31c2971de199ca47fa74c9a837a46`; guest
+log SHA-256 `1bbe8d80409722d0dec872530af45181a46a22f4ee45aca1f8bc2d84cd0ee9f8`;
+initramfs SHA-256
+`23d882eb09e620ea2d207a49e217977f47040c1696540299d73efba4bd953ecf`. The
+strict `validate-qemu-cgroup-v2-report.py` passed and the report classifies the
+run as development-only with qualification `none`. It explicitly says
+`production_endpoint=false`, synthetic peer policy and O1 grant verification,
+and “A4 grant not wired.” This is useful local P2 lifecycle evidence, not the
+Kiro adapter's joined acceptance or production O1 success. Production trust,
+provider-grant enforcement, same-owner restart adoption and joined P2 remain
+open. No hosted run, push, publication, merge, tag or pin change.
