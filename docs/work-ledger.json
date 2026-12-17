@@ -3450,7 +3450,7 @@
         "core/ozmad/src/capability_control_lifecycle.rs",
         "core/ozmad/src/capability_worker_control.rs",
         "core/ozmad/src/local_lease_coordinator.rs",
-        "core/ozmad/src/resource_graph_lease.rs",
+        "core/ozmad/src/model/resource_graph_lease.rs",
         "core/ozmad/src/capability_lease_handoff.rs",
         "docs/project-roadmap.md",
         "core/ozmad/src/resource_observation.rs",
@@ -3462,7 +3462,7 @@
       ],
       "limitations": [
         "Source audit of main at 582f636 found no production construction of NodeIdentityStore, RootPinnedMeshRuntime, signed membership/revocation state, DurableResourceGraphLeaseModel, LocalLeaseCoordinator, CapabilityWorkerControl, CapabilityLifecycleHandler, or capability worker listener. The seed path logs only transient unenrolled state. Runtime LocalAdmissionController is the distinct app quota path and cannot authorize O1 lifecycle effects. No /etc/ozma config tree exists in the inspected host environment.",
-        "RootPinnedMeshRuntime::load can verify a root-configured signed membership credential, current revocation snapshot and rollback anchor against a NodeIdentityStore, then into_mesh_service moves them into MeshLocalAdmission; main selects no identity/config/journal paths and does not call these entry points. ResourceObservationIngestor is also unused, so no current ResourceBudgetObservation populates the lease graph. O1 authorization opens o1-dispatches.json independently from CapabilityWorkerControl, while the receipt handler is no-effect. Main supplies only a boxed WorkloadBackend for the app route, not the LocalLeaseBackend/LocalLeaseCoordinator lifecycle path. Grant issuance is crate-private and has no authenticated production issuer/resolver owner.",
+        "RootPinnedMeshRuntime::load can verify a root-configured signed membership credential, current revocation snapshot and rollback anchor against a NodeIdentityStore, then into_mesh_service moves them into MeshLocalAdmission; main selects no identity/config/journal paths and does not call these entry points. ResourceObservationIngestor is also unused, so no current ResourceBudgetObservation populates the lease graph. O1 authorization now resolves through the single CapabilityWorkerControl dispatch owner and the serialized callback borrows RuntimeHandler's workload store, but the handler remains no-effect. Main supplies only a boxed WorkloadBackend for the app route, not the LocalLeaseBackend/LocalLeaseCoordinator lifecycle path. Grant issuance is crate-private and has no authenticated production issuer/resolver owner.",
         "No effect-enabling code or synthetic trust was added. O1 lifecycle effects and joined controller P2 remain deny-by-default until a production membership/revocation and capacity source plus one serialized owner over existing dispatch, workload, lease, backend, receipt and worker authorities are composed. A4.4 SDK epoch/handoff records are present, but route withdrawal, successor reservation/grant and effect-bound SDK epoch checks remain open; worker reconnect ownership remains QEMU-gated."
       ]
     },
