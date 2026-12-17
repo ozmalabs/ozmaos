@@ -2458,3 +2458,39 @@ authorized Stop releases the slot and allows a replacement reservation. The
 focused Windows GNU test passed under Wine. This closes only the local policy
 revalidation case; native SCM confirmation and the broader 2C matrix remain
 open.
+
+### Consolidated O1 / 2C CI checkpoint (2026-12-17)
+
+The QEMU admitted-workload failure in run `49968268988` on
+`4a741d614de9ddfa17e7e3569d65be5ea0ab1a79` was reproduced locally and traced to
+fixture arithmetic and grants: the app consumed the full CPU budget, backend
+limits exceeded the admitted 100m/1-PID claim, and the negative boot withheld
+hard-admission configuration too early. The correction in `d5c6030` supplies
+bounded backend and budget configuration to both boots, keeps workload routes
+only in the positive catalog, and checks the aggregate budget/claim. Local
+provisional QEMU passed positive Submit/Get/Stop and exclusive conflict/stop/
+reclaim, plus negative Submit denial without a catalog grant. Report SHA-256
+`c826e9cd549f1dd233615cd0a485d92c90a392543f06f301c42b00c86883211f`;
+qualification remains none.
+
+Run `49968692472` on 2C head
+`8ef3f9f62d9ecfea5deeab449cf44978468f1f1d` passed Core/QEMU and Windows,
+including 229 Windows tests (5 ignored) and SCM validation for 41 cases / 61
+stages (`failure=null`, `cleanup=passed`, `qualification=none`; report SHA-256
+`f961f2da97c0fa1d08cc13c6d8debb1632fba6c11c8dbcbbb825a87cbad2244b`). The
+workflow was marked failed only because macOS SDK job `154021595154` was
+cancelled for runner capacity. The earlier shared-ledger path failure on
+`af1b581f28dc14bb4166d95b81b3218515299dc2` was corrected to
+`core/ozmad/src/model/resource_graph_lease.rs`; follow-up `49965177625` on
+`4aa3f6f94b1f49f8f13bd0ece04d666d7741a53c` passed.
+
+The integrated working candidate is O1 branch `codex/o1-statusread-fixture`,
+with local commits `d5c6030` and focused Windows capacity-reopen regression
+`4855250`. `scripts/preflight.sh` passed before candidate publication. The
+branch still requires hosted integrated verification. 2C remains in progress:
+other editions, full provider/concurrency/retention matrix, physical power-loss
+durability, and production qualification are open. O1 lifecycle effects and
+joined P2 remain deny-by-default pending trusted membership/revocation,
+serialized ownership across dispatch/workload/lease/backend/receipt/worker
+authorities, backend adoption, and controller P2 lifecycle evidence. No release
+or main merge is authorized by this checkpoint.
