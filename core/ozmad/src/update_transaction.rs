@@ -499,7 +499,14 @@ impl UpdateTransaction {
         &mut self,
         candidate: impl Into<GenerationEnvelope>,
     ) -> Result<u64, UpdateError> {
-        let candidate = candidate.into();
+        self.begin_trial_with(candidate.into(), |transaction| transaction.persist())
+    }
+
+    fn begin_trial_with(
+        &mut self,
+        candidate: GenerationEnvelope,
+        persist: impl FnOnce(&Self) -> Result<(), UpdateError>,
+    ) -> Result<u64, UpdateError> {
         if self.journal.trial.is_some() {
             return Err(UpdateError::TrialAlreadyPending);
         }
@@ -509,12 +516,20 @@ impl UpdateTransaction {
         {
             return Err(UpdateError::DuplicateGeneration);
         }
-        self.mutate(|journal| journal.trial = Some(candidate))
+        self.mutate_with(|journal| journal.trial = Some(candidate), persist)
     }
 
     /// Commit only after the caller's independent health policy approves the
     /// running trial. This method itself does not assess system health.
     pub fn commit_trial(&mut self, health_approved: bool) -> Result<u64, UpdateError> {
+        self.commit_trial_with(health_approved, |transaction| transaction.persist())
+    }
+
+    fn commit_trial_with(
+        &mut self,
+        health_approved: bool,
+        persist: impl FnOnce(&Self) -> Result<(), UpdateError>,
+    ) -> Result<u64, UpdateError> {
         if !health_approved {
             return Err(UpdateError::InvalidJournal);
         }
@@ -524,22 +539,33 @@ impl UpdateTransaction {
             .clone()
             .ok_or(UpdateError::NoTrialPending)?;
         verify(&candidate, &self.trust.generation_signer)?;
-        self.mutate(|journal| {
-            journal.active = candidate;
-            journal.trial = None;
-        })
+        self.mutate_with(
+            |journal| {
+                journal.active = candidate;
+                journal.trial = None;
+            },
+            persist,
+        )
     }
 
     /// Clear a trial while preserving the active and recovery generations.
     /// Caller must independently establish that fallback is authorized.
     pub fn rollback_trial(&mut self, fallback_authorized: bool) -> Result<u64, UpdateError> {
+        self.rollback_trial_with(fallback_authorized, |transaction| transaction.persist())
+    }
+
+    fn rollback_trial_with(
+        &mut self,
+        fallback_authorized: bool,
+        persist: impl FnOnce(&Self) -> Result<(), UpdateError>,
+    ) -> Result<u64, UpdateError> {
         if !fallback_authorized {
             return Err(UpdateError::InvalidJournal);
         }
         if self.journal.trial.is_none() {
             return Err(UpdateError::NoTrialPending);
         }
-        self.mutate(|journal| journal.trial = None)
+        self.mutate_with(|journal| journal.trial = None, persist)
     }
 
     /// Metadata-only candidate ordering. Real boot selection must be owned by
@@ -591,10 +617,6 @@ impl UpdateTransaction {
             self.journal.recovery.clone(),
         ));
         Ok(candidates)
-    }
-
-    fn mutate(&mut self, change: impl FnOnce(&mut Journal)) -> Result<u64, UpdateError> {
-        self.mutate_with(change, |transaction| transaction.persist())
     }
 
     fn mutate_with(
@@ -1027,28 +1049,13 @@ mod tests {
         let candidate = intent(&dir, "candidate", b"candidate", &key);
         let mut transaction = open(&path, owner, key.verifying_key().to_bytes()).unwrap();
         let result = match action.as_str() {
-            "begin" => transaction.mutate_with(
-                |journal| journal.trial = Some(candidate),
-                |transaction| persist_crash_at(transaction, &boundary),
-            ),
-            "commit" => {
-                let candidate = transaction
-                    .journal
-                    .trial
-                    .clone()
-                    .expect("commit crash fixture requires a pending trial");
-                transaction.mutate_with(
-                    |journal| {
-                        journal.active = candidate;
-                        journal.trial = None;
-                    },
-                    |transaction| persist_crash_at(transaction, &boundary),
-                )
-            }
-            "rollback" => transaction.mutate_with(
-                |journal| journal.trial = None,
-                |transaction| persist_crash_at(transaction, &boundary),
-            ),
+            "begin" => transaction.begin_trial_with(candidate, |transaction| {
+                persist_crash_at(transaction, &boundary)
+            }),
+            "commit" => transaction
+                .commit_trial_with(true, |transaction| persist_crash_at(transaction, &boundary)),
+            "rollback" => transaction
+                .rollback_trial_with(true, |transaction| persist_crash_at(transaction, &boundary)),
             "approve" | "reject" => {
                 let trial = transaction
                     .journal

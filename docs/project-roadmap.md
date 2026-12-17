@@ -7134,4 +7134,7 @@ when it is the latest mutation, approval must match the promoted active
 generation and rejection must leave its candidate neither active nor recovery.
 Adversarial vectors re-sign impossible states with the test outcome key and
 require fail-closed reopen; a valid older rejection remains admissible after a
-later trial begins.
+later trial begins. The begin, commit, and rollback crash matrices now run the
+transaction methods through an injected persistence seam, so descriptor and
+explicit approval/fallback checks execute before each cut instead of mutating
+journal fields directly.
