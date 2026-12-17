@@ -8357,3 +8357,29 @@ not joined production P2: the endpoint uses synthetic authorization and lease
 effects, verifies no production artifact, spawns no worker, exposes no worker
 readiness, and does not adopt across endpoint restart. A4 provider-effect
 grants are outside this fixture. Joined P2 remains open.
+
+### GE12 isolated replay checkpoint (2026-12-18)
+
+At local `main` HEAD `8d328c1ad2a60fe4a453fbf4aa41a1f2fbd22d0e`, the durable
+lease suite passed 13/13, including renewal and restart fencing with separate
+lease and OS fencing epochs, changed-boot capacity invalidation, release after
+fence/drain without a reclamation claim, lease-bound measured-reclamation
+receipt validation, denied burst admission before lease creation, and
+protected-service authorization across reopen and burst. The native backend
+sample recovery test passed 1/1, and local lease-coordinator tests passed
+5/5, including sampled reclamation persistence and uncertain-termination
+capacity retention until drain acknowledgement.
+
+Graphic Equalisation: recipient outcome is protected-service authorization
+through isolated restart and burst replay; host contribution is durable lease
+renewal, boot-scoped fencing, retained-capacity reservation, and restart-safe
+reclamation evidence; alternative cost is a competing 4 GiB request waiting
+for a fenced and drained lease, plus recovery/replay overhead. Release returns
+reservation capacity but does not itself prove memory was reclaimed. The
+sample/receipt checks are fixture and model evidence; real retained shared
+allocation measurement, real protected-service backend restart/recovery, and
+live pressure remain untested. No live pressure was triggered. Handoff remains
+OzmaOS durable renewal/fencing/retained-memory accounting, SDK RL1 fixtures,
+and Ozagia B3 consuming host authority while keeping `taskClaim.claimEpoch`
+separate from host `leaseEpoch` and `ResourceLease.fencing_token`. RL1/B3 and
+production O1 composition remain open; pins and approval gates are unchanged.
