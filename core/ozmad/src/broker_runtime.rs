@@ -1206,6 +1206,13 @@ impl RuntimeWorkloads<'_> {
             Self::Admitted(service) => Some(service.with_workload_store(operation)),
         }
     }
+
+    fn backend_capabilities(&self) -> Option<crate::workload::BackendCapabilities> {
+        match self {
+            Self::Deny => None,
+            Self::Admitted(service) => service.backend_capabilities(),
+        }
+    }
 }
 
 impl RequestHandler<RuntimeContext> for RuntimeWorkloads<'_> {
@@ -1316,6 +1323,14 @@ impl<'a> RuntimeHandler<'a> {
         self.services
             .workload_handler_mut()
             .with_workload_store(operation)
+    }
+
+    /// Read the actual backend declaration through this runtime's selected
+    /// workload handler. A denied or unconfigured workload path has no report.
+    pub(crate) fn workload_backend_capabilities(
+        &mut self,
+    ) -> Option<crate::workload::BackendCapabilities> {
+        self.services.workload_handler_mut().backend_capabilities()
     }
 
     pub fn with_mesh_workload_handler(

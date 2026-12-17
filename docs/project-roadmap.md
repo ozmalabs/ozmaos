@@ -9180,3 +9180,36 @@ legacy compatibility path is needed for this unpublished migration. The
 current controller adapter replay is recorded above. Production O1 effect
 composition, provider-grant issuance/delivery/enforcement through the worker
 boundary, restart readmission and joined production P2 remain open.
+
+
+### O1 read-only backend capabilities query (2026-12-18)
+
+On the local source tree based on HEAD
+`ea5458c137486e70b6955adfb5318a21e1dda366`, `RuntimeO1Handler` now handles
+the authorized `Capabilities` operation through the existing serialized
+`RuntimeHandler` owner. It returns the selected workload backend's actual
+enforcement declaration and persists/replays the exact O1 receipt. If no
+admitted backend is available, the query is unavailable. Lifecycle mutations
+remain deny-only.
+
+The focused test
+`cargo test -p ozmad --lib read_only_observation_and_backend_capabilities_are_receipted_and_mutations_stay_denied -- --nocapture`
+passed 1/1: hard artifact verification and unsupported containment were
+reported as declared, the exact query retry replayed, and `Start` remained
+denied. `scripts/preflight.sh` and `CI=true scripts/check.sh` passed on the same
+source tree, including SQLite, Clippy, release/musl and build-only helper
+checks.
+
+The adjacent `scripts/qemu-cgroup-v2-smoke.sh --p2` replay also passed on this
+tree under QEMU 8.2.2. Retained [report](evidence/capability-p2-o1-capabilities-2026-12-18/boot-report.json)
+SHA-256 is `05d1a8d0f1bb2ad1aa33fe572594e77d88eb359474629e854b3b66ea2c66239e`;
+[QEMU log](evidence/capability-p2-o1-capabilities-2026-12-18/qemu.log) SHA-256
+is `61e6a3a229622a4a35739d6c32ebd3b96350f92116d6aa9d3fc27127f9651a6a`. This
+is development fixture evidence and does not exercise the new production
+callback: report fields retain `production_endpoint=false`, synthetic peer and
+controller grant, A4 grant unwired, restart readmission unsupported, and
+qualification `none`. No live pressure was triggered.
+
+Production lifecycle effects, trusted authority/feed provenance, provider-grant
+issuance and enforcement across the worker boundary, and joined production P2
+remain open. No hosted run, publication, merge, tag or pin change.

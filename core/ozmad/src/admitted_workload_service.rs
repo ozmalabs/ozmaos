@@ -101,6 +101,12 @@ impl<'a, K: MonotonicClock, P> AdmittedWorkloadService<'a, K, P> {
         operation(self.workloads)
     }
 
+    /// Return enforcement declarations from the already selected backend.
+    /// This is read-only metadata and does not admit work or execute effects.
+    pub(crate) fn backend_capabilities(&self) -> Option<crate::workload::BackendCapabilities> {
+        self.backend.as_deref().map(WorkloadBackend::capabilities)
+    }
+
     /// Called only by a trusted backend observer after it has durably recorded
     /// the exact stopped desired revision as observed stopped.
     pub fn confirm_observed_stopped(

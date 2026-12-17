@@ -300,6 +300,20 @@ impl RuntimeO1Handler {
         let Some(receipts) = &mut self.receipts else {
             return Err(BrokerFault::Denied);
         };
+        if request.operation == CapabilityControlOperation::Capabilities {
+            let capabilities = runtime
+                .workload_backend_capabilities()
+                .ok_or(BrokerFault::Unavailable)?;
+            let capabilities =
+                serde_json::to_value(capabilities).map_err(|_| BrokerFault::BackendUnavailable)?;
+            let enforcement = capabilities
+                .get("enforcement")
+                .cloned()
+                .ok_or(BrokerFault::BackendUnavailable)?;
+            let mut read_only = ReadOnlyCapabilities(StrictJson(enforcement));
+            return O1EndpointReceiptHandler::new(&mut read_only, receipts)
+                .handle(context, request);
+        }
         if request.operation == CapabilityControlOperation::Observe {
             let observation = runtime
                 .with_workload_store(|store| {
@@ -336,6 +350,21 @@ impl CapabilityControlHandler<AuthorizedCapabilityControl> for RuntimeO1Handler 
 struct NoLifecycleEffects;
 
 struct ReadOnlyObservation(crate::capability_worker_control::CapabilityWorkloadObservation);
+
+struct ReadOnlyCapabilities(StrictJson);
+
+impl CapabilityControlHandler<AuthorizedCapabilityControl> for ReadOnlyCapabilities {
+    fn handle(
+        &mut self,
+        _context: &AuthorizedCapabilityControl,
+        request: &CapabilityControlRequest,
+    ) -> Result<StrictJson, BrokerFault> {
+        if request.operation != CapabilityControlOperation::Capabilities {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(self.0.clone())
+    }
+}
 
 impl CapabilityControlHandler<AuthorizedCapabilityControl> for ReadOnlyObservation {
     fn handle(
@@ -528,6 +557,40 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct CapabilityReportBackend;
+
+    #[cfg(unix)]
+    impl crate::workload::WorkloadBackend for CapabilityReportBackend {
+        fn capabilities(&self) -> crate::workload::BackendCapabilities {
+            use crate::workload::{BackendCapabilities, EnforcementLevel, WorkloadCapability};
+            let mut capabilities = BackendCapabilities::default();
+            capabilities.declare(
+                WorkloadCapability::TrustedArtifactVerification,
+                EnforcementLevel::Hard,
+            );
+            capabilities.declare(
+                WorkloadCapability::ProcessTreeContainment,
+                EnforcementLevel::Unsupported,
+            );
+            capabilities
+        }
+
+        fn inspect(
+            &mut self,
+            _id: &crate::workload::WorkloadId,
+        ) -> Result<crate::workload::WorkloadObserved, crate::workload::WorkloadError> {
+            Ok(crate::workload::WorkloadObserved::absent())
+        }
+
+        fn apply(
+            &mut self,
+            _desired: &crate::workload::WorkloadDesired,
+        ) -> Result<(), crate::workload::WorkloadError> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn missing_membership_denies_before_controller_preflight() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -594,7 +657,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn observe_response_is_receipted_exactly_and_mutating_operations_stay_denied() {
+    fn read_only_observation_and_backend_capabilities_are_receipted_and_mutations_stay_denied() {
         use crate::capability_control_authority::ResolvedCapabilityDispatch;
         use crate::capability_control_protocol::{
             CapabilityControlContext, CapabilityControlRequest, CapabilityDispatchTarget,
@@ -852,13 +915,15 @@ mod tests {
                 ]),
             )
             .unwrap();
-        let mut runtime = crate::broker_runtime::RuntimeHandler::with_admission(
+        let mut backend = CapabilityReportBackend;
+        let mut runtime = crate::broker_runtime::RuntimeHandler::with_admission_backend(
             1,
             0,
             "test-admitted",
             &mut workloads,
             &mut settings,
             &mut admission,
+            &mut backend,
         );
 
         // Exercise the production owner join: the current dispatch and the
@@ -935,6 +1000,43 @@ mod tests {
                 .unwrap(),
             before
         );
+
+        context.controller.operation = CapabilityControlOperation::Capabilities;
+        let capabilities_request = CapabilityControlRequest {
+            schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+            request_id: "capabilities-current-backend".into(),
+            operation: CapabilityControlOperation::Capabilities,
+            context: CapabilityControlContext {
+                ozmad_control_authorization: OzmadControlAuthorizationContext::test_context(),
+            },
+            payload: CapabilityDispatchTarget {
+                dispatch_id: "dispatch-1".into(),
+            },
+        };
+        let capabilities = handler
+            .handle_with_dispatch_owner(
+                &mut dispatch_owner,
+                &mut runtime,
+                &context,
+                &capabilities_request,
+            )
+            .unwrap();
+        assert_eq!(capabilities.0["trusted_artifact_verification"], "hard");
+        assert_eq!(capabilities.0["process_tree_containment"], "unsupported");
+        assert_eq!(handler.receipts.as_ref().unwrap().record_count(), 2);
+        assert_eq!(
+            handler
+                .handle_with_dispatch_owner(
+                    &mut dispatch_owner,
+                    &mut runtime,
+                    &context,
+                    &capabilities_request,
+                )
+                .unwrap(),
+            capabilities,
+            "exact Capabilities retry replays the original backend report"
+        );
+        assert_eq!(handler.receipts.as_ref().unwrap().record_count(), 2);
 
         context.controller.operation = CapabilityControlOperation::Start;
         let request = CapabilityControlRequest {
