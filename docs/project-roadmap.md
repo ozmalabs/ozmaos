@@ -7815,3 +7815,40 @@ single current-dispatch check and durable O1 response receipt; alternative
 cost—a receipt journal write and retained-capacity use for each terminal
 denial. O1 remains deny-only while production lifecycle context and effect
 ownership are unresolved.
+
+### GE12 cgroup memory observation seam (2026-12-17)
+
+OzmaOS now has a cgroup v2 sampling seam in `core/ozmad/src/cgroup_v2.rs`.
+A sample carries `memory.current`, cgroup device/inode identity, Linux boot ID,
+and `CLOCK_BOOTTIME`. A reported reduction requires an ordered second sample
+from the same cgroup inode and boot, with `cgroup.events` reporting
+`populated 0`; increases and unchanged usage produce `NoReduction`. The seam
+is not connected to admission and does not imply shared-memory reclamation;
+lease reservation release remains a separate graph event. Fixture-only test
+`memory_reduction_requires_same_cgroup_boot_and_ordered_drained_sample` passed
+with a lower post-drain value, a higher value, a changed boot ID, and an
+unordered timestamp. No live pressure was triggered.
+
+The isolated durable lease replay still passes 12/12, including restart and
+boot fencing, reservation release without a reclamation claim, four synthetic
+4-GiB admissions after reserve with the fifth denied before lease creation, and
+protected-service authorization through reopen/burst. `scripts/preflight.sh`
+passed after the sampler change. This evidence establishes an observation
+primitive only: there is no durable receipt joining the sample to lease ID,
+lease epoch, fencing token and drain proof; samples are not yet persisted or
+used for admission. Shared allocations, kernel reclaim timing, real
+protected-service recovery, production O1 composition, SDK RL1 integration,
+and Ozagia B3 integration remain open. No publication, merge, tag, hosted run,
+or pin change was made.
+
+Graphic Equalisation: recipient outcome is protected-service authorization
+through the isolated restart/burst replay; host contribution is durable
+reservation, boot-scoped lease renewal/fencing, and now a cgroup-scoped
+post-drain memory observation; alternative cost is a 4-GiB request waiting for
+a competing lease to be fenced and drained, with replay/recovery overhead.
+No measured recovery benefit or physical shared-memory reclamation is claimed.
+
+The final local integrated check on the recorded source worktree also passed
+`CI=true scripts/check.sh`: workspace tests, 26 SQLite tests, Clippy,
+release/musl builds and feature-gated helper builds. Helpers were build-only;
+no QEMU guest or hosted workflow was started.

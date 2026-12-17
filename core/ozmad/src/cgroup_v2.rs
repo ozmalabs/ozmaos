@@ -477,9 +477,70 @@ pub struct WorkloadCgroup {
     path: PathBuf,
 }
 
+/// A host observation of one workload cgroup's retained memory. A lower
+/// post-drain value is only a measured reduction in this cgroup's charge; it
+/// is not a proof that every shared allocation has been freed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemorySample {
+    pub cgroup_dev: u64,
+    pub cgroup_ino: u64,
+    pub boot_id: String,
+    pub boottime_ns: u64,
+    pub current_bytes: u64,
+    pub populated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReclamationMeasurement {
+    Reduced { bytes: u64 },
+    NoReduction,
+}
+
+impl MemorySample {
+    /// Compare samples only when they refer to the same cgroup incarnation
+    /// and kernel boot. `after` must have been taken after the cgroup drained.
+    pub fn compare_drained(&self, after: &Self) -> io::Result<ReclamationMeasurement> {
+        if after.populated
+            || (self.cgroup_dev, self.cgroup_ino, &self.boot_id)
+                != (after.cgroup_dev, after.cgroup_ino, &after.boot_id)
+            || after.boottime_ns <= self.boottime_ns
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "memory samples are from different cgroup or boot epochs, or are not ordered",
+            ));
+        }
+        Ok(match self.current_bytes.checked_sub(after.current_bytes) {
+            Some(bytes) if bytes > 0 => ReclamationMeasurement::Reduced { bytes },
+            _ => ReclamationMeasurement::NoReduction,
+        })
+    }
+}
+
 impl WorkloadCgroup {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Sample memory.current, bound to this cgroup inode and the current
+    /// kernel boot. Call before drain and again after `wait_empty`.
+    pub fn sample_memory(&self) -> io::Result<MemorySample> {
+        sample_memory_at(&self.path, current_linux_boot_id()?, kernel_boottime_ns()?)
+    }
+
+    /// Report measured reduction only after this cgroup is empty. Reservation
+    /// release remains a separate lease-graph operation.
+    pub fn measure_drained_reduction(
+        &self,
+        before: &MemorySample,
+    ) -> io::Result<ReclamationMeasurement> {
+        if self.is_populated()? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "cannot measure reclamation before workload cgroup drains",
+            ));
+        }
+        before.compare_drained(&self.sample_memory()?)
     }
 
     /// Kill all members (including descendants), then reap the direct child.
@@ -831,6 +892,88 @@ fn read_trim(path: PathBuf) -> io::Result<String> {
     Ok(s.trim().to_string())
 }
 
+fn current_linux_boot_id() -> io::Result<String> {
+    let id = read_trim(PathBuf::from("/proc/sys/kernel/random/boot_id"))?;
+    if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Linux boot ID",
+        ));
+    }
+    Ok(id)
+}
+
+fn kernel_boottime_ns() -> io::Result<u64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable timespec pointer.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid CLOCK_BOOTTIME sample",
+        ));
+    }
+    (ts.tv_sec as u64)
+        .checked_mul(1_000_000_000)
+        .and_then(|n| n.checked_add(ts.tv_nsec as u64))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "CLOCK_BOOTTIME overflow"))
+}
+
+fn sample_memory_at(path: &Path, boot_id: String, boottime_ns: u64) -> io::Result<MemorySample> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe workload cgroup identity",
+        ));
+    }
+    let events = read_trim(path.join("cgroup.events"))?;
+    let populated = events
+        .lines()
+        .find_map(|line| match line.trim() {
+            "populated 0" => Some(false),
+            "populated 1" => Some(true),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing cgroup populated state")
+        })?;
+    if events
+        .lines()
+        .filter(|line| line.trim().starts_with("populated "))
+        .count()
+        != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ambiguous cgroup populated state",
+        ));
+    }
+    let mut bytes = String::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path.join("memory.current"))?
+        .read_to_string(&mut bytes)?;
+    let current_bytes = bytes
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid cgroup memory.current"))?;
+    Ok(MemorySample {
+        cgroup_dev: metadata.dev(),
+        cgroup_ino: metadata.ino(),
+        boot_id,
+        boottime_ns,
+        current_bytes,
+        populated,
+    })
+}
+
 fn open_uid_journal(path: &Path, owner_uid: u32) -> io::Result<fs::File> {
     let mut options = OpenOptions::new();
     options
@@ -1080,6 +1223,41 @@ mod tests {
         fs::create_dir(root.join(std::ffi::OsString::from_vec(b"app-\xff".to_vec()))).unwrap();
         assert_eq!(
             manager.stale_app_workloads().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn memory_reduction_requires_same_cgroup_boot_and_ordered_drained_sample() {
+        let root = fake_tree();
+        fs::create_dir(root.join("job")).unwrap();
+        let path = root.join("job");
+        fs::write(path.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(path.join("memory.current"), "4096\n").unwrap();
+        let before = sample_memory_at(&path, "boot-a".into(), 100).unwrap();
+        fs::write(path.join("cgroup.events"), "populated 0\n").unwrap();
+        fs::write(path.join("memory.current"), "2048\n").unwrap();
+        let after = sample_memory_at(&path, "boot-a".into(), 200).unwrap();
+        assert_eq!(
+            before.compare_drained(&after).unwrap(),
+            ReclamationMeasurement::Reduced { bytes: 2048 }
+        );
+
+        fs::write(path.join("memory.current"), "8192\n").unwrap();
+        let increased = sample_memory_at(&path, "boot-a".into(), 300).unwrap();
+        assert_eq!(
+            before.compare_drained(&increased).unwrap(),
+            ReclamationMeasurement::NoReduction
+        );
+        let other_boot = sample_memory_at(&path, "boot-b".into(), 400).unwrap();
+        assert_eq!(
+            before.compare_drained(&other_boot).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let unordered = sample_memory_at(&path, "boot-a".into(), 100).unwrap();
+        assert_eq!(
+            before.compare_drained(&unordered).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
         let _ = fs::remove_dir_all(root);
