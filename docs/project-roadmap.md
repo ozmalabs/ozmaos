@@ -9114,3 +9114,19 @@ prove physical reclamation, and replay does not prove real protected-service
 recovery. Production O1 composition, SDK RL1 and Ozagia B3 integration remain
 open. Existing pins and approval gates are unchanged; no hosted run,
 publication, merge, tag or pin change.
+
+
+### CI consolidation exact-HEAD revalidation (2026-12-18)
+
+`CI=true scripts/check.sh` completed successfully on local main HEAD
+`5b714bfde2450e90a2d28a2f40f1ff3b7fa93cbc`. This includes preflight, the
+Linux workspace/profile checks, Clippy, release and musl builds, SQLite checks,
+and build-only feature-gated guest helpers. Changes since code candidate
+`0c06e436a584db77ef413b134f3656c7391979ae` are documentation-only; Windows
+GNU/Wine, QEMU P2 and admitted-workload evidence, and the hosted native Windows
+execution-scope evidence remain applicable to unchanged source inputs.
+
+No hosted workflow was active. Hosted O1 and 2C green runs remain on separate
+older SHAs, so this exact local HEAD is not hosted-green. The branch remains
+unpublished; no merge, tag or pin change. Existing 2C breadth and production
+O1 trust/composition and joined P2 gates remain open.
