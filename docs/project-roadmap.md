@@ -8241,3 +8241,27 @@ and “A4 grant not wired.” This is useful local P2 lifecycle evidence, not th
 Kiro adapter's joined acceptance or production O1 success. Production trust,
 provider-grant enforcement, same-owner restart adoption and joined P2 remain
 open. No hosted run, push, publication, merge, tag or pin change.
+
+### GE12 isolated replay revalidation on current tree (2026-12-18)
+
+On source HEAD `84826802db31ec12c39c1f66ca0e7ef3d22b943e`, isolated replay
+passed `resource_graph_lease::durable_tests` 13/13,
+`local_lease_coordinator::tests` 5/5, and
+`native_process::tests::reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit` 1/1.
+This revalidates durable renewal and restart/fencing, reservation release
+separately from measured reclamation, retained-memory sample recovery, modeled
+burst denial before lease creation, and protected-service authorization after
+reopen. No live pressure was triggered.
+
+Handoff: OzmaOS owns durable host-lease renewal, fencing and retained-memory
+accounting; SDK owns RL1 fixtures; Ozagia B3 consumes host authority while
+keeping task `claimEpoch` separate from host `leaseEpoch` and
+`ResourceLease.fencing_token`. Graphic Equalisation: recipient outcome is
+protected-service availability in isolated replay; contribution is durable
+lease hold, fencing and restart-recoverable retained-memory accounting;
+alternative cost is one 4 GiB request delayed until a competing claim is
+fenced and drained, plus replay and recovery overhead. Evidence is model and
+fixture level: no physical reclamation or real protected-service recovery is
+established. Production O1 composition, SDK RL1 integration and Ozagia B3
+integration remain open. No hosted run or live pressure; existing approval
+gates, pins and publication restrictions remain unchanged.
