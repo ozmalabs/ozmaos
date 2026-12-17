@@ -7660,3 +7660,47 @@ policy seam; it does not construct the production ResourceLease graph, capacity
 link, observation feed, authenticated owner, or lifecycle backend. The
 production O1 handler remains effect-disabled. Do not synthesize membership,
 capacity, or grants to close those gaps.
+
+
+### Consolidated CI reconciliation and catalog QEMU repair (2026-12-17)
+
+Read-only `gh run list` at local main commit `5b05eccb58c897b68a6b42ff3de8c87510e6e72b` found no active hosted runs. O1 run `49975609313` at
+`bb94e76d5c9741b9c657db1d1e4a5ef651064f12` and 2C run `49968692472` at
+`8ef3f9f62d9ecfea5deeab449cf44978468f1f1d` are terminal successes with all
+17 jobs passed. They remain evidence for those SHAs only; no hosted run was
+started for current local main.
+
+Recent failures were traced to concrete candidate/fixture problems, not runner
+capacity: `49954842479` failed ledger validation because the I4 host-snapshot
+scaffold referenced prerequisites absent from the ledger; `49961586884` failed
+because an O1 ledger evidence path named the pre-move source location;
+`49961487952` booted QEMU but its catalog app had no hard admission inputs, so
+the correct fail-closed app-host behavior disabled autostart and the smoke timed
+out; and `49968268988` denied its initial admitted-workload Submit because the
+fixture had no O1 trust input. The shared-ledger path correction is recorded at
+`c93d7c8` and follow-up `49965177625` at `4aa3f6f` passed. The admitted-workload
+fixture correction is `d5c6030`; the corrected path ran in the green O1
+candidate. The canceled macOS SDK job in the earlier 2C attempt was runner
+capacity, then the existing run was rerun and completed green.
+
+Local main commit `7fd55ddbe364bef0254a0d764bc8b10cfbf1d26e` restores the
+explicit local resource-budget and private cgroup workload-backend fixtures in
+`scripts/qemu-runtime-app-catalog-smoke.sh`; validation forbids adding O1 trust
+files. The Linux test `scripts.test_qemu_app_admission_fixture` passed 5/5. A
+fresh QEMU 8.2.2 boot passed the signed catalog/autostart smoke with provisional
+Linux 6.18.1 input. Report:
+`/tmp/ozmaos-app-catalog-hard-admission-ec76559/runtime-app-catalog-report.json`,
+SHA-256 `44018ba525f0e643756a4611070d1fe35a9be50db4a71214de1a02605e2ebd4b`;
+guest log SHA-256
+`f2c309694a82080138ceb8ef08eced31c18ebae95da745effabebe6f33d9f0f8`. The
+report says `qualification=none`. `scripts/preflight.sh` and
+`CI=true scripts/check.sh` passed after this repair, including workspace tests,
+26 SQLite tests, Clippy, release/musl builds and build-only guest helpers. No
+hosted job, publication, merge or tag was made.
+
+This gives one locally integrated passing candidate with corrected QEMU fixture
+and the earlier local Windows capacity regression. It does not make the current
+main SHA a hosted green result. Remaining gates include broader 2C
+edition/provider/concurrency/retention and physical power-loss evidence, and O1
+production trust, graph/observation/owner composition, backend recovery and
+joined P2.
