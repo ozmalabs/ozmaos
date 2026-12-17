@@ -7704,3 +7704,40 @@ main SHA a hosted green result. Remaining gates include broader 2C
 edition/provider/concurrency/retention and physical power-loss evidence, and O1
 production trust, graph/observation/owner composition, backend recovery and
 joined P2.
+
+### O1 serialized control membership gate (2026-12-17)
+
+Local commit `4b15c29a30b2dcfbdbf685f08270163d7ea9dbe0` connects the
+root-pinned membership verifier to the existing serialized O1 control owner.
+`RootPinnedMeshRuntime::verify_current_membership` rechecks the signed node
+credential, current revocation snapshot freshness, and anchored journal head.
+`MembershipGatedO1Authorizer` owns that authority for the listener lifetime and
+runs the check before both controller peer preflight and request authorization.
+If membership is absent, expired, revoked, or its journal/anchor is unavailable,
+O1 denies before controller grant processing. The same owner retains the
+revocation journal lock. No lifecycle effect was enabled: the O1 handler still
+uses `NoLifecycleEffects`.
+
+Focused tests
+`membership_use_rechecks_credential_and_revocation_freshness` and
+`missing_membership_denies_before_controller_preflight` passed 1/1 each.
+`scripts/preflight.sh` and `CI=true scripts/check.sh` passed on this source
+commit, including workspace tests, 26 SQLite tests, Clippy, release/musl builds
+and build-only guest helpers. These are local development checks; no hosted run
+was started.
+
+The current environment has no `/etc/ozma` or `/var/lib/ozma`. Root-pinned key
+provenance and a live revocation delivery feed remain unestablished. Production
+O1 still lacks the boot-pinned resource graph, signed capacity ingestion,
+`LocalLeaseCoordinator`/capacity-link composition, an authenticated grant
+issuer, provider-grant effect checks, and backend/worker restart adoption.
+Joined controller P2 and qualification remain open; SDK pins and approval gates
+are unchanged.
+
+Graphic Equalisation: recipient outcome—O1 denies before controller policy
+when current node membership cannot be established; host contribution—one
+serialized membership gate checking the signed credential and anchored
+revocation state at both authorization boundaries; alternative cost—two
+revocation checks per controller request, and O1 remains unavailable after
+credential or snapshot expiry until trusted renewal arrives. Lifecycle effects
+remain disabled.
