@@ -8762,3 +8762,16 @@ replay/recovery overhead. The evidence remains model/fixture evidence, not
 physical reclamation or real protected-service backend recovery. Current CI
 consolidation remains the priority; no hosted run was started. No publication,
 merge, tag, pin change, or approval-gate change.
+
+### Integrated local check for consolidated candidate (2026-12-18)
+
+The exact committed tree at `f4d50d553b5af3216b01d29f9bc5c8b6fafa3f88`
+passed `scripts/preflight.sh` and `CI=true scripts/check.sh` locally. The
+integrated check passed 823 workspace library tests, 77 binary tests, 26 SQLite
+tests, ledger validation for 109 work items, Clippy, release/musl builds and
+build-only guest helpers. This is a local candidate; no hosted workflow was
+started and prior native Windows results remain scoped to their recorded
+execution SHAs. Shared-ledger/path and QEMU fixture defects are fixed; native
+Windows shared-vector parity and broader 2C gates remain open. O1 still needs
+provisioned trust/capacity inputs, provider-grant effect enforcement, production
+owner composition, restart readmission and joined P2.
