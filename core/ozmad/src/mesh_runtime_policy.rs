@@ -262,6 +262,31 @@ impl RootPinnedMeshRuntime {
         Self::load(config_path, journal_path, expected_owner_uid, &node, now)
     }
 
+    /// Recheck the preprovisioned node membership and current durable
+    /// revocation head before using this authority for a broker operation.
+    /// This performs no workload or lease effect.
+    pub fn verify_current_membership(&mut self, now: SystemTime) -> io::Result<()> {
+        self.revocations
+            .snapshot_at(now)
+            .map_err(map_journal_error)?;
+        anchor_current_revocation_head(&self.revocations, &mut self.revocation_anchor)
+            .map_err(map_anchored_revocation_error)?;
+        self.membership_verifier
+            .verify_for_use(
+                &self.policy.credential,
+                &self.policy.identity,
+                &self.revocations,
+                now,
+            )
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("mesh membership credential unavailable: {error}"),
+                )
+            })?;
+        Ok(())
+    }
+
     /// Construct the workload service with the exact verifier and durable
     /// revocation journal checked during load. Subsequent submit/stop calls
     /// reverify membership through this service before backend effects.
@@ -721,6 +746,28 @@ mod tests {
         assert!(matches!(
             loaded.policy.authorize_submit(&forged, "request-2", &body),
             Err(BrokerFault::Denied)
+        ));
+    }
+
+    #[test]
+    fn membership_use_rechecks_credential_and_revocation_freshness() {
+        let fixture = Fixture::new("membership-use-recheck");
+        let path = fixture.write_config(
+            "mesh",
+            false,
+            1_800_000_100,
+            false,
+            false,
+            1_800_000_100,
+            false,
+        );
+        let mut loaded = fixture.load(&path).unwrap();
+        assert!(loaded.verify_current_membership(fixture.now).is_ok());
+
+        let expired = UNIX_EPOCH + Duration::from_secs(1_800_000_101);
+        assert!(matches!(
+            loaded.verify_current_membership(expired),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied
         ));
     }
 

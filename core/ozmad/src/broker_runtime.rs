@@ -1633,10 +1633,6 @@ pub fn run_local_runtime_listener(
         mesh_workloads,
         mesh_membership_authority,
     } = services;
-    // Keep the accepted credential/revocation verifier and journal lock for
-    // the listener lifetime. O1 remains effectless until the shared dispatch,
-    // lease, workload and worker owners are composed.
-    let _mesh_membership_authority = mesh_membership_authority;
     crate::broker_health::ensure_runtime_directories(RUNTIME_DIR)?;
     let listener =
         crate::broker_listener::BrokerListener::bind(SOCKET_PATH, Duration::from_secs(2))?;
@@ -1743,6 +1739,10 @@ pub fn run_local_runtime_listener(
                 )
             }
         };
+    let o1_authorizer = crate::o1_runtime_authority::MembershipGatedO1Authorizer::new(
+        o1_authorizer,
+        mesh_membership_authority,
+    );
     let control_owner = crate::broker_listener::ForwardedCapabilityControlOwner {
         listener: control_listener,
         forwarder: control_forwarder,

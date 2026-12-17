@@ -44,6 +44,63 @@ pub enum RuntimeO1Authorizer {
     Trusted(Box<ProductionO1Authorizer>),
 }
 
+/// Keeps the verified local membership authority in the same serialized
+/// owner as O1 authorization. Membership and its durable revocation head are
+/// rechecked before every controller preflight and request authorization.
+#[cfg(unix)]
+pub struct MembershipGatedO1Authorizer<A> {
+    inner: A,
+    membership: Option<crate::mesh_runtime_policy::RootPinnedMeshRuntime>,
+}
+
+#[cfg(unix)]
+impl<A> MembershipGatedO1Authorizer<A> {
+    pub fn new(
+        inner: A,
+        membership: Option<crate::mesh_runtime_policy::RootPinnedMeshRuntime>,
+    ) -> Self {
+        Self { inner, membership }
+    }
+
+    fn verify_membership(&mut self) -> Result<(), BrokerFault> {
+        let membership = self.membership.as_mut().ok_or(BrokerFault::Denied)?;
+        membership
+            .verify_current_membership(std::time::SystemTime::now())
+            .map_err(|_| BrokerFault::Denied)
+    }
+}
+
+#[cfg(unix)]
+impl MembershipGatedO1Authorizer<RuntimeO1Authorizer> {
+    fn with_dispatch_owner<R>(
+        &mut self,
+        operation: impl FnOnce(&mut CapabilityWorkerControl) -> R,
+    ) -> Option<R> {
+        self.inner.with_dispatch_owner(operation)
+    }
+}
+
+#[cfg(unix)]
+impl<A: CapabilityControlAuthorizer> CapabilityControlAuthorizer
+    for MembershipGatedO1Authorizer<A>
+{
+    type Context = A::Context;
+
+    fn preflight(&mut self, peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault> {
+        self.verify_membership()?;
+        self.inner.preflight(peer)
+    }
+
+    fn authorize(
+        &mut self,
+        peer: AuthenticatedPeerCredentials,
+        request: &CapabilityControlRequest,
+    ) -> Result<Self::Context, BrokerFault> {
+        self.verify_membership()?;
+        self.inner.authorize(peer, request)
+    }
+}
+
 impl CapabilityControlAuthorizer for RuntimeO1Authorizer {
     type Context = AuthorizedCapabilityControl;
 
@@ -105,7 +162,7 @@ impl RuntimeO1Handler {
     /// records/returns denial and never mutates workload state.
     pub(crate) fn handle_with_runtime(
         &mut self,
-        authorizer: &mut RuntimeO1Authorizer,
+        authorizer: &mut MembershipGatedO1Authorizer<RuntimeO1Authorizer>,
         runtime: &mut crate::broker_runtime::RuntimeHandler<'_>,
         context: &AuthorizedCapabilityControl,
         request: &CapabilityControlRequest,
@@ -297,6 +354,49 @@ pub fn load_root_owned(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(unix)]
+    use std::sync::Arc;
+
+    #[cfg(unix)]
+    struct CountingAuthorizer(Arc<AtomicUsize>);
+
+    #[cfg(unix)]
+    impl CapabilityControlAuthorizer for CountingAuthorizer {
+        type Context = ();
+
+        fn preflight(&mut self, _peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn authorize(
+            &mut self,
+            _peer: AuthenticatedPeerCredentials,
+            _request: &CapabilityControlRequest,
+        ) -> Result<Self::Context, BrokerFault> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_membership_denies_before_controller_preflight() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = CountingAuthorizer(calls.clone());
+        let mut gated = MembershipGatedO1Authorizer::new(inner, None);
+        let peer =
+            crate::broker::test_authenticated_peer_credentials(crate::broker::PeerCredentials {
+                pid: 77,
+                uid: 41001,
+                gid: 41001,
+            });
+
+        assert!(matches!(gated.preflight(peer), Err(BrokerFault::Denied)));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
 
     #[cfg(unix)]
     #[test]
