@@ -8484,3 +8484,9 @@ recovery state across its own restart; production containment, trusted launch
 authority, and joined controller P2 remain open. The hosted O1 and 2C runs are
 successful on separate SHAs and do not attest this unpublished local candidate. No
 hosted run, push, publication, merge, tag, or pin change was made.
+
+The tested implementation changes were committed locally as
+`a07285d8fc3032eefe7bec5bee472df88b86220d`; post-commit preflight and ledger
+validation passed. The full integrated check preceded only the final roadmap
+and ledger wording updates; no implementation source changed afterward. This
+local commit has not been pushed.
