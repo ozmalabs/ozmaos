@@ -3467,6 +3467,27 @@
       ]
     },
     {
+      "id": "o1-preprovisioned-membership-verifier-startup",
+      "stage": 3,
+      "owner": "ozmad-runtime",
+      "status": "in_progress",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "o1-production-membership-owner-audit"
+      ],
+      "evidence_paths": [
+        "core/ozmad/src/main.rs",
+        "core/ozmad/src/broker_runtime.rs",
+        "core/ozmad/src/mesh_runtime_policy.rs",
+        "core/ozmad/src/node_identity.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "Startup conditionally loads a root-owned mesh config only when the provisioning seed supplies an expected node label, and it requires the already-existing root-owned node-identity key. The loader verifies the signed membership credential, pinned keys and revocation state, then retains the RootPinnedMeshRuntime and revocation journal for the broker lifetime. NodeIdentityStore::open_existing never generates a key. Focused identity and preprovisioned-loader tests passed 1/1 each. cargo check -j1 -p ozmad --bin ozmad, cargo fmt --check, scripts/preflight.sh, and CI=true scripts/check.sh passed on the current tree. Full local check covered workspace tests, 26 SQLite tests, Clippy, release/musl builds and feature-gated helper builds; helpers were build-only.",
+        "This is fixture evidence only. No accepted config or preprovisioned identity exists on the inspected host; verifier-key provenance and a current revocation feed are not established. Main retains the membership verifier but does not pass it to O1 lifecycle authorization or signed-capacity ingestion. No O1 effect is enabled; capacity, backend adoption and joined controller P2 remain open. The provisioning node label is not membership authority."
+      ]
+    },
+    {
       "id": "o1-shared-dispatch-runtime-owner-scaffold",
       "stage": 3,
       "owner": "ozmad-runtime",

@@ -1659,10 +1659,11 @@ fn run_supervisor() -> io::Result<()> {
             "ozmad: app-owned desired work is held for authenticated admission reconciliation"
         );
     }
-    match seed::read_seed() {
+    let provisioning_node_id = match seed::read_seed() {
         Ok(seed) => {
             let summary = seed::ProvisioningSummary::from(&seed);
             println!("ozmad: provisioning seed parsed {summary:?}");
+            let provisioning_node_id = seed.provisioning.node_name.clone();
             let mut enrollment = EnrollmentState::default();
             enrollment
                 .begin(BeginEnrollment {
@@ -1675,14 +1676,33 @@ fn run_supervisor() -> io::Result<()> {
                     io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
                 })?;
             println!("ozmad: mesh enrollment state={enrollment:?}");
+            Some(provisioning_node_id)
         }
         Err(seed::SeedReadError::Io { source, file })
             if source.kind() == io::ErrorKind::NotFound =>
         {
             eprintln!("ozmad: no provisioning seed ({file}); node remains unprovisioned");
+            None
         }
         Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
-    }
+    };
+    let mesh_membership_authority = provisioning_node_id.as_deref().and_then(|node_id| {
+        match ozmad::mesh_runtime_policy::RootPinnedMeshRuntime::load_root_owned(
+            Path::new(&state_dir),
+            node_id,
+            std::time::SystemTime::now(),
+        ) {
+            Ok(authority) => {
+                eprintln!("ozmad: root-pinned mesh membership verified; lifecycle effects remain disabled");
+                Some(authority)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                eprintln!("ozmad: root-pinned mesh membership unavailable; O1 effects remain disabled: {error}");
+                None
+            }
+        }
+    });
     let state = format!("{state_dir}/supervisor-state.json");
     let mut state = load_state(&state)?;
     state.supervisor_generation += 1;
@@ -2199,6 +2219,7 @@ fn run_supervisor() -> io::Result<()> {
                     }),
                     ready_tx: broker_ready_tx,
                     mesh_workloads: None,
+                    mesh_membership_authority,
                 },
             );
             if let Err(error) = result {

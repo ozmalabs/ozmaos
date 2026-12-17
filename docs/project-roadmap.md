@@ -7120,11 +7120,46 @@ provide Prepare/Start/Observe/Stop/Revoke primitives; resource leases and
 fence acknowledgements support fail-closed stop/revoke. The merged A4.4
 candidate records SDK lease epochs and a durable handoff barrier, but route
 withdrawal, successor reservation/grant, and effect-bound SDK epoch checks
-remain absent. Worker reconnect ownership is still QEMU-gated. Therefore the
-next safe step is to establish a production membership/revocation authority
-source and a single O1 owner that shares the runtime's existing workload and
-dispatch authorities; until then O1 effects and joined P2 remain blocked and
-deny-by-default.
+remain absent. Worker reconnect ownership is still QEMU-gated. Keep O1 effects
+and joined P2 deny-by-default until the accepted trust, capacity, and backend
+inputs are composed into one lifecycle owner.
+
+### O1 preprovisioned membership verifier startup seam (2026-12-17)
+
+`ozmad` now attempts to load the root-owned
+`/etc/ozma/mesh-runtime.json` only when a provisioning node ID is present. The
+loader requires the existing root-owned
+`/var/lib/ozma/node-identity-v1.key`; `NodeIdentityStore::open_existing` never
+creates key material. The signed membership credential, pinned verifier keys,
+and revocation snapshot are checked against the private durable revocation
+journal and rollback anchor. The accepted `RootPinnedMeshRuntime` is retained
+for the broker listener lifetime so its revocation journal remains open.
+Missing input keeps authority absent; invalid input is logged and remains
+unavailable. The provisioning seed supplies only the expected node label; it
+does not establish mesh membership.
+
+Focused tests passed:
+`node_identity::tests::open_existing_never_creates_an_identity` and
+`mesh_runtime_policy::tests::preprovisioned_loader_reuses_identity_and_fails_without_creating_one`
+(each 1/1). `cargo check -j1 -p ozmad --bin ozmad`, formatting,
+`scripts/preflight.sh`, and `CI=true scripts/check.sh` passed. The full check
+covered workspace tests, 26 SQLite tests, Clippy, release/musl builds, and
+feature-gated helper builds; helpers were build-only. This is local fixture
+evidence. The inspected host has no accepted mesh config or
+preprovisioned identity, and the configured public keys' provenance plus a
+current revocation delivery feed remain unestablished. Main retains the
+verifier but does not yet use it to produce `AuthorizedCapabilityLifecycle`,
+ingest signed current capacity, or enable effects. Shared lease/admission,
+backend start/restart/adoption, provider-grant enforcement, and joined P2
+remain open.
+
+Graphic Equalisation for the trust-loader decision: recipient outcome—O1/P2
+requests remain unavailable without accepted membership inputs; host
+contribution—a root-owned verifier and durable revocation/rollback state that
+reuses only the preprovisioned node identity; alternative cost—O1/P2 stays
+delayed until the operator supplies provenance-backed keys and live revocation
+updates and the owner composes them with capacity and workload authority. There
+is no key-generation fallback or synthetic trust path.
 
 ### O1 shared dispatch and serialized workload-owner scaffold (2026-12-17)
 
@@ -7139,9 +7174,11 @@ composition.
 The endpoint still delegates to `NoLifecycleEffects`: requests remain denied
 and no workload state changes. The seam does not add a lifecycle adapter,
 trusted workload context, shared lease/admission graph, backend adoption, or
-worker listener. It does not resolve the missing membership/revocation source,
-capacity clock/freshness, authenticated grant issuer, provider-grant effect
-gate, SDK epoch enforcement, or joined controller P2. No authority or
+worker listener. Although the root-pinned membership verifier now loads when
+its preprovisioned inputs exist, it is not joined to O1 authorization/effects;
+key provenance and live revocation updates remain open. Capacity clock and
+freshness, authenticated grant issuer, provider-grant effect gate, SDK epoch
+enforcement, and joined controller P2 also remain open. No authority or
 credential was synthesized.
 
 Focused selectors passed on the current `main` worktree:

@@ -427,6 +427,10 @@ pub struct RuntimeListenerServices<'a> {
     /// Optional separately authorized mesh workload route. Mesh operations
     /// remain denied unless the host explicitly composes this handler.
     pub mesh_workloads: Option<&'a mut dyn RequestHandler<RuntimeContext>>,
+    /// Explicitly verified root-pinned local mesh membership input. Holding
+    /// this value preserves its revocation journal lock, but does not enable
+    /// any O1 lifecycle effect by itself.
+    pub mesh_membership_authority: Option<crate::mesh_runtime_policy::RootPinnedMeshRuntime>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1622,7 +1626,12 @@ pub fn run_local_runtime_listener(
         storage_scope_resolver,
         ready_tx,
         mesh_workloads,
+        mesh_membership_authority,
     } = services;
+    // Keep the accepted credential/revocation verifier and journal lock for
+    // the listener lifetime. O1 remains effectless until the shared dispatch,
+    // lease, workload and worker owners are composed.
+    let _mesh_membership_authority = mesh_membership_authority;
     crate::broker_health::ensure_runtime_directories(RUNTIME_DIR)?;
     let listener =
         crate::broker_listener::BrokerListener::bind(SOCKET_PATH, Duration::from_secs(2))?;
