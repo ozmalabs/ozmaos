@@ -3842,6 +3842,26 @@
         "Report SHA-256 cf381b6c3e37cb70c0beea06718f6436634cdb69e2f823d53bad295c2b308d70; positive log SHA-256 cd0813875b3105d21d48ea1a97b182d2bfbd7d337e1836fbd1746886d1cf5939; negative log SHA-256 94d26a92e1dd5cd93c0bebd2e9c4d4ff077f586411da1edc3dcd222d8ffb524a. Provisional kernel SHA-256 83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd; static ozmad SHA-256 f30bd209e5f02e48572234927eb8350f58b640701cd7ab43816825f6a6321cd8; BusyBox SHA-256 dbac288c29ba568459550a2da9e7ae0ded6b1fc728ee9fad3044c44e62d6ac14.",
         "Historical run 49968268988 failed because its fixture omitted O1 trust inputs and Submit was correctly denied; this current-source replay passes the corrected fixture. The report remains development-only, storage_claim_enforcement=observe_only, qualification=none. No live pressure occurred, and this does not establish production storage enforcement or whole-tree hosted CI."
       ]
+    },
+    {
+      "id": "ci-current-head-ledger-windows-capacity-2026-12-18",
+      "stage": 2,
+      "owner": "integration-validation",
+      "status": "in_progress",
+      "evidence": "locally-validated",
+      "prerequisites": [
+        "ledger-evidence-path-policy",
+        "windows-workload-capacity"
+      ],
+      "evidence_paths": [
+        "scripts/preflight.sh",
+        "platform/windows-host/src/workload_process.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "On commit eb7fc43872cf3668a82c86bdc34ab690507375b7, scripts/preflight.sh passed with shared ledger/path policy, contract reference and whitespace validation. `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test --target x86_64-pc-windows-gnu -p ozmaos-windows-host --lib active_workload_cap_counts_pending_starts_and_pending_stops -- --test-threads=1` passed 1/1; the reopened_active_workload_cap_counts_lost_running_records_after_policy_reduction selector passed 1/1.",
+        "Wine emitted missing wine32 and display-driver diagnostics, but both Windows GNU test processes executed and exited zero. This is local Windows GNU/Wine evidence, not native Windows. Native hosted evidence remains scoped to run 49968692472 at 8ef3f9f62d9ecfea5deeab449cf44978468f1f1d; broader 2C native/provider/edition gates remain open. No hosted run or publication occurred."
+      ]
     }
   ]
 }

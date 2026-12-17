@@ -9311,3 +9311,18 @@ The report is development-only, records storage enforcement as
 `observe_only`, and qualification as `none`; no live resource pressure was
 triggered. This closes the current-source QEMU fixture replay, not whole-tree
 hosted CI or production resource enforcement.
+
+
+### Current-head CI dependency checks: ledger and Windows capacity (2026-12-18)
+
+On commit `eb7fc43872cf3668a82c86bdc34ab690507375b7`, the shared ledger/path
+checks passed in `scripts/preflight.sh`, including ledger evidence-path policy,
+contract references and whitespace. The Windows GNU capacity selectors passed
+under Wine: `active_workload_cap_counts_pending_starts_and_pending_stops`
+(1/1) and
+`reopened_active_workload_cap_counts_lost_running_records_after_policy_reduction`
+(1/1). Wine printed missing `wine32` and display-driver diagnostics, but both
+test executables ran and exited successfully. This is current-source
+Windows-GNU/Wine evidence, distinct from native Windows evidence in hosted run
+`49968692472`; neither local selector establishes whole-tree native Windows
+coverage. No hosted run was started.
