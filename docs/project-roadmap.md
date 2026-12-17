@@ -8193,3 +8193,20 @@ protected-service backend recovery. O1 production trust and lifecycle
 composition, provider-grant effect checks, SDK RL1 integration and Ozagia B3
 integration remain open. Local `main` remains 42 commits ahead of `origin/main`;
 no hosted workflow, merge, push, publication, tag or pin change occurred.
+
+### Windows capacity current-tree replay (2026-12-18)
+
+On local source HEAD `58c522e59a4b78c2f41a1f3a6b6647fed8e54c2b`, Wine ran the
+Windows GNU target capacity cases successfully:
+`reopened_active_workload_cap_counts_lost_running_records_after_policy_reduction`
+1/1 and `active_workload_cap_counts_pending_starts_and_pending_stops` 1/1.
+The first case reopens a Lost desired-Running record after a host limit
+reduction and verifies it still consumes capacity. Wine emitted missing
+wine32/display warnings, but test execution completed with zero failures. This
+is local cross-runtime evidence; the native hosted SCM report remains on its
+recorded SHA and is not replaced by Wine.
+
+No hosted job was active when checked. Remote `main` remains
+`0090e2753f8263328bec5d56d12c07ec67ab8c3c`; dispatching the workflow against
+that ref would not validate this unpushed candidate. No current-head hosted run
+was started. No push, publication, merge, tag or pin change.
