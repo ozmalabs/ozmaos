@@ -9283,3 +9283,31 @@ trust and owner composition, provider-grant enforcement, restart adoption and
 joined P2. Local integrated checks are green, but no hosted run was started
 because this candidate is unpublished; no push, publication, merge, tag or pin
 change was made.
+
+
+### Current-head admitted-workload QEMU fixture replay (2026-12-18)
+
+On local `main` commit `e1e64135158bcae759628e83d3fcf698e4460893`, after local
+preflight, `scripts/qemu-runtime-admitted-workload-e2e-smoke.sh` passed under
+QEMU 8.2.2. The positive boot completed signed app Submit/Get/Stop and
+exclusive-storage conflict/stop/reclaim. The negative boot denied Submit with
+backend and budget configuration absent. This reproduces the previously failed
+hosted fixture on the current candidate; the earlier failure at
+`49968268988` was a fixture omission of O1 trust inputs, with fail-closed
+denial as intended, not runner instability.
+
+Retained artifacts: [report](evidence/ci-current-e1e641-admitted-e2e/boot-report.json)
+SHA-256 `cf381b6c3e37cb70c0beea06718f6436634cdb69e2f823d53bad295c2b308d70`,
+[positive log](evidence/ci-current-e1e641-admitted-e2e/positive.log) SHA-256
+`cd0813875b3105d21d48ea1a97b182d2bfbd7d337e1836fbd1746886d1cf5939`, and
+[negative log](evidence/ci-current-e1e641-admitted-e2e/negative.log) SHA-256
+`94d26a92e1dd5cd93c0bebd2e9c4d4ff077f586411da1edc3dcd222d8ffb524a`. Inputs:
+provisional kernel SHA-256
+`83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd`, static
+ozmad SHA-256 `f30bd209e5f02e48572234927eb8350f58b640701cd7ab43816825f6a6321cd8`,
+and BusyBox SHA-256
+`dbac288c29ba568459550a2da9e7ae0ded6b1fc728ee9fad3044c44e62d6ac14`.
+The report is development-only, records storage enforcement as
+`observe_only`, and qualification as `none`; no live resource pressure was
+triggered. This closes the current-source QEMU fixture replay, not whole-tree
+hosted CI or production resource enforcement.

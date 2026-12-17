@@ -1,0 +1,43 @@
+{
+  "app_id": "org.ozmaos.qemu-admitted-workload-e2e",
+  "app_sha256": "ecbea9e74baf5b6089a3c5ddcbab55bb4b225dd8c25d5cfad2ffd10bb0848404",
+  "artifact_digest_bound_to_signed_app": true,
+  "classification": "development-only",
+  "inputs": {
+    "busybox_sha256": "dbac288c29ba568459550a2da9e7ae0ded6b1fc728ee9fad3044c44e62d6ac14",
+    "kernel_sha256": "83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd",
+    "ozmad_sha256": "f30bd209e5f02e48572234927eb8350f58b640701cd7ab43816825f6a6321cd8"
+  },
+  "negative_missing_config_denial": {
+    "guest_log_sha256": "94d26a92e1dd5cd93c0bebd2e9c4d4ff077f586411da1edc3dcd222d8ffb524a",
+    "guest_log_size_bytes": 28454,
+    "initramfs_sha256": "51cac86da0563c208249dbdbeb9c2dce43543e0a48ed27ef8c2f35c50523beee"
+  },
+  "observation_timeout_seconds_per_boot": 30,
+  "phase_seconds": {
+    "base_initramfs_build": 2,
+    "cargo_build": 25,
+    "negative_initramfs_setup": 2,
+    "negative_qemu": 5,
+    "positive_initramfs_setup": 2,
+    "positive_qemu": 5,
+    "signing_and_catalog_setup": 10
+  },
+  "positive_storage_exclusive_lifecycle": {
+    "guest_log_sha256": "cd0813875b3105d21d48ea1a97b182d2bfbd7d337e1836fbd1746886d1cf5939",
+    "guest_log_size_bytes": 28484,
+    "initramfs_sha256": "b97225cea5a15853590d3052339cd08bcd24e6c58f2be0aa5f9b1c52d905a0a3"
+  },
+  "qemu": {
+    "path": "/usr/bin/qemu-system-x86_64",
+    "sha256": "8d2c592a87347b64383f01c531c6a1a13775e85396373d9377593cec1b748a99",
+    "version": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.16)"
+  },
+  "qualification": "none",
+  "report_version": 1,
+  "result": "passed",
+  "runner_sha256": "ecda827f9f573a822c7840ad829a4aa2855e7fea19831c66bf7b738d8f479108",
+  "storage_capacity_source": "read-only statvfs of guest-local development tmpfs",
+  "storage_claim_enforcement": "observe_only; no filesystem quota is enforced",
+  "storage_claim_source": "root-owned workload storage scope config"
+}

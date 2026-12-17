@@ -3819,6 +3819,29 @@
         "Hosted run 49968268988 failed because the admitted-workload fixture omitted O1 trust inputs and Submit was correctly denied; shared-ledger/path, Windows capacity and QEMU fixture errors were code/ledger/fixture defects repaired by later changes. packages.microsoft.com HTTP 403 and canceled macOS were runner/setup issues recovered by reruns.",
         "Remaining 2C gates: broader native Windows shared-vector acceptance, editions/provider parity, concurrency/retention, physical power-loss and qualification. Remaining O1 gates: production trust and owner composition, provider-grant enforcement, restart adoption and joined P2. No hosted run, push, publication, merge, tag or pin change."
       ]
+    },
+    {
+      "id": "ci-current-head-admitted-workload-qemu-replay-2026-12-18",
+      "stage": 2,
+      "owner": "integration-validation",
+      "status": "in_progress",
+      "evidence": "qemu-tested",
+      "prerequisites": [
+        "local-integrated-candidate",
+        "runtime-app-workload-admission"
+      ],
+      "evidence_paths": [
+        "scripts/qemu-runtime-admitted-workload-e2e-smoke.sh",
+        "docs/evidence/ci-current-e1e641-admitted-e2e/boot-report.json",
+        "docs/evidence/ci-current-e1e641-admitted-e2e/positive.log",
+        "docs/evidence/ci-current-e1e641-admitted-e2e/negative.log",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "On source commit e1e64135158bcae759628e83d3fcf698e4460893, scripts/qemu-runtime-admitted-workload-e2e-smoke.sh passed under QEMU 8.2.2. Positive signed-app Submit/Get/Stop and exclusive-storage conflict/stop/reclaim passed; the negative Submit without backend/budget configuration was denied.",
+        "Report SHA-256 cf381b6c3e37cb70c0beea06718f6436634cdb69e2f823d53bad295c2b308d70; positive log SHA-256 cd0813875b3105d21d48ea1a97b182d2bfbd7d337e1836fbd1746886d1cf5939; negative log SHA-256 94d26a92e1dd5cd93c0bebd2e9c4d4ff077f586411da1edc3dcd222d8ffb524a. Provisional kernel SHA-256 83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd; static ozmad SHA-256 f30bd209e5f02e48572234927eb8350f58b640701cd7ab43816825f6a6321cd8; BusyBox SHA-256 dbac288c29ba568459550a2da9e7ae0ded6b1fc728ee9fad3044c44e62d6ac14.",
+        "Historical run 49968268988 failed because its fixture omitted O1 trust inputs and Submit was correctly denied; this current-source replay passes the corrected fixture. The report remains development-only, storage_claim_enforcement=observe_only, qualification=none. No live pressure occurred, and this does not establish production storage enforcement or whole-tree hosted CI."
+      ]
     }
   ]
 }
