@@ -8547,3 +8547,23 @@ membership success-path with journal-backed lost-reply round trip remains
 unverified. The grant socket tests use the current test issuer; production
 manifest, membership and lifecycle authorities remain unwired. No approval
 gates or pins changed; no hosted run or publication action occurred.
+
+### P2 current committed-candidate QEMU replay (2026-12-18)
+
+At local source HEAD `e2aa919d5f2585caa54d7b2ba8444bc28f8d628f`,
+`scripts/qemu-cgroup-v2-smoke.sh --p2` passed under QEMU 8.2.2 using the
+provisional Linux 6.18.1 kernel input. Strict report validation passed. The
+report covers one live owner and one committed start effect, authenticated
+readiness with interrupted-reply retry, reopened exact outer-receipt replay,
+revoke/fence/drain, late-readiness denial, and cgroup cleanup. No live pressure
+was triggered.
+
+Report `/tmp/ozmaos-p2-current-e2aa919/boot-report.json` SHA-256
+`15eb6e76957c991714029716ffa0a7b4e00cf182ed88f82b26387041807e1ce3`; guest
+log SHA-256 `9080113eca8e45c6e6b1c39e64ac8daef267af31ab932a238e77b2dda3890981`;
+compressed initramfs SHA-256
+`6cc70ec69fdcf6a7b12da773927975b04815c9c0be3155d23c3ad8da78346bb0`. This
+remains development-only evidence: report says `production_endpoint=false`,
+restart readmission unsupported, synthetic peer policy, and A4 grant not wired;
+qualification is none. Joined controller P2 is not closed. No hosted run,
+publication, merge, tag or pin change.
