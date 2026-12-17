@@ -8585,3 +8585,30 @@ route grant resolver, and trusted A4 grant delivery are still absent. The
 QEMU P2 transport therefore still reports A4 grant enforcement as unwired;
 joined P2 and A4 pilot closure remain open. No hosted run or approval/pin
 change.
+
+### O1 production-build restart-adoption API seam (2026-12-18)
+
+The proof-gated restart-adoption chain is now available in normal Linux/macOS
+builds, rather than only with `qemu-smoke`: authenticated reconnect proof,
+`CapabilityWorkerControl::adopt_reconnected_worker`,
+`LocalLeaseBackend::activate_recovery_adoption`, and the native backend receipt
+and ownership-transfer method. Backends without the feature still deny by
+default. Callers must supply a peer-authenticated reconnect proof and the
+current verified lease-readmission proof; no startup path was wired to invoke
+adoption.
+
+On the modified source based on HEAD `133c44f1c06dfe8678f4b07319d170b35033eaac`,
+`cargo check -p ozmad` passed, the supervisor restart/adoption replay passed
+1/1, and `scripts/preflight.sh` plus `CI=true scripts/check.sh` passed (823
+workspace tests, 26 SQLite tests, Clippy, release/musl builds, build-only guest
+helpers). The current source also passed
+`scripts/qemu-cgroup-v2-smoke.sh --p2` under QEMU 8.2.2 with provisional
+Linux 6.18.1. Report `/tmp/ozmaos-p2-adoption-api/boot-report.json` SHA-256
+`8683696b60632af1a5730f19d3286330579aa8dc94f1d375636f48392e1c92e2`; guest
+log SHA-256 `04c2d831f367e394bd08063c61f33d3880148f1e620fa9a77d17789143860d4c`;
+compressed initramfs SHA-256
+`4be134e63dd32f09a7a4585f0de3a2460b50e521fef0c192b68d5268294cdf4d`. The
+QEMU report remains development-only, with synthetic peer and O1 grant
+authorization, A4 grant unwired, production endpoint false, restart readmission
+unsupported, and qualification none. This promotes the checked primitive;
+production owner composition and joined P2 remain open.

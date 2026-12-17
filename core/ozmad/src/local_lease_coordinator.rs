@@ -60,7 +60,6 @@ pub trait LocalLeaseBackend {
     /// Commit the authenticated adoption receipt and transfer backend
     /// ownership using the already revalidated current resource lease.
     /// Backends without restart-adoption support deny by default.
-    #[cfg(feature = "qemu-smoke")]
     fn activate_recovery_adoption(
         &mut self,
         _id: &WorkloadId,
@@ -178,7 +177,6 @@ impl LocalLeaseBackend for NativeProcessLeaseBackend<'_> {
             .unwrap_or(false)
     }
 
-    #[cfg(feature = "qemu-smoke")]
     fn activate_recovery_adoption(
         &mut self,
         id: &WorkloadId,

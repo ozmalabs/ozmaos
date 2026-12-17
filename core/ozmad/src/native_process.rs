@@ -370,7 +370,6 @@ impl NativeProcessBackend {
     /// peer credentials. This records proof but deliberately leaves the
     /// workload held/Lost until owner transfer and resource readmission are
     /// composed by the caller.
-    #[cfg(any(test, feature = "qemu-smoke"))]
     pub fn commit_recovery_adoption_receipt(
         &mut self,
         id: &WorkloadId,
@@ -455,7 +454,6 @@ impl NativeProcessBackend {
     /// current resource lease. The journal is committed before the candidate
     /// leaves the held state, so a crash reopens as Uncertain and is checked
     /// again rather than spawning a replacement.
-    #[cfg(feature = "qemu-smoke")]
     pub(crate) fn activate_recovery_adoption(
         &mut self,
         id: &WorkloadId,
