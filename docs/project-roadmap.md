@@ -8650,13 +8650,22 @@ no hosted run, publication, merge, tag or pin change.
 
 ### CI consolidation revalidation at local HEAD (2026-12-18)
 
-The current local main candidate is `de030dec8be040070626a29f0b3e1bc7b3c48bee`,
-62 commits ahead of `origin/main` at
+Current local main HEAD is `efa9d9a95ae8f909088830519ce2ff033e0f81f0`,
+63 commits ahead of `origin/main` at
 `0090e2753f8263328bec5d56d12c07ec67ab8c3c`. A read-only GitHub run-list
 check found no active workflow. The latest green hosted O1 and 2C runs remain
 `49975609313` at `bb94e76d5c9741b9c657db1d1e4a5ef651064f12` and
 `49968692472` at `8ef3f9f62d9ecfea5deeab449cf44978468f1f1d`; neither attests
 this local candidate.
+
+The source and Windows execution scope tested by hosted 2C run `49968692472`
+are unchanged at local source commit `de030dec8be040070626a29f0b3e1bc7b3c48bee`:
+`git diff 8ef3f9f..de030de` is empty for the Windows host, service/report
+validators, relevant workflows and scripts, workspace manifests/lockfile, and
+the check/preflight scripts. The current 2C code therefore retains that green
+native Windows result for its unchanged tested scope; the Wine selectors above
+also ran on the current source. The candidate still has no whole-tree hosted
+run, and untested 2C breadth remains open.
 
 On this candidate, the ledger evidence-path policy tests passed 5/5, and the
 Windows workload-capacity regression pair passed 2/2 under Windows GNU/Wine:
