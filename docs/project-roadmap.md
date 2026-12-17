@@ -8358,6 +8358,32 @@ effects, verifies no production artifact, spawns no worker, exposes no worker
 readiness, and does not adopt across endpoint restart. A4 provider-effect
 grants are outside this fixture. Joined P2 remains open.
 
+### O1/P2 native worker readiness replay (2026-12-18)
+
+Extended the existing controller adapter integration on its current branch at
+controller commit `b30e9dfae1b92dfd43304b58966c9be373f469a2` to run the same
+lifecycle trace against either the logical fixture or native-worker endpoint
+mode. Both locked/offline runs passed 1/1. The native run used the OzmaOS
+development endpoint built from the current source tree; binary SHA-256
+`ee999d6330349bb5cfcb6365f67dcfe664015f52267e50cc0dbfc7b3c96c7c47`. Its
+audit at `/tmp/ozmaos-o1-p2-native-replay/audit-native.json` has SHA-256
+`421e82e9eafc703f5ee3b87c5f61529444ce461df72f2d359f923af1fc7aa27e` and
+records one committed start, one dropped Prepare reply and exact replay, one
+launch delivery, authenticated worker readiness from PID `1164294`, one fence,
+and zero live owners after cleanup. The worker process had exited when checked
+after the run. The logical-mode audit remains separately available under
+`/tmp/ozmaos-o1-p2-native-replay/audit-logical.json`.
+
+This strengthens dispatch-to-worker coverage but remains a development fixture:
+membership, controller grant and provider authority are synthetic; native host
+process-tree containment is unsupported; readiness uses the development
+resolver; and same-owner daemon restart adoption remains fail-closed. Adapter
+reopen follows the interrupted Prepare on the same live endpoint; it does not
+restart the endpoint. A4 provider-effect grants and joined production P2 remain
+open. The controller change is local to its existing branch and was not
+published or merged; its pre-existing modified evidence file was left
+untouched.
+
 ### GE12 isolated replay checkpoint (2026-12-18)
 
 At local `main` HEAD `8d328c1ad2a60fe4a453fbf4aa41a1f2fbd22d0e`, the durable
