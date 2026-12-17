@@ -125,6 +125,7 @@
         "scripts/qemu-runtime-app-catalog-smoke.sh",
         "core/ozmad/src/bin/sign-portable-app.rs",
         "scripts/qemu-runtime-app-broker-e2e-smoke.sh",
+        "scripts/qemu-runtime-app-catalog-smoke.sh",
         "core/ozmad/src/bin/qemu-runtime-admitted-workload-e2e.rs",
         "scripts/qemu-runtime-admitted-workload-e2e-smoke.sh",
         "/tmp/ozmaos-status-capability-fix-2026-12-10/runtime-app-broker-e2e-report.json"
@@ -3646,8 +3647,8 @@
       ],
       "limitations": [
         "Run 49944960588 on f9256e2 had three signed-app StatusRead cases time out because the QEMU initramfs omitted both /etc/ozma/workload-backend.json and /etc/ozma/resource-budget.json. Without the backend config, the native backend was not selected and admission loading was skipped; once selected, admission also requires a finite hard cgroup observation from the budget. The app host correctly denied catalog autostart. O1 trust inputs were absent and O1 remained fail-closed; this was a development fixture omission.",
-        "The QEMU fixture now registers the existing /bin/busybox artifact by SHA-256 with bounded sleep arguments, and supplies a private explicit budget for two vCPUs, 512 MiB and 64 PIDs; five autostarts at 250m CPU, 64 MiB and eight PIDs each fit within it. A validator runs before boot and preflight tests backend identity, aggregate bounds, private modes, and absence of O1 issuer/grant/key files. No O1 trust is created.",
-        "Local fixture tests and preflight pass. No hosted QEMU rerun has established the signed-app matrix after this change. This evidence does not qualify production host capacity, admission, O1 trust, or lifecycle effects."
+        "The QEMU fixture copies shell /bin/busybox byte-for-byte to a private single-link mode-0555 workload artifact, registers its digest with bounded sleep arguments, and supplies a private explicit budget for two vCPUs, 512 MiB and 64 PIDs; five autostarts at 250m CPU, 64 MiB and eight PIDs each fit within it. A validator runs before boot and preflight tests backend identity, aggregate bounds, private modes, and absence of O1 issuer/grant/key files. No O1 trust is created.",
+        "Hosted run 49961487952 passed all nine signed-app StatusRead cases and their aggregate validator. Its separate qemu-runtime-app-catalog-smoke failed because that fixture omitted the same backend and budget; it now reuses the explicit development fixture. Local fixture tests and preflight pass. Hosted verification of the catalog smoke correction is pending. This evidence does not qualify production host capacity, admission, O1 trust, or lifecycle effects."
       ]
     }
   ]

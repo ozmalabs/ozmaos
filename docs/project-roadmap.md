@@ -7334,9 +7334,11 @@ O1 trust or effect is synthesized.
 
 The focused fixture tests verify the backend's artifact digest, private config
 modes, bounded budget and absence of O1 trust inputs; `scripts/preflight.sh`
-passes locally. No hosted QEMU rerun has yet shown that the signed-app matrix
-completes with this fixture, so guest behavior remains unverified and
-production app admission remains fail-closed without operator budget input.
+passes locally. Hosted run `49961487952` passed all nine signed-app StatusRead
+cases and their aggregate validator after the marker correction, but failed
+the separate runtime app-catalog smoke because that fixture still omitted the
+backend and budget. Production app admission remains fail-closed without
+operator budget input.
 
 Run `49953288846` exercised the updated fixture. The wrong-identity,
 revoked-pin, wrong-pin and related negative-case logs show the app result
@@ -7349,7 +7351,14 @@ durable admission hold and successfully calls `host.launch` but had omitted
 the success line emitted by the non-deferred `RuntimeAppHost::launch_autostart`
 path. The runtime now emits the same truthful app ID/PID marker after each
 successful deferred launch. Hosted verification of this marker correction is
-pending; the failure did not show an app launch or admission failure.
+recorded in `49961487952`: the full StatusRead matrix passed, including
+wrong-identity, wrong-pin and revoked-pin. The remaining Core failure is a
+different smoke path: `qemu-runtime-app-catalog-smoke.sh` still built a catalog
+without `/etc/ozma/workload-backend.json` or `/etc/ozma/resource-budget.json`,
+so `load_runtime_admission` correctly refused app autostart. The catalog smoke
+now reuses the same finite development budget and private BusyBox backend
+fixture; it does not add O1 trust or bypass the durable hard-admission gate.
+Hosted verification of this last fixture correction is pending.
 
 The first hosted push, run `49944960588` on `f9256e2`, passed focused tests and
 other completed jobs but Core local conformance stopped in workspace Clippy on

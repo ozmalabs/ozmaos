@@ -83,6 +83,14 @@ class QemuAppAdmissionFixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceed"):
             validate_fixture(rootfs)
 
+    def test_single_app_catalog_smoke_fixture_fits_same_budget(self) -> None:
+        rootfs = self.make_rootfs()
+        catalog_path = rootfs / "etc/ozma/apps-v1.json"
+        catalog = json.loads(catalog_path.read_text())
+        catalog["apps"] = [{"autostart": True}]
+        catalog_path.write_text(json.dumps(catalog), encoding="utf-8")
+        validate_fixture(rootfs)
+
     def test_fixture_refuses_to_add_o1_authority_inputs(self) -> None:
         rootfs = self.make_rootfs()
         trust = rootfs / "etc/ozma/o1-runtime.json"
