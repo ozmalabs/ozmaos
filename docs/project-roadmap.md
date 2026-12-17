@@ -8737,3 +8737,28 @@ and cleanup. It still records `production_endpoint=false`, restart readmission
 unsupported, synthetic peer/grant policy, A4 grant unwired and
 `qualification=none`. This exposes a normal-build API for future composition;
 it does not install production reconnect ownership or close joined P2.
+
+### GE12 isolated replay on current CI-consolidation source (2026-12-18)
+
+At source HEAD `fe2bec7b903db52b6897063cb9492184aa0fbfa8`, the focused GE12
+replay passed: `resource_graph_lease::durable_tests` 13/13,
+`local_lease_coordinator::tests` 5/5, and
+`native_process::tests::reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit`
+1/1. Coverage includes durable renewal across restart and distinct fencing
+domains, fence-and-drain before release, reservation release without claiming
+memory reclamation, durable measured-reclamation receipts, retained-sample
+recovery, modeled burst denial before lease admission, and protected-service
+reservation/authorization after reopen. No live pressure was triggered.
+
+Handoff remains: OzmaOS owns durable host-lease renewal, OS fencing and
+retained-memory accounting; SDK owns RL1 fixtures; Ozagia B3 consumes this host
+authority while keeping `taskClaim.claimEpoch`, SDK `leaseEpoch`, and
+`ResourceLease.fencing_token` distinct. Graphic Equalisation: recipient outcome
+is protected-service availability through restart and an isolated modeled
+burst; contribution is durable renewal/fencing and restart-recoverable
+retained-memory accounting with release separated from measured reclamation;
+alternative cost is the competing 4 GiB request waiting for fence/drain and the
+replay/recovery overhead. The evidence remains model/fixture evidence, not
+physical reclamation or real protected-service backend recovery. Current CI
+consolidation remains the priority; no hosted run was started. No publication,
+merge, tag, pin change, or approval-gate change.
