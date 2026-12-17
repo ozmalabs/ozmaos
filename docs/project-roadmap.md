@@ -7753,3 +7753,37 @@ revocation state at both authorization boundaries; alternative cost—two
 revocation checks per controller request, and O1 remains unavailable after
 credential or snapshot expiry until trusted renewal arrives. Lifecycle effects
 remain disabled.
+
+### GE12 current integrated replay (2026-12-17)
+
+At local `main` HEAD `18ebcb7b8ef6c054faab8fb39bd6bd217caa7cd1`,
+`cargo test -p ozmad resource_graph_lease::durable_tests --lib
+-- --test-threads=1` passed 12/12. The run covers durable renewal CAS and exact
+retry after reopen, stale lease-epoch denial while preserving the OS fencing
+token, expiry and changed-boot fencing, stale-capacity invalidation before new
+admission, fifth burst claim denial before lease creation, and protected-service
+authorization through reopen and burst. The fence/drain release test only
+returns the modeled reservation; it does not measure retained bytes or prove
+physical reclamation.
+
+On the same worktree, `CI=true scripts/check.sh` passed preflight, the full
+workspace suite, 26 SQLite tests, Clippy, release and musl builds, and all
+feature-gated guest helper builds. Helpers were build-only; no QEMU guest or
+live pressure was started. The GE12 graph source is unchanged from the checked
+HEAD; the worktree also contained in-progress O1 Observe changes in
+`capability_worker_control.rs` and `o1_runtime_authority.rs`. This is local
+evidence only and does not create hosted CI evidence.
+
+Handoff: OzmaOS owns durable host-lease renewal, fencing and retained-memory
+accounting; SDK owns RL1 fixtures; Ozagia B3 consumes host authority with
+`taskClaim.claimEpoch` distinct from `leaseEpoch` and
+`ResourceLease.fencing_token`. Graphic Equalisation: recipient outcome—the
+protected service remains authorizable in the model through restart and burst;
+host contribution—the reserve, durable lease hold, boot-scoped time, and
+fencing/drain before reservation reuse; alternative cost—a 4 GiB claim waits
+until a competing claim is fenced and drained, plus replay and recovery
+overhead. No host retained-byte measurement or reclamation receipt exists, so
+reservation release cannot be counted as reclamation. Real protected-service
+backend recovery, production O1 composition, SDK RL1 integration and Ozagia B3
+integration remain open. No live pressure was triggered; SDK pins and approval
+gates remain unchanged.

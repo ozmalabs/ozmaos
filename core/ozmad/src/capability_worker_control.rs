@@ -359,11 +359,21 @@ impl CapabilityWorkerControl {
         service: &MeshWorkloadService<'_>,
         dispatch_id: &str,
     ) -> Option<CapabilityWorkloadObservation> {
+        self.observe_from_snapshot(service.workloads().snapshot(), dispatch_id)
+    }
+
+    /// Observe the same dispatch against an already-owned workload snapshot.
+    /// This lets the production O1 owner read through its existing
+    /// `RuntimeHandler` store without opening another workload or lease owner.
+    pub fn observe_from_snapshot(
+        &self,
+        snapshot: &crate::workload::WorkloadSnapshot,
+        dispatch_id: &str,
+    ) -> Option<CapabilityWorkloadObservation> {
         let record = self.dispatches.get(dispatch_id)?;
         let lifecycle = self.dispatches.lifecycle(dispatch_id)?.clone();
         let workload_id =
             crate::workload::WorkloadId::parse(record.ozma_workload_id.clone()).ok()?;
-        let snapshot = service.workloads().snapshot();
         Some(CapabilityWorkloadObservation {
             dispatch_id: record.dispatch_id.clone(),
             ozma_workload_id: record.ozma_workload_id.clone(),
@@ -1232,6 +1242,53 @@ mod tests {
         );
         drop(owner);
         assert!(CapabilityWorkerControl::open(&path).is_ok());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn observe_from_existing_workload_snapshot_is_read_only_and_dispatch_scoped() {
+        use crate::workload::{
+            BackendKind, DesiredPhase, LocalWorkloadStore, ObservedPhase, WorkloadId,
+        };
+
+        let directory = private_dir();
+        let dispatch_path = directory.join("dispatch.json");
+        let mut dispatches = CapabilityDispatchStore::open(&dispatch_path).unwrap();
+        dispatches.prepare("prepare-1", record()).unwrap();
+        drop(dispatches);
+        let owner = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+
+        let mut workloads = LocalWorkloadStore::open(directory.join("workloads.json")).unwrap();
+        let workload_id = WorkloadId::parse("workload-1").unwrap();
+        let desired_revision = workloads
+            .set_desired(
+                workload_id,
+                BackendKind::NativeProcess,
+                DesiredPhase::Running,
+                "b".repeat(64),
+            )
+            .unwrap();
+        let before = workloads.snapshot().clone();
+
+        let observation = owner
+            .observe_from_snapshot(workloads.snapshot(), "dispatch-1")
+            .unwrap();
+        assert_eq!(observation.dispatch_id, "dispatch-1");
+        assert_eq!(observation.ozma_workload_id, "workload-1");
+        assert_eq!(observation.desired_revision, Some(desired_revision));
+        assert_eq!(
+            observation.process.as_ref().unwrap().phase,
+            ObservedPhase::Absent
+        );
+        assert_eq!(observation.lifecycle.phase, DispatchPhase::Prepared);
+        assert!(!observation.recovery_required);
+        assert!(owner
+            .observe_from_snapshot(workloads.snapshot(), "other-dispatch")
+            .is_none());
+        assert_eq!(workloads.snapshot(), &before);
+
+        drop(owner);
+        drop(workloads);
         fs::remove_dir_all(directory).unwrap();
     }
 }
