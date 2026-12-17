@@ -573,6 +573,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn runtime_owner_receipts_no_effect_denial_for_mutating_request() {
+        use crate::admission::{
+            CapacityObservation, EnforcementStrength, LocalAdmissionController, ResourceDimension,
+        };
         use crate::capability_control_protocol::{
             CapabilityControlContext, CapabilityControlRequest, CapabilityDispatchTarget,
             OzmadControlAuthorizationContext, CAPABILITY_CONTROL_SCHEMA_VERSION,
@@ -583,6 +586,7 @@ mod tests {
             SdkLeaseScopeKind, SdkServiceDispatchLease,
         };
         use crate::controller_peer_policy::ControllerPeerContext;
+        use std::collections::BTreeMap;
         use std::os::unix::fs::PermissionsExt;
 
         let directory = std::env::temp_dir().join(format!(
@@ -636,7 +640,7 @@ mod tests {
 
         let mut dispatch_owner = CapabilityWorkerControl::open(&dispatch_path).unwrap();
         let dispatch = dispatch_owner.resolve_for_control("dispatch-1").unwrap();
-        let context = AuthorizedCapabilityControl {
+        let mut context = AuthorizedCapabilityControl {
             controller: ControllerPeerContext {
                 controller_id: "controller-east".into(),
                 peer_uid: 41001,
@@ -658,8 +662,124 @@ mod tests {
         let mut settings =
             crate::private_settings::PrivateSettingsStore::open(directory.join("settings.json"))
                 .unwrap();
-        let mut runtime =
-            crate::broker_runtime::RuntimeHandler::new(1, 0, "test", &mut workloads, &mut settings);
+        let enforcement = BTreeMap::from([
+            (ResourceDimension::CpuMillis, EnforcementStrength::Hard),
+            (ResourceDimension::MemoryBytes, EnforcementStrength::Hard),
+            (ResourceDimension::ProcessCount, EnforcementStrength::Hard),
+            (ResourceDimension::StorageBytes, EnforcementStrength::Hard),
+        ]);
+        let mut admission = LocalAdmissionController::new(
+            crate::broker_runtime::RuntimeMonotonicClock::new(),
+            enforcement,
+        );
+        admission
+            .update_observations(
+                0,
+                BTreeMap::from([
+                    (
+                        ResourceDimension::CpuMillis,
+                        CapacityObservation::Known(1000),
+                    ),
+                    (
+                        ResourceDimension::MemoryBytes,
+                        CapacityObservation::Known(1_000_000),
+                    ),
+                    (
+                        ResourceDimension::ProcessCount,
+                        CapacityObservation::Known(16),
+                    ),
+                    (
+                        ResourceDimension::StorageBytes,
+                        CapacityObservation::Known(1_000_000),
+                    ),
+                ]),
+            )
+            .unwrap();
+        let mut runtime = crate::broker_runtime::RuntimeHandler::with_admission(
+            1,
+            0,
+            "test-admitted",
+            &mut workloads,
+            &mut settings,
+            &mut admission,
+        );
+
+        // Exercise the production owner join: the current dispatch and the
+        // already-owned workload snapshot are combined, then the exact
+        // observation response is receipted and replayed without mutation.
+        context.controller.operation = CapabilityControlOperation::Observe;
+        let observe_request = CapabilityControlRequest {
+            schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+            request_id: "observe-current-workload".into(),
+            operation: CapabilityControlOperation::Observe,
+            context: CapabilityControlContext {
+                ozmad_control_authorization: OzmadControlAuthorizationContext::test_context(),
+            },
+            payload: CapabilityDispatchTarget {
+                dispatch_id: "dispatch-1".into(),
+            },
+        };
+        assert_eq!(
+            dispatch_owner.resolve_for_control("dispatch-1").unwrap(),
+            context.dispatch
+        );
+        assert!(runtime
+            .with_workload_store(|store| {
+                dispatch_owner.observe_from_snapshot(store.snapshot(), "dispatch-1")
+            })
+            .flatten()
+            .is_some());
+        let observed = handler
+            .handle_with_dispatch_owner(
+                &mut dispatch_owner,
+                &mut runtime,
+                &context,
+                &observe_request,
+            )
+            .unwrap();
+        assert_eq!(observed.0["dispatch_id"], "dispatch-1");
+        assert_eq!(observed.0["ozma_workload_id"], "workload-1");
+        assert_eq!(observed.0["desired_revision"], serde_json::Value::Null);
+        assert_eq!(
+            handler.receipts.as_ref().unwrap().record_count(),
+            1,
+            "Observe must commit its response receipt"
+        );
+        assert_eq!(
+            handler
+                .handle_with_dispatch_owner(
+                    &mut dispatch_owner,
+                    &mut runtime,
+                    &context,
+                    &observe_request,
+                )
+                .unwrap(),
+            observed,
+            "exact Observe retry must replay the original snapshot"
+        );
+        let observe_bytes = observe_request.receipt_identity_bytes().unwrap();
+        assert!(matches!(
+            handler
+                .receipts
+                .as_mut()
+                .unwrap()
+                .begin(
+                    &context.receipt_scope().unwrap(),
+                    &observe_request.request_id,
+                    &observe_bytes,
+                )
+                .unwrap(),
+            O1ReceiptBegin::Replay(_)
+        ));
+        assert_eq!(handler.receipts.as_ref().unwrap().record_count(), 1);
+        assert_eq!(
+            runtime
+                .with_workload_store(|store| store.snapshot().clone())
+                .unwrap(),
+            before
+        );
+
+        context.controller.operation = CapabilityControlOperation::Start;
         let request = CapabilityControlRequest {
             schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
             request_id: "start-denied-retry".into(),
