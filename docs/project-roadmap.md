@@ -9583,6 +9583,50 @@ development-only and does not cover these lease gates. No live pressure or
 service change occurred; approvals, SDK pins, publication, merge and tag state
 are unchanged.
 
+### Ozagia B3 current-head handoff checkpoint (2026-12-18)
+
+Rechecked at local `main` HEAD
+`1dc4f34e07f3a58ca9374a8979e49c6a0826ea8e`; all focused builds used one Cargo
+job and the repository target directory under `/applications/data`. The
+current-tree isolated checks passed: `resource_graph_lease::durable_tests`
+13/13, `local_lease_coordinator::tests` 5/5, and
+`native_process::tests::reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit`
+1/1.
+
+Current evidence for the host authority shape is
+[`ResourceLease`](../core/ozmad/src/model/resource_graph_lease.rs#L144): its
+lease ID binds request, owner, workload/policy digests, issuer/node, claim,
+permitted operations, expiry, host `lease_epoch`, OS `fencing_token`, boot
+epoch and phase. The durable-renewal replay at
+[`resource_graph_lease.rs:1794`](../core/ozmad/src/model/resource_graph_lease.rs#L1794)
+checks lease ID/owner/epoch/fence/expiry CAS, advances only `lease_epoch`,
+rejects the prior epoch, and reopens exact renewal plus pending fence state.
+The release replay at
+[`resource_graph_lease.rs:1956`](../core/ozmad/src/model/resource_graph_lease.rs#L1956)
+returns reservation only after a newer fence and drained-effects acknowledgement
+and makes no reclamation claim. The measured-receipt replay at
+[`resource_graph_lease.rs:1999`](../core/ozmad/src/model/resource_graph_lease.rs#L1999)
+binds a decreasing sample to the fenced lease and survives graph reopen. The
+native-process restart replay at
+[`native_process.rs:2470`](../core/ozmad/src/native_process.rs#L2470) proves
+sample retention until receipt commit, but injects the before/after samples.
+Production sampling reads cgroup `memory.current` only after drain through
+[`WorkloadCgroup::measure_drained_reduction`](../core/ozmad/src/cgroup_v2.rs#L532);
+no controlled live workload measurement or pressure was run.
+
+Unproven for the Ozagia handoff: B3 admission/effect dispatch still has no
+integration that consumes and validates the host lease identity, renewal epoch,
+OS fence, expiry and boot domain; production O1 lease/effect owner composition
+and restart readmission are not established. Physical/shared-memory reclamation
+and real protected-service backend recovery are also unproven. Keep B3 task
+claim/control epochs and SDK service-lease epochs distinct from host
+`lease_epoch` and `ResourceLease.fencing_token`. Recipient outcome remains
+protected-service availability across restart/burst; host contribution is
+durable renewal, fence/drain and restart-recoverable receipt evidence;
+alternative cost is a competing synthetic 4 GiB claim waiting for fence/drain
+plus recovery overhead. No live pressure or service change occurred; no
+publication, merge, tag or pin change.
+
 ### Current O1 runtime owner and effect boundary review (2026-12-18)
 
 Correction from source inspection at local HEAD
@@ -9608,3 +9652,26 @@ in that runtime loop. Thus transport and fail-closed O1 trust loading exist,
 while lifecycle effects, provider-grant issuance/delivery, production grant
 resolution, same-owner restart adoption and joined P2 remain open. No service
 configuration or live service was changed.
+
+### Current integrated CI checkpoint after B3 handoff (2026-12-18)
+
+At source HEAD `1dc4f34e07f3a58ca9374a8979e49c6a0826ea8e`, with only the
+current B3 documentation checkpoint uncommitted, ran
+`CI=true CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=/applications/data/projects/ozmadev/ozmaos/target scripts/check.sh`.
+It exited 0 with `result=passed local Rust and profile checks`. This reran
+preflight, ledger/contract validators, linked threat and mesh selectors,
+storage and reference-build conformance, the full Rust workspace tests,
+Clippy, release/musl builds, and build-only guest helpers. The B3 host-lease
+selectors had also passed separately on this same source HEAD. No guest pressure
+or hosted workflow was started.
+
+The latest hosted O1 and 2C successes remain runs `49975609313` and
+`49968692472` on older SHAs; neither covers this local candidate. The earlier
+shared-ledger/path, Windows capacity, and QEMU fixture defects have local
+reproductions/fixes recorded in the dependency-ordered entries above, while
+the Windows capacity hosted evidence remains bounded to its recorded SHA.
+Next CI step is to keep the integrated local candidate and reviewed evidence
+together until authorized remote CI can exercise that exact candidate; do not
+supersede runs or infer whole-candidate hosted green from the older successes.
+Remaining 2C and production O1 gates listed above are still open. No push,
+publication, merge, tag, or pin change was made.
