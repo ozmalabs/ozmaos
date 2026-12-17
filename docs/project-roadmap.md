@@ -9668,10 +9668,20 @@ or hosted workflow was started.
 The latest hosted O1 and 2C successes remain runs `49975609313` and
 `49968692472` on older SHAs; neither covers this local candidate. The earlier
 shared-ledger/path, Windows capacity, and QEMU fixture defects have local
-reproductions/fixes recorded in the dependency-ordered entries above, while
-the Windows capacity hosted evidence remains bounded to its recorded SHA.
-Next CI step is to keep the integrated local candidate and reviewed evidence
-together until authorized remote CI can exercise that exact candidate; do not
-supersede runs or infer whole-candidate hosted green from the older successes.
+reproductions/fixes recorded in the dependency-ordered entries above. The stale
+shared-ledger source path was corrected at `c93d7c8`, with follow-up hosted run
+`49965177625` green; the unresolved interface-intent prerequisite from
+`49954842479` was corrected in the ledger dependency entries. The Windows
+capacity hosted evidence is run `49968692472` (17/17 jobs) on its recorded SHA;
+the current-source GNU/Wine workload-cap regressions passed 2/2 but are not
+native Windows coverage. The current-head admitted-workload QEMU positive and
+negative fixture replay is recorded under `e1e6413`; the earlier failure
+`49968268988` was an omitted O1 trust-input fixture, while the
+`packages.microsoft.com` HTTP 403 and canceled macOS attempt were runner/setup
+issues recovered by reruns. These results do not make the current full tree
+hosted-green. Next CI step is to keep the integrated local candidate and
+reviewed evidence together until authorized remote CI can exercise that exact
+candidate; do not supersede runs or infer whole-candidate hosted green from the
+older successes.
 Remaining 2C and production O1 gates listed above are still open. No push,
 publication, merge, tag, or pin change was made.
