@@ -9777,3 +9777,63 @@ run `49975609313` (`bb94e76d`) and native Windows SCM/2C run `49968692472`
 `c340a48e1ac603d8a29ed12c058ad1f38f83cff8`. Hosted validation of this exact
 candidate remains open pending an authorized CI-visible ref; no run was
 started, and no push or publication occurred.
+
+### GE12 reboot-domain replay guard and B3 handoff (2026-12-18)
+
+The local candidate is committed on `main`, based on prior HEAD
+`ac4d859e7e17f3f24963dde91d563b7a93cd5cd1`. A boot-domain guard now
+prevents an exact `o1_capacity_link` retry from returning an old lease as
+current authority after `CLOCK_BOOTTIME` resets. Same-boot reopen uses the
+production `RuntimeMonotonicClock` pair and preserves a committed reservation;
+changed-boot replay denies the old authority while keeping the reservation
+held until explicit higher-token fencing and drained-effects acknowledgement.
+The focused `o1_capacity_link::tests` selector passed 17/17. This is isolated
+replay evidence, not live reboot or backend evidence.
+
+For Ozagia B3, the current host evidence is specific: [`ResourceLease`](../core/ozmad/src/model/resource_graph_lease.rs#L144)
+binds the lease identity to owner/workload/policy, issuer/node, permitted
+operations, expiry, host renewal `lease_epoch`, OS `fencing_token`, boot epoch
+and phase. The renewal CAS/reopen test at
+[`resource_graph_lease.rs:1803`](../core/ozmad/src/model/resource_graph_lease.rs#L1803)
+advances only the host renewal epoch and rejects stale epoch/fence/expiry
+inputs. Release at
+[`resource_graph_lease.rs:1965`](../core/ozmad/src/model/resource_graph_lease.rs#L1965)
+requires newer fencing and drained effects and returns reservation capacity
+without asserting memory reclaimed. The separate measured-reclamation receipt
+replay at [`resource_graph_lease.rs:2008`](../core/ozmad/src/model/resource_graph_lease.rs#L2008)
+binds a decreasing sample to the exact fenced lease and survives graph reopen.
+[`native_process.rs:2470`](../core/ozmad/src/native_process.rs#L2470) retains
+injected samples over backend restart until receipt commit. Production
+post-drain sampling reads cgroup `memory.current` at
+[`cgroup_v2.rs:534`](../core/ozmad/src/cgroup_v2.rs#L534), but no controlled
+workload measurement was run.
+
+The unproven handoff condition remains that B3 admission and effect dispatch do
+not consume and validate the host lease identity, owner/workload binding,
+renewal epoch, OS fence, expiry and boot domain. Production O1 lease/effect
+owner composition and restart readmission, actual controlled cgroup reduction,
+physical/shared-page reclamation, and protected-service recovery on a real
+backend remain unproven. Keep B3 `taskClaim.claimEpoch`, SDK lease epochs, host
+`lease_epoch` and `ResourceLease.fencing_token` separate. Graphic Equalisation:
+recipient outcome is protected-service availability through restart/burst;
+host contribution is durable renewal, fence/drain and restart-recoverable
+accounting; alternative cost is a synthetic 4 GiB claim waiting through
+fence/drain plus recovery overhead. No live pressure or service change. No
+publication, merge, tag or pin change; existing approvals remain in force.
+
+Integrated check result for this source tree: `CI=true CARGO_BUILD_JOBS=1
+CARGO_TARGET_DIR=/applications/data/projects/ozmadev/ozmaos/target
+scripts/check.sh` exited 0 with `result=passed local Rust and profile checks`,
+including full workspace tests, Clippy, release/musl builds and build-only guest
+helpers. The ledger/docs update then passed JSON parsing, `git diff --check`, and
+`PYTHONPATH=. python3 scripts/test_ledger_evidence_policy.py` (5/5). This is
+local evidence only; it does not close B3, live measurement, or hosted CI gates.
+
+Remote-state reconciliation for this candidate: read-only `git fetch origin main`
+left `origin/main` at `0090e2753f8263328bec5d56d12c07ec67ab8c3c`; local `main` is
+105 commits ahead and zero behind. Hosted O1 run `49975609313` remains success on
+`bb94e76d5c9741b9c657db1d1e4a5ef651064f12`; hosted 2C run `49968692472` remains
+success on `8ef3f9f62d9ecfea5deeab449cf44978468f1f1d`. Neither includes this
+candidate. Read-only `gh run list --status in_progress` returned no active runs.
+The exact candidate has not had hosted validation; exposing it to CI requires a
+CI-visible ref and publication, which is outside the current authorization.

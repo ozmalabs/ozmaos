@@ -529,6 +529,10 @@ impl LocalLeaseCoordinator {
         self.leases.lease(lease_id)
     }
 
+    pub fn lease_boot_epoch_matches(&self, lease_id: &str) -> bool {
+        self.leases.lease_boot_epoch_matches(lease_id)
+    }
+
     pub fn reclamation_receipt(
         &self,
         lease_id: &str,

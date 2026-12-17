@@ -331,6 +331,7 @@ impl O1CapacityLinkJournal {
                 .ok_or(O1CapacityLinkError::RecoveryRequired)?;
             if local.state != ReservationState::Committed
                 || !lease_matches_request(&lease, &record.request, local.expires_at_ms)
+                || !graph.lease_boot_epoch_matches(&lease_id)
                 || lease.expires_at_ms <= admission.monotonic_now_ms()?
             {
                 return Err(O1CapacityLinkError::RecoveryRequired);
@@ -844,6 +845,42 @@ mod tests {
                 .unwrap();
             admission
         }
+        fn runtime_admission(
+            &self,
+        ) -> LocalAdmissionController<crate::broker_runtime::RuntimeMonotonicClock> {
+            let dims = [
+                ResourceDimension::CpuMillis,
+                ResourceDimension::MemoryBytes,
+                ResourceDimension::ProcessCount,
+                ResourceDimension::StorageBytes,
+            ];
+            let mut admission = LocalAdmissionController::open_persistent(
+                self.dir.join("admission.json"),
+                crate::broker_runtime::RuntimeMonotonicClock::new(),
+                dims.iter()
+                    .map(|dimension| (*dimension, EnforcementStrength::Hard))
+                    .collect(),
+            )
+            .unwrap();
+            let observations =
+                dims.into_iter()
+                    .map(|dimension| {
+                        (
+                            dimension,
+                            CapacityObservation::Known(match dimension {
+                                ResourceDimension::CpuMillis => 900,
+                                ResourceDimension::MemoryBytes
+                                | ResourceDimension::StorageBytes => 1_000_000,
+                                ResourceDimension::ProcessCount => 100,
+                            }),
+                        )
+                    })
+                    .collect();
+            admission
+                .update_observations(admission.revision(), observations)
+                .unwrap();
+            admission
+        }
         fn graph(&self) -> LocalLeaseCoordinator {
             let mut graph =
                 DurableResourceGraphLeaseModel::open(self.dir.join("graph.json"), self.uid, 32)
@@ -859,6 +896,62 @@ mod tests {
                     observed_at_ms: 100,
                     age_ms_at_receipt: None,
                 })
+                .unwrap();
+            LocalLeaseCoordinator::new(graph)
+        }
+        fn graph_at_boot(
+            &self,
+            boot_epoch: &str,
+            now_ms: u64,
+            observation_sequence: u64,
+        ) -> LocalLeaseCoordinator {
+            let mut graph = DurableResourceGraphLeaseModel::open_for_boot(
+                self.dir.join("boot-graph.json"),
+                self.uid,
+                32,
+                boot_epoch.to_owned(),
+                now_ms,
+            )
+            .unwrap();
+            graph
+                .observe_node_sequence(
+                    ResourceBudgetObservation {
+                        node_id: "node-a".into(),
+                        budget: crate::placement_model::ResourceVector {
+                            cpu_millis: 1000,
+                            memory_bytes: 1_000_000,
+                            process_count: 100,
+                        },
+                        observed_at_ms: now_ms,
+                        age_ms_at_receipt: None,
+                    },
+                    observation_sequence,
+                )
+                .unwrap();
+            LocalLeaseCoordinator::new(graph)
+        }
+        fn graph_on_kernel_boot(&self, observation_sequence: u64) -> LocalLeaseCoordinator {
+            let mut graph = DurableResourceGraphLeaseModel::open_on_kernel_boot(
+                self.dir.join("boot-graph.json"),
+                self.uid,
+                32,
+            )
+            .unwrap();
+            let now_ms = graph.last_now_ms().unwrap();
+            graph
+                .observe_node_sequence(
+                    ResourceBudgetObservation {
+                        node_id: "node-a".into(),
+                        budget: crate::placement_model::ResourceVector {
+                            cpu_millis: 1000,
+                            memory_bytes: 1_000_000,
+                            process_count: 100,
+                        },
+                        observed_at_ms: now_ms,
+                        age_ms_at_receipt: None,
+                    },
+                    observation_sequence,
+                )
                 .unwrap();
             LocalLeaseCoordinator::new(graph)
         }
@@ -887,8 +980,8 @@ mod tests {
         }
     }
 
-    fn reserve_fixture(
-        admission: &mut LocalAdmissionController<Clock>,
+    fn reserve_fixture<C: MonotonicClock>(
+        admission: &mut LocalAdmissionController<C>,
         graph: &mut LocalLeaseCoordinator,
         journal: &mut O1CapacityLinkJournal,
     ) -> (String, ResourceLease) {
@@ -927,6 +1020,141 @@ mod tests {
             "both journals must use the same lease expiry"
         );
         assert_eq!(graph.lease(&lease.lease_id), Some(&lease));
+    }
+
+    #[test]
+    fn paired_kernel_boot_reopen_replays_current_lease_without_clock_reset() {
+        let f = Fixture::new();
+        let mut graph = f.graph_on_kernel_boot(1);
+        let mut admission = f.runtime_admission();
+        let mut journal = f.journal();
+        let (reservation_id, lease) = reserve_fixture(&mut admission, &mut graph, &mut journal);
+        drop(journal);
+        drop(graph);
+        drop(admission);
+
+        let mut graph = f.graph_on_kernel_boot(2);
+        let mut admission = f.runtime_admission();
+        let mut journal = f.journal();
+        let (replayed_reservation_id, replayed_lease) = journal
+            .reserve(&mut admission, &mut graph, request(), 500)
+            .unwrap();
+        assert_eq!(replayed_reservation_id, reservation_id);
+        assert_eq!(replayed_lease, lease);
+        let now_ms = crate::broker_runtime::RuntimeMonotonicClock::new()
+            .try_now_ms()
+            .unwrap();
+        assert!(graph.authorize(
+            &lease.lease_id,
+            &lease.node_id,
+            lease.lease_epoch,
+            lease.fencing_token,
+            "start",
+            now_ms,
+        ));
+        assert_eq!(
+            admission
+                .snapshot()
+                .unwrap()
+                .reservations
+                .iter()
+                .find(|reservation| reservation.reservation_id == reservation_id)
+                .unwrap()
+                .state,
+            ReservationState::Committed
+        );
+    }
+
+    #[test]
+    fn changed_boot_never_replays_old_authority_and_fences_before_releasing_holds() {
+        let f = Fixture::new();
+        let old_boot = "11111111-1111-1111-1111-111111111111";
+        let new_boot = "22222222-2222-2222-2222-222222222222";
+        let mut admission = f.admission();
+        let mut graph = f.graph_at_boot(old_boot, 100, 1);
+        let mut journal = f.journal();
+        let (reservation_id, lease) = reserve_fixture(&mut admission, &mut graph, &mut journal);
+        drop(journal);
+        drop(graph);
+        drop(admission);
+
+        // CLOCK_BOOTTIME resets across host reboot. Reopen both authorities in
+        // the new boot domain; the graph retains its lease but clears old
+        // capacity until this fresh observation is committed.
+        f.clock.store(5, Ordering::SeqCst);
+        let mut admission = f.admission();
+        let mut graph = f.graph_at_boot(new_boot, 5, 2);
+        let mut journal = f.journal();
+        assert!(!graph.lease_boot_epoch_matches(&lease.lease_id));
+        assert!(!graph.authorize(
+            &lease.lease_id,
+            &lease.node_id,
+            lease.lease_epoch,
+            lease.fencing_token,
+            "start",
+            5,
+        ));
+        assert!(matches!(
+            journal.reserve(&mut admission, &mut graph, request(), 500),
+            Err(O1CapacityLinkError::RecoveryRequired)
+        ));
+        assert_eq!(
+            admission
+                .snapshot()
+                .unwrap()
+                .reservations
+                .iter()
+                .find(|reservation| reservation.reservation_id == reservation_id)
+                .unwrap()
+                .state,
+            ReservationState::Committed,
+            "old local capacity remains held while current authority is denied"
+        );
+        assert_eq!(
+            graph.held_capacity(&lease.node_id),
+            Some(crate::placement_model::ResourceVector {
+                cpu_millis: 900,
+                memory_bytes: 995_904,
+                process_count: 98,
+            })
+        );
+
+        let command = journal
+            .begin_fence(&mut admission, &mut graph, &lease.request_id)
+            .unwrap();
+        let acknowledgement = FenceAcknowledgement {
+            node_id: command.node_id.clone(),
+            accepted_token: command.required_token,
+            outstanding_effects_drained: true,
+        };
+        journal
+            .confirm_stopped(
+                &mut admission,
+                &mut graph,
+                &lease.request_id,
+                &command,
+                &acknowledgement,
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            graph.lease(&lease.lease_id).unwrap().phase,
+            LeasePhase::Released {
+                fenced_at_token: command.required_token,
+            }
+        );
+        assert!(graph.reclamation_receipt(&lease.lease_id).is_none());
+        assert_eq!(
+            admission
+                .snapshot()
+                .unwrap()
+                .reservations
+                .iter()
+                .find(|reservation| reservation.reservation_id == reservation_id)
+                .unwrap()
+                .state,
+            ReservationState::Released
+        );
     }
 
     #[test]

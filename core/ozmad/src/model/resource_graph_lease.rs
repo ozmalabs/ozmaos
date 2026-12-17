@@ -962,6 +962,15 @@ impl DurableResourceGraphLeaseModel {
             .flatten()
     }
 
+    /// Old-boot leases remain held for explicit fencing, but must not be
+    /// returned as current authority after the host boot domain changes.
+    pub fn lease_boot_epoch_matches(&self, lease_id: &str) -> bool {
+        !self.poisoned
+            && self.model.leases.get(lease_id).is_some_and(|lease| {
+                lease.boot_epoch.as_deref() == self.model.boot_epoch.as_deref()
+            })
+    }
+
     pub fn reclamation_receipt(&self, lease_id: &str) -> Option<&RetainedMemoryReclamationReceipt> {
         (!self.poisoned)
             .then(|| self.model.reclamation_receipt(lease_id))
