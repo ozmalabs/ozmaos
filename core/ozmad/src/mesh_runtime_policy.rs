@@ -750,6 +750,21 @@ mod tests {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
+    fn revocation_wire(snapshot: &SignedRevocationSnapshot) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "format": 1,
+            "sequence": snapshot.sequence,
+            "issued_at_unix": snapshot.issued_at_unix,
+            "expires_at_unix": snapshot.expires_at_unix,
+            "revoked": snapshot.revoked.iter().map(|entry| serde_json::json!({
+                "node_id": entry.node_id.0,
+                "public_key_fingerprint": entry.public_key_fingerprint.0,
+            })).collect::<Vec<_>>(),
+            "signature_hex": hex(&snapshot.signature),
+        }))
+        .unwrap()
+    }
+
     #[test]
     fn root_pinned_policy_binds_node_artifact_and_app_owner() {
         let fixture = Fixture::new("valid");
@@ -869,12 +884,15 @@ mod tests {
         let membership = fixture.load(&path).unwrap();
         let preflight_calls = Arc::new(AtomicUsize::new(0));
         let grant_calls = Arc::new(AtomicUsize::new(0));
-        let mut owner = MembershipGatedO1Authorizer::new(
+        let (update_sender, update_owner) =
+            crate::o1_revocation_update::bounded_o1_revocation_update_queue(4).unwrap();
+        let mut owner = MembershipGatedO1Authorizer::with_revocation_updates(
             CountingControllerAndGrant {
                 preflight: Arc::clone(&preflight_calls),
                 grant: Arc::clone(&grant_calls),
             },
             Some(membership),
+            update_owner,
         );
         let receipt_count = Arc::new(AtomicUsize::new(0));
         let effect_count = Arc::new(AtomicUsize::new(0));
@@ -907,6 +925,27 @@ mod tests {
         assert_eq!(receipt_count.load(Ordering::Relaxed), 1);
         assert_eq!(effect_count.load(Ordering::Relaxed), 1);
 
+        let mut invalid_signer = fixture.signed_revocations(2, Vec::new());
+        invalid_signer.signature[0] ^= 1;
+        let invalid_reply = update_sender
+            .try_submit_signed_snapshot(revocation_wire(&invalid_signer))
+            .unwrap();
+        owner.preflight(peer).unwrap();
+        assert_eq!(
+            invalid_reply.recv_timeout(Duration::from_secs(1)).unwrap(),
+            crate::o1_revocation_update::O1RevocationUpdateResult::Denied
+        );
+
+        let replay = fixture.signed_revocations(1, Vec::new());
+        let replay_reply = update_sender
+            .try_submit_signed_snapshot(revocation_wire(&replay))
+            .unwrap();
+        owner.preflight(peer).unwrap();
+        assert_eq!(
+            replay_reply.recv_timeout(Duration::from_secs(1)).unwrap(),
+            crate::o1_revocation_update::O1RevocationUpdateResult::Denied
+        );
+
         let identity = fixture.node.identity();
         let next_snapshot = fixture.signed_revocations(
             2,
@@ -915,9 +954,14 @@ mod tests {
                 public_key_fingerprint: identity.public_key_fingerprint.clone(),
             }],
         );
-        owner
-            .accept_signed_revocation_snapshot(&next_snapshot, fixture.now)
+        let update_reply = update_sender
+            .try_submit_signed_snapshot(revocation_wire(&next_snapshot))
             .unwrap();
+        assert_eq!(owner.preflight(peer), Err(BrokerFault::Denied));
+        assert_eq!(
+            update_reply.recv_timeout(Duration::from_secs(1)).unwrap(),
+            crate::o1_revocation_update::O1RevocationUpdateResult::Accepted
+        );
 
         let journal: serde_json::Value =
             serde_json::from_slice(&fs::read(fixture.root.join("revocations.journal")).unwrap())
@@ -932,9 +976,8 @@ mod tests {
             .values()
             .any(|head| head["sequence"] == 2));
 
-        assert_eq!(owner.preflight(peer), Err(BrokerFault::Denied));
         assert_eq!(owner.authorize(peer, &request), Err(BrokerFault::Denied));
-        assert_eq!(preflight_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(preflight_calls.load(Ordering::Relaxed), 3);
         assert_eq!(grant_calls.load(Ordering::Relaxed), 1);
         assert_eq!(receipt_count.load(Ordering::Relaxed), 1);
         assert_eq!(effect_count.load(Ordering::Relaxed), 1);

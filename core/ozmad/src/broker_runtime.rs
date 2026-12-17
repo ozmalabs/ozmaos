@@ -432,6 +432,9 @@ pub struct RuntimeListenerServices<'a> {
     /// this value preserves its revocation journal lock, but does not enable
     /// any O1 lifecycle effect by itself.
     pub mesh_membership_authority: Option<crate::mesh_runtime_policy::RootPinnedMeshRuntime>,
+    /// Optional bounded signed-revocation input queue. The owner applies
+    /// snapshots before O1 authorization; no feed source is configured here.
+    pub o1_revocation_updates: Option<crate::o1_revocation_update::O1RevocationUpdateOwner>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1633,6 +1636,7 @@ pub fn run_local_runtime_listener(
         ready_tx,
         mesh_workloads,
         mesh_membership_authority,
+        o1_revocation_updates,
     } = services;
     crate::broker_health::ensure_runtime_directories(RUNTIME_DIR)?;
     let listener =
@@ -1751,10 +1755,19 @@ pub fn run_local_runtime_listener(
                 )
             }
         };
-    let o1_authorizer = crate::o1_runtime_authority::MembershipGatedO1Authorizer::new(
-        o1_authorizer,
-        mesh_membership_authority,
-    );
+    let o1_authorizer = match o1_revocation_updates {
+        Some(updates) => {
+            crate::o1_runtime_authority::MembershipGatedO1Authorizer::with_revocation_updates(
+                o1_authorizer,
+                mesh_membership_authority,
+                updates,
+            )
+        }
+        None => crate::o1_runtime_authority::MembershipGatedO1Authorizer::new(
+            o1_authorizer,
+            mesh_membership_authority,
+        ),
+    };
     let control_owner = crate::broker_listener::ForwardedCapabilityControlOwner {
         listener: control_listener,
         forwarder: control_forwarder,

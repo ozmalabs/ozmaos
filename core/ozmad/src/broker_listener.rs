@@ -1075,6 +1075,7 @@ mod tests {
     ) -> (
         crate::node_identity::NodeIdentityStore,
         crate::mesh_runtime_policy::RootPinnedMeshRuntime,
+        ed25519_dalek::SigningKey,
     ) {
         use crate::enrollment_revocation::{RevokedIdentity, SignedRevocationSnapshot};
         use crate::membership_credential::SignedMembershipCredential;
@@ -1166,7 +1167,7 @@ mod tests {
             now,
         )
         .unwrap();
-        (node, membership)
+        (node, membership, revocation_key)
     }
 
     fn send_request(stream: &mut UnixStream) {
@@ -1926,6 +1927,8 @@ mod tests {
             SdkLeaseScopeKind, SdkServiceDispatchLease,
         };
         use crate::controller_peer_policy::{ControllerPeerContext, ControllerPeerPolicy};
+        use crate::enrollment_revocation::{RevokedIdentity, SignedRevocationSnapshot};
+        use ed25519_dalek::Signer;
         use std::sync::atomic::AtomicUsize;
 
         const PROVIDER_MESH: &str = "dev-ozma";
@@ -2043,7 +2046,7 @@ mod tests {
         }
 
         let dir = private_dir("forwarded-o1-authorized-dev");
-        let (node_identity, membership) = root_pinned_membership_fixture(&dir);
+        let (node_identity, membership, revocation_key) = root_pinned_membership_fixture(&dir);
         let broker = BrokerListener::bind(dir.join("broker.sock"), Duration::from_secs(1)).unwrap();
         let control =
             BrokerListener::bind(dir.join("control.sock"), Duration::from_secs(1)).unwrap();
@@ -2120,10 +2123,14 @@ mod tests {
                 id: PROVIDER_ID.into(),
             },
         };
-        let authorizer = crate::o1_runtime_authority::MembershipGatedO1Authorizer::new(
-            authorizer,
-            Some(membership),
-        );
+        let (revocation_update_sender, revocation_update_owner) =
+            crate::o1_revocation_update::bounded_o1_revocation_update_queue(8).unwrap();
+        let authorizer =
+            crate::o1_runtime_authority::MembershipGatedO1Authorizer::with_revocation_updates(
+                authorizer,
+                Some(membership),
+                revocation_update_owner,
+            );
         let handler = ReceiptEffect {
             journal: Arc::clone(&receipt_journal),
             effect: Effect(Arc::clone(&effect_calls)),
@@ -2189,6 +2196,58 @@ mod tests {
         assert_eq!(receipt_journal.lock().unwrap().record_count(), 1);
         assert_eq!(effect_calls.load(Ordering::Acquire), 1);
         assert_eq!(grant_checks.load(Ordering::Acquire), 2);
+
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let identity = node_identity.identity();
+        let mut revocation = SignedRevocationSnapshot {
+            sequence: 2,
+            issued_at_unix: now_unix.saturating_sub(1),
+            expires_at_unix: now_unix + 3600,
+            revoked: vec![RevokedIdentity {
+                node_id: identity.node_id.clone(),
+                public_key_fingerprint: identity.public_key_fingerprint.clone(),
+            }],
+            signature: [0; 64],
+        };
+        revocation.signature = revocation_key
+            .sign(&revocation.canonical_signing_bytes().unwrap())
+            .to_bytes();
+        let signature_hex: String = revocation
+            .signature
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let revocation_bytes = serde_json::to_vec(&json!({
+            "format": 1,
+            "sequence": revocation.sequence,
+            "issued_at_unix": revocation.issued_at_unix,
+            "expires_at_unix": revocation.expires_at_unix,
+            "revoked": revocation.revoked.iter().map(|entry| json!({
+                "node_id": entry.node_id.0,
+                "public_key_fingerprint": entry.public_key_fingerprint.0,
+            })).collect::<Vec<_>>(),
+            "signature_hex": signature_hex,
+        }))
+        .unwrap();
+        let revocation_reply = revocation_update_sender
+            .try_submit_signed_snapshot(revocation_bytes)
+            .unwrap();
+        let revoked_request = request(DISPATCH, TOKEN, PROVIDER_ID, "start-after-revocation");
+        let revoked_response = transact(&control_path, &revoked_request);
+        assert_eq!(revoked_response.request_id, revoked_request.request_id);
+        assert_eq!(revoked_response.result, Err(BrokerFault::Denied));
+        assert_eq!(
+            revocation_reply
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap(),
+            crate::o1_revocation_update::O1RevocationUpdateResult::Accepted
+        );
+        assert_eq!(grant_checks.load(Ordering::Acquire), 2);
+        assert_eq!(receipt_journal.lock().unwrap().record_count(), 1);
+        assert_eq!(effect_calls.load(Ordering::Acquire), 1);
 
         shutdown.store(true, Ordering::Release);
         server.join().unwrap().unwrap();

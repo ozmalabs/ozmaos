@@ -94,6 +94,8 @@ pub mod o1_capacity_link;
 pub mod o1_control_grants;
 #[cfg(unix)]
 pub mod o1_grant_issue_protocol;
+#[cfg(unix)]
+pub mod o1_revocation_update;
 pub mod o1_runtime_authority;
 pub mod o1_token_keyring;
 pub mod ozma_log;

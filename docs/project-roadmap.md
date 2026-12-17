@@ -8833,3 +8833,53 @@ effect path or feed integration. `NoLifecycleEffects`, main's
 After this update, `CI=true scripts/check.sh` passed the full 824-test library
 suite, 26 SQLite tests, Clippy, release/musl builds and build-only guest helpers;
 the focused selector and preflight also passed on this implementation.
+
+### Bounded O1 signed revocation update queue (2026-12-18)
+
+On worktree source HEAD `fab3ca8`, added the bytes-only bounded queue in
+`core/ozmad/src/o1_revocation_update.rs`. A queue accepts at most 32 pending
+snapshots of at most 256 KiB each (8 MiB aggregate). Submission reports
+`TooLarge`, `Full` or `Closed`; owner replies are `Accepted` only after the
+pinned verifier, freshness/sequence checks, external anchor and durable journal
+commit complete, otherwise `Denied`. The sender accepts no verifier keys or
+policy. Snapshot decoding is bounded and strict and occurs on the owner thread.
+
+`MembershipGatedO1Authorizer` holds the optional queue owner. The producer and
+authorization path share a submission mutex: each preflight, authorize and
+controller grant issuance locks it, drains updates in FIFO order, applies each
+through its `RootPinnedMeshRuntime`'s pinned verifier and anchor/journal, then
+rechecks membership before peer/grant authorization. The lock defines update
+submission versus authorization ordering. A configured sender disconnect is
+fail-closed for later O1 authorization; production main passes `None`, so no
+feed is currently configured. No new socket or upstream source was added.
+
+Focused checks passed: queue capacity/closure/size test; missing-membership
+denial; same-owner signed update, invalid-signature and replay rejection,
+revocation and reopen denial; and the forwarded listener case where sequence 2
+revokes the node and the next request is denied with unchanged grant/receipt/
+effect counters. Test grant/effect handlers remain fixtures. `NoLifecycleEffects`
+and `mesh_workloads: None` are unchanged. Production key provenance, trusted
+feed acquisition, and feed-to-owner source wiring remain open. No release,
+main merge, SDK work or pin change.
+
+Current integrated local candidate is source base
+`fab3ca8dcbc8020ee7828add9e0054894b8da7ef` plus implementation diff
+SHA-256 `ee6b119fb4e4fb7b0a163cb5f6c04703b4df3d6a9ff43745a805a58a4f62aaf4`,
+committed locally as `0b9a9a0e10acaad218627796fe9864de4cdca640`.
+`scripts/preflight.sh`, `CI=true scripts/check.sh` (825 workspace library
+tests, 77 binary tests, 26 SQLite tests, Clippy, release/musl builds and
+build-only guest helpers), and `cargo check -j1 -p ozmad --bin ozmad` passed.
+The current-tree admitted-workload QEMU 8.2.2 positive lifecycle and negative
+missing-config smoke also passed. Report
+`/tmp/ozmaos-current-fab3ca8-qemu/runtime-admitted-workload-e2e-report.json`
+SHA-256 is `c292835948b1374c5dfb2b7e169f08f070e90de5d9a2ee6f1f14095d56105d64`;
+it remains development-only with `storage_claim_enforcement=observe_only` and
+`qualification=none`. Read-only hosted run inspection found no active workflow;
+the latest green O1 and 2C runs are on separate SHAs and do not attest this
+candidate. Historical code/ledger/fixture failures and runner/setup issues
+remain distinguished in the work ledger. Native Windows shared-vector
+acceptance and broader 2C gates remain open. O1 still needs trusted production
+feed/key provenance, provider-grant enforcement, production owner/lifecycle
+restart adoption and joined P2. Main still uses `NoLifecycleEffects` and
+`mesh_workloads: None`. No hosted run, push, publication, merge, tag or pin
+change.

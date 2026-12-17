@@ -52,6 +52,7 @@ pub enum RuntimeO1Authorizer {
 pub struct MembershipGatedO1Authorizer<A> {
     inner: A,
     membership: Option<crate::mesh_runtime_policy::RootPinnedMeshRuntime>,
+    revocation_updates: Option<crate::o1_revocation_update::O1RevocationUpdateOwner>,
 }
 
 #[cfg(unix)]
@@ -60,7 +61,23 @@ impl<A> MembershipGatedO1Authorizer<A> {
         inner: A,
         membership: Option<crate::mesh_runtime_policy::RootPinnedMeshRuntime>,
     ) -> Self {
-        Self { inner, membership }
+        Self {
+            inner,
+            membership,
+            revocation_updates: None,
+        }
+    }
+
+    pub fn with_revocation_updates(
+        inner: A,
+        membership: Option<crate::mesh_runtime_policy::RootPinnedMeshRuntime>,
+        revocation_updates: crate::o1_revocation_update::O1RevocationUpdateOwner,
+    ) -> Self {
+        Self {
+            inner,
+            membership,
+            revocation_updates: Some(revocation_updates),
+        }
     }
 
     fn verify_membership(&mut self) -> Result<(), BrokerFault> {
@@ -70,20 +87,56 @@ impl<A> MembershipGatedO1Authorizer<A> {
             .map_err(|_| BrokerFault::Denied)
     }
 
-    /// Apply a signed membership/revocation update while holding the same
-    /// serialized O1 owner that authorizes control requests. This is an owner
-    /// API only; external feed ingress remains a separate composition step.
-    #[allow(dead_code)] // Called when the trusted revocation feed is owner-wired.
-    pub(crate) fn accept_signed_revocation_snapshot(
+    fn with_ordered_membership<R>(
         &mut self,
-        snapshot: &crate::enrollment_revocation::SignedRevocationSnapshot,
-        now: std::time::SystemTime,
-    ) -> Result<(), BrokerFault> {
-        self.membership
-            .as_mut()
-            .ok_or(BrokerFault::Denied)?
-            .accept_signed_revocation_snapshot(snapshot, now)
-            .map_err(|_| BrokerFault::Denied)
+        operation: impl FnOnce(&mut A) -> Result<R, BrokerFault>,
+    ) -> Result<R, BrokerFault> {
+        let ordering = self
+            .revocation_updates
+            .as_ref()
+            .map(crate::o1_revocation_update::O1RevocationUpdateOwner::ordering_lock);
+        let _submission_guard = match ordering.as_ref() {
+            Some(ordering) => Some(ordering.lock().map_err(|_| BrokerFault::Denied)?),
+            None => None,
+        };
+        self.drain_pending_revocations()?;
+        self.verify_membership()?;
+        operation(&mut self.inner)
+    }
+
+    fn drain_pending_revocations(&mut self) -> Result<(), BrokerFault> {
+        let Some(updates) = &mut self.revocation_updates else {
+            return Ok(());
+        };
+        loop {
+            match updates.try_recv() {
+                Ok(pending) => {
+                    let result = match pending.decode() {
+                        Ok(snapshot) => self
+                            .membership
+                            .as_mut()
+                            .ok_or(BrokerFault::Denied)
+                            .and_then(|membership| {
+                                membership
+                                    .accept_signed_revocation_snapshot(
+                                        &snapshot,
+                                        std::time::SystemTime::now(),
+                                    )
+                                    .map_err(|_| BrokerFault::Denied)
+                            }),
+                        Err(()) => Err(BrokerFault::Denied),
+                    };
+                    pending.respond(match result {
+                        Ok(()) => crate::o1_revocation_update::O1RevocationUpdateResult::Accepted,
+                        Err(_) => crate::o1_revocation_update::O1RevocationUpdateResult::Denied,
+                    });
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(()),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(BrokerFault::Denied)
+                }
+            }
+        }
     }
 }
 
@@ -105,8 +158,7 @@ impl MembershipGatedO1Authorizer<RuntimeO1Authorizer> {
         peer: AuthenticatedPeerCredentials,
         request: &crate::capability_control_protocol::O1ControlGrantIssueRequest,
     ) -> Result<crate::o1_control_grants::O1ControlGrantToken, BrokerFault> {
-        self.verify_membership()?;
-        self.inner.issue_control_grant(peer, request)
+        self.with_ordered_membership(|inner| inner.issue_control_grant(peer, request))
     }
 }
 
@@ -117,8 +169,7 @@ impl<A: CapabilityControlAuthorizer> CapabilityControlAuthorizer
     type Context = A::Context;
 
     fn preflight(&mut self, peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault> {
-        self.verify_membership()?;
-        self.inner.preflight(peer)
+        self.with_ordered_membership(|inner| inner.preflight(peer))
     }
 
     fn authorize(
@@ -126,8 +177,7 @@ impl<A: CapabilityControlAuthorizer> CapabilityControlAuthorizer
         peer: AuthenticatedPeerCredentials,
         request: &CapabilityControlRequest,
     ) -> Result<Self::Context, BrokerFault> {
-        self.verify_membership()?;
-        self.inner.authorize(peer, request)
+        self.with_ordered_membership(|inner| inner.authorize(peer, request))
     }
 }
 
@@ -514,6 +564,32 @@ mod tests {
             issuer.issue_control_grant(peer, &request),
             Err(BrokerFault::Denied)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_membership_denies_queued_revocation_update_and_control_before_inner_auth() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (sender, updates) =
+            crate::o1_revocation_update::bounded_o1_revocation_update_queue(2).unwrap();
+        let mut gated = MembershipGatedO1Authorizer::with_revocation_updates(
+            CountingAuthorizer(calls.clone()),
+            None,
+            updates,
+        );
+        let reply = sender.try_submit_signed_snapshot(b"{}".to_vec()).unwrap();
+        let peer =
+            crate::broker::test_authenticated_peer_credentials(crate::broker::PeerCredentials {
+                pid: 77,
+                uid: 41001,
+                gid: 41001,
+            });
+        assert_eq!(gated.preflight(peer), Err(BrokerFault::Denied));
+        assert_eq!(
+            reply.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(crate::o1_revocation_update::O1RevocationUpdateResult::Denied)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
     #[cfg(unix)]

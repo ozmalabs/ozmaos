@@ -2220,6 +2220,7 @@ fn run_supervisor() -> io::Result<()> {
                     ready_tx: broker_ready_tx,
                     mesh_workloads: None,
                     mesh_membership_authority,
+                    o1_revocation_updates: None,
                 },
             );
             if let Err(error) = result {
