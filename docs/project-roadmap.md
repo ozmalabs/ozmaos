@@ -9763,3 +9763,8 @@ remain separate from A6 controller capability signatures. Production O1
 lifecycle effects, provider-grant enforcement and restart readmission remain
 open. No hosted run, publication, merge, tag, pin change, live pressure or
 service change occurred.
+
+The integrated source tree and O1 revocation retry fix were committed locally as
+`c340a48e1ac603d8a29ed12c058ad1f38f83cff8`. Post-commit preflight, ledger evidence-policy tests (5/5), and
+`git diff --check` passed. This is the consolidated local candidate; it has not
+received hosted CI and has not been pushed or published.
