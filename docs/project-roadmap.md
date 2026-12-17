@@ -6922,8 +6922,22 @@ the desired-Running record still consumes its slot. Submit is denied with
 authorized Stop commits; a replacement reservation then succeeds. The focused
 Windows GNU selector passed under Wine (1/1); `active_workload_cap` passed
 2/2, `startup_recovery_accepts_opened_empty_named_job` passed 1/1, and format
-and diff checks passed. This is local Wine evidence; native SCM hosted
-confirmation remains pending. Keep 2C `in_progress` and qualification `none`.
+and diff checks passed. Hosted run `49964592726` on commit `c93d7c8` completed
+all jobs successfully. The native standard-user host-boundary suite passed
+229 tests (5 ignored), including
+`reopened_active_workload_cap_counts_lost_running_records_after_policy_reduction`.
+The Windows Server 2025 Datacenter build 26100 SCM report validates with 41
+cases, 61 stages, `failure=null`, `cleanup=passed`, and `qualification=none`;
+its SHA-256 is
+`25fd98e8bcdfc0bbd9986ca34cee6a7f88868821a1fa7b458d096c170de0ffbe`. The
+`workload_active_admission_capacity` case passed under trusted service config:
+full-cap denial preserved state and receipts, concurrent Starts admitted one
+workload, pending Stop retained capacity, committed Stop freed it, and service
+restart revalidated the configured policy. This is native development
+evidence for that runner. The full provider matrix, broader workload
+concurrency/retention, other Windows editions, physical power-loss durability,
+and trusted-writer sidecar races remain open; keep 2C `in_progress` and
+qualification `none`.
 
 ### Controller/OzmaOS joint A4, A6 and P2 review (2026-12-17)
 
