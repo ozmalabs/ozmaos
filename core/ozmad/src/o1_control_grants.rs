@@ -210,6 +210,11 @@ impl O1ControlGrantToken {
     pub(crate) fn expose_for_delivery(&self) -> &str {
         self.0.as_str()
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_token(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
 }
 
 impl std::fmt::Debug for O1ControlGrantToken {

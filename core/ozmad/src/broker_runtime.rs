@@ -47,6 +47,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const RUNTIME_DIR: &str = "/run/ozma";
 const SOCKET_PATH: &str = "/run/ozma/broker.sock";
 const CAPABILITY_CONTROL_SOCKET_PATH: &str = "/run/ozma/capability-control.sock";
+const O1_GRANT_ISSUE_SOCKET_PATH: &str = "/run/ozma/o1-grant-issue.sock";
 pub const WORKLOAD_STORAGE_SCOPE_CONFIG: &str = "/etc/ozma/workload-storage-scopes.json";
 pub const STORAGE_POOL_POLICY_CONFIG: &str = "/etc/ozma/storage-pools.json";
 const MAX_WORKLOAD_STORAGE_SCOPE_CONFIG_BYTES: u64 = 64 * 1024;
@@ -1640,11 +1641,22 @@ pub fn run_local_runtime_listener(
         CAPABILITY_CONTROL_SOCKET_PATH,
         Duration::from_secs(2),
     )?;
+    let grant_issue_listener = crate::broker_listener::BrokerListener::bind(
+        O1_GRANT_ISSUE_SOCKET_PATH,
+        Duration::from_secs(2),
+    )?;
     let (control_forwarder, control_owner) =
         crate::capability_control_protocol::bounded_runtime_forwarder(16).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "O1 request queue capacity must be positive",
+            )
+        })?;
+    let (grant_issue_forwarder, grant_issue_owner) =
+        crate::o1_grant_issue_protocol::bounded_o1_grant_issue_forwarder(16).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "O1 grant issue queue capacity must be positive",
             )
         })?;
     let mut authorizer = RuntimeAuthorizer::new(config.owner_uid, config.sessions);
@@ -1750,7 +1762,12 @@ pub fn run_local_runtime_listener(
         authorizer: o1_authorizer,
         handler: o1_handler,
     };
-    listener.run_with_forwarded_capability_control_and_runtime(
+    let grant_issue_owner = crate::broker_listener::ForwardedO1GrantIssueOwner {
+        listener: grant_issue_listener,
+        forwarder: grant_issue_forwarder,
+        request_owner: grant_issue_owner,
+    };
+    listener.run_with_forwarded_capability_control_and_runtime_and_grant_issue(
         shutdown,
         &mut authorizer,
         &mut handler,
@@ -1764,7 +1781,10 @@ pub fn run_local_runtime_listener(
                 )
             })
         },
-        control_owner,
+        crate::broker_listener::ForwardedRuntimeO1Owner {
+            control: control_owner,
+            grant_issue: grant_issue_owner,
+        },
         |o1_authorizer, o1_handler, runtime_handler, context, request| {
             o1_handler.handle_with_runtime(
                 o1_authorizer,

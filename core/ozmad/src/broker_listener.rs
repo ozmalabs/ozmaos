@@ -43,6 +43,19 @@ pub struct ForwardedCapabilityControlOwner<A, H> {
     pub handler: H,
 }
 
+/// Optional grant issuance transport and queue, polled by the same serialized
+/// owner as capability control requests.
+pub struct ForwardedO1GrantIssueOwner {
+    pub listener: BrokerListener,
+    pub forwarder: crate::o1_grant_issue_protocol::O1ControlGrantIssueSender,
+    pub request_owner: crate::o1_grant_issue_protocol::O1ControlGrantIssueOwner,
+}
+
+pub struct ForwardedRuntimeO1Owner<A, H> {
+    pub control: ForwardedCapabilityControlOwner<A, H>,
+    pub grant_issue: ForwardedO1GrantIssueOwner,
+}
+
 impl BrokerListener {
     /// Bind a listener in an owned directory that other users can traverse
     /// but cannot modify. The socket is connectable by local peers; the
@@ -225,6 +238,51 @@ impl BrokerListener {
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Serve the O1 request and token-issuance sockets on one transport thread.
+    /// Both handlers only frame requests and capture peer credentials; the
+    /// single runtime-owner thread performs authorization and grant issuance.
+    pub fn run_o1_control_and_grant_issue_forwarded(
+        &self,
+        shutdown: &AtomicBool,
+        control_forwarder: &crate::capability_control_protocol::CapabilityControlRequestSender,
+        issue_listener: &BrokerListener,
+        issue_forwarder: &crate::o1_grant_issue_protocol::O1ControlGrantIssueSender,
+    ) -> io::Result<()> {
+        while !shutdown.load(Ordering::Acquire) {
+            let mut accepted = false;
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    accepted = true;
+                    let _ = crate::capability_control_protocol::serve_one_forwarded_with_timeout(
+                        &mut stream,
+                        self.client_timeout,
+                        control_forwarder,
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+            match issue_listener.listener.accept() {
+                Ok((mut stream, _)) => {
+                    accepted = true;
+                    let _ = crate::o1_grant_issue_protocol::serve_one_forwarded_with_timeout(
+                        &mut stream,
+                        issue_listener.client_timeout,
+                        issue_forwarder,
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+            if !accepted {
+                thread::sleep(ACCEPT_POLL_INTERVAL);
             }
         }
         Ok(())
@@ -555,6 +613,105 @@ impl BrokerListener {
                         io::ErrorKind::BrokenPipe,
                         "O1 request owner queue disconnected",
                     )),
+                },
+            );
+            shutdown.store(true, Ordering::Release);
+            let transport_result = transport
+                .join()
+                .map_err(|_| io::Error::other("O1 transport thread panicked"))?;
+            owner_result.and(transport_result)
+        })
+    }
+
+    /// Runtime-owner loop with both O1 operation requests and pre-token grant
+    /// issuance. Both queues are polled on this thread and share the exact
+    /// same membership-gated authorizer and runtime handler.
+    pub fn run_with_forwarded_capability_control_and_runtime_and_grant_issue<A, H, F, OA, OH, P>(
+        &self,
+        shutdown: &AtomicBool,
+        broker_authorizer: &mut A,
+        broker_handler: &mut H,
+        ready: F,
+        owner: ForwardedRuntimeO1Owner<OA, OH>,
+        mut process_o1: P,
+    ) -> io::Result<()>
+    where
+        A: RequestAuthorizer,
+        H: RequestHandler<A::Context>,
+        F: FnOnce() -> io::Result<()>,
+        OA: crate::capability_control_protocol::CapabilityControlAuthorizer
+            + crate::o1_grant_issue_protocol::O1ControlGrantIssuer,
+        P: FnMut(
+            &mut OA,
+            &mut OH,
+            &mut H,
+            &OA::Context,
+            &crate::capability_control_protocol::CapabilityControlRequest,
+        ) -> Result<crate::broker::StrictJson, crate::broker::BrokerFault>,
+    {
+        let ForwardedRuntimeO1Owner {
+            control:
+                ForwardedCapabilityControlOwner {
+                    listener: control_listener,
+                    forwarder,
+                    mut request_owner,
+                    authorizer: mut o1_authorizer,
+                    handler: mut o1_handler,
+                },
+            grant_issue:
+                ForwardedO1GrantIssueOwner {
+                    listener: issue_listener,
+                    forwarder: issue_forwarder,
+                    request_owner: mut issue_request_owner,
+                },
+        } = owner;
+        thread::scope(|scope| {
+            let transport = thread::Builder::new()
+                .name("ozmad-o1-transport".into())
+                .spawn_scoped(scope, move || {
+                    control_listener.run_o1_control_and_grant_issue_forwarded(
+                        shutdown,
+                        &forwarder,
+                        &issue_listener,
+                        &issue_forwarder,
+                    )
+                })?;
+            let owner_result = self.run_with_ready_and_owner_work(
+                shutdown,
+                broker_authorizer,
+                broker_handler,
+                ready,
+                |_, runtime_handler| {
+                    match request_owner.handle_next_with(
+                        Duration::ZERO,
+                        &mut o1_authorizer,
+                        |authorizer, context, request| {
+                            process_o1(
+                                authorizer,
+                                &mut o1_handler,
+                                runtime_handler,
+                                context,
+                                request,
+                            )
+                        },
+                    ) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "O1 request owner queue disconnected",
+                            ));
+                        }
+                    }
+                    match issue_request_owner.handle_next(Duration::ZERO, &mut o1_authorizer) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "O1 grant issue owner queue disconnected",
+                            ))
+                        }
+                    }
                 },
             );
             shutdown.store(true, Ordering::Release);
@@ -1378,6 +1535,89 @@ mod tests {
         let mut response = vec![0; u32::from_be_bytes(prefix) as usize];
         client.read_exact(&mut response).unwrap();
         let response: CapabilityControlResponse = serde_json::from_slice(&response).unwrap();
+        assert_eq!(response.request_id, request.request_id);
+        assert_eq!(response.result, Err(BrokerFault::Denied));
+
+        shutdown.store(true, Ordering::Release);
+        server.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forwarded_grant_issue_socket_uses_same_owner_and_denies_without_trust() {
+        use crate::capability_control_protocol::{
+            bounded_runtime_forwarder, O1ControlGrantIssueRequest, O1ControlGrantIssueResponse,
+        };
+        use crate::o1_grant_issue_protocol::bounded_o1_grant_issue_forwarder;
+
+        let dir = private_dir("forwarded-o1-grant-issue-deny-all");
+        let broker = BrokerListener::bind(dir.join("broker.sock"), Duration::from_secs(1)).unwrap();
+        let control =
+            BrokerListener::bind(dir.join("control.sock"), Duration::from_secs(1)).unwrap();
+        let issue = BrokerListener::bind(dir.join("issue.sock"), Duration::from_secs(1)).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (control_forwarder, control_owner) = bounded_runtime_forwarder(2).unwrap();
+        let (issue_forwarder, issue_owner) = bounded_o1_grant_issue_forwarder(2).unwrap();
+        let run_shutdown = Arc::clone(&shutdown);
+        let server = thread::spawn(move || {
+            let mut broker_authorizer = Deny;
+            let mut broker_handler = MustNotRun;
+            broker
+                .run_with_forwarded_capability_control_and_runtime_and_grant_issue(
+                    &run_shutdown,
+                    &mut broker_authorizer,
+                    &mut broker_handler,
+                    || {
+                        ready_tx.send(()).map_err(|_| {
+                            io::Error::new(io::ErrorKind::BrokenPipe, "ready receiver closed")
+                        })
+                    },
+                    ForwardedRuntimeO1Owner {
+                        control: ForwardedCapabilityControlOwner {
+                            listener: control,
+                            forwarder: control_forwarder,
+                            request_owner: control_owner,
+                            authorizer: crate::capability_control_authority::DenyAllCapabilityControlAuthorizer,
+                            handler: crate::capability_control_authority::DenyAllCapabilityControlHandler,
+                        },
+                        grant_issue: ForwardedO1GrantIssueOwner {
+                            listener: issue,
+                            forwarder: issue_forwarder,
+                            request_owner: issue_owner,
+                        },
+                    },
+                    |_authorizer, o1_handler, _runtime_handler, context, request| {
+                        crate::capability_control_protocol::CapabilityControlHandler::handle(
+                            o1_handler, context, request,
+                        )
+                    },
+                )
+                .unwrap();
+        });
+        ready_rx.recv().unwrap();
+
+        let request = O1ControlGrantIssueRequest {
+            schema_version: crate::capability_control_protocol::O1_GRANT_ISSUE_SCHEMA_VERSION,
+            request_id: "grant-deny-default".into(),
+            operation: crate::capability_control_protocol::CapabilityControlOperation::Start,
+            dispatch_id: "dispatch-1".into(),
+            ttl_ms: 5000,
+        };
+        let body = serde_json::to_vec(&request).unwrap();
+        let mut client = UnixStream::connect(dir.join("issue.sock")).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        client.write_all(&body).unwrap();
+        let mut prefix = [0; 4];
+        client.read_exact(&mut prefix).unwrap();
+        let mut response_body = vec![0; u32::from_be_bytes(prefix) as usize];
+        client.read_exact(&mut response_body).unwrap();
+        let response: O1ControlGrantIssueResponse = serde_json::from_slice(&response_body).unwrap();
         assert_eq!(response.request_id, request.request_id);
         assert_eq!(response.result, Err(BrokerFault::Denied));
 

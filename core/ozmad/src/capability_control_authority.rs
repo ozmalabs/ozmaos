@@ -93,6 +93,16 @@ impl CapabilityControlAuthorizer for DenyAllCapabilityControlAuthorizer {
     }
 }
 
+impl crate::o1_grant_issue_protocol::O1ControlGrantIssuer for DenyAllCapabilityControlAuthorizer {
+    fn issue(
+        &mut self,
+        _peer: AuthenticatedPeerCredentials,
+        _request: &crate::capability_control_protocol::O1ControlGrantIssueRequest,
+    ) -> Result<crate::o1_control_grants::O1ControlGrantToken, BrokerFault> {
+        Err(BrokerFault::Denied)
+    }
+}
+
 /// No-effect companion for [`DenyAllCapabilityControlAuthorizer`]. It is
 /// unreachable while the deny-all policy is installed.
 #[derive(Debug, Clone, Copy, Default)]

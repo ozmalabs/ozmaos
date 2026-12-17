@@ -246,6 +246,18 @@ mod tests {
         }
     }
 
+    struct FixedIssuer(String);
+
+    impl O1ControlGrantIssuer for FixedIssuer {
+        fn issue(
+            &mut self,
+            _: AuthenticatedPeerCredentials,
+            _: &O1ControlGrantIssueRequest,
+        ) -> Result<O1ControlGrantToken, BrokerFault> {
+            Ok(O1ControlGrantToken::test_token(self.0.clone()))
+        }
+    }
+
     #[test]
     fn issue_request_rejects_unknown_version_and_unbounded_ttl() {
         let mut malformed = request("issue-1");
@@ -300,5 +312,39 @@ mod tests {
                 .expect("full queue must reject the second request"),
             O1ControlGrantIssueQueueError::Full
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn framed_forwarder_delivers_token_and_redacts_debug_output() {
+        let (sender, mut owner) = bounded_o1_grant_issue_forwarder(1).unwrap();
+        let token = format!("ozc1_{}", "A".repeat(43));
+        let request = request("issue-deliver");
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let sender_thread = sender;
+        let server_thread = std::thread::spawn(move || {
+            serve_one_forwarded_with_timeout(&mut server, Duration::from_secs(1), &sender_thread)
+                .unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        broker::write_json_frame_until(
+            &mut client,
+            &request,
+            deadline,
+            MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4,
+        )
+        .unwrap();
+        owner
+            .handle_next(Duration::from_secs(1), &mut FixedIssuer(token.clone()))
+            .unwrap();
+        let response: O1ControlGrantIssueResponse = broker::read_json_frame_until(
+            &mut client,
+            Instant::now() + Duration::from_secs(1),
+            MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4,
+        )
+        .unwrap();
+        assert_eq!(response.result, Ok(token.clone()));
+        assert!(!format!("{response:?}").contains(&token));
+        server_thread.join().unwrap();
     }
 }

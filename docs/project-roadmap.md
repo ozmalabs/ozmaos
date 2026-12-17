@@ -8134,3 +8134,25 @@ open for owner-loop integration, production trust/provisioning, provider-grant
 effect checks, lifecycle/backend composition, restart adoption and joined P2.
 No hosted run was started; no live pressure, publication, merge, tag or pin
 change occurred.
+
+### O1 grant-issue owner-loop integration (2026-12-18)
+
+The prior grant-issue scaffold is now wired into `run_local_runtime_listener`.
+It binds `/run/ozma/o1-grant-issue.sock`; one O1 transport thread handles both
+the existing capability-control socket and the separate pre-token issue socket.
+The serialized broker owner loop polls both bounded queues with the same
+membership-gated authorizer, so dispatch and grant state remain single-owner.
+
+Focused protocol tests passed 4/4, covering malformed version/TTL, full queue,
+expired intent before issuer, and framed token delivery with redacted Debug. A
+listener-level test passed 1/1, proving the issue socket routes through that
+owner and denies when configured trust is absent. Existing grant-registry tests
+cover request-bound exact retry, but retry after a lost socket reply and a
+successful live socket issue through provisioned membership are not yet tested.
+The full `CI=true scripts/check.sh` passed on this code: 822 library tests,
+77 binary tests, 26 SQLite tests, Clippy, release/musl builds, and build-only
+guest helpers; `scripts/preflight.sh` passed.
+
+This does not complete O1. Production trust provisioning, A4 provider-grant
+effect checks, lifecycle/backend composition, restart adoption and joined P2
+remain open. No hosted run, publication, merge, tag or pin change.
