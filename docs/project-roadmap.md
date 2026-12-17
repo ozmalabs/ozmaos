@@ -7999,6 +7999,16 @@ reclamation or real protected-service recovery is established. Production O1
 composition and SDK RL1/Ozagia B3 integration remain open. No hosted run,
 publication, merge, tag or pin change; existing approval gates remain intact.
 
+Current-tree revalidation against local `main` HEAD
+`54f0ca0ed7adc6c357dba44ea2b27459122e1488` passed the same isolated selectors:
+`resource_graph_lease::durable_tests` 13/13,
+`local_lease_coordinator::tests` 5/5, and retained-memory sample recovery
+through backend restart 1/1. The replay still shows admission denied before
+lease creation under the modeled burst, and keeps reservation release
+separate from a fenced, lease-bound measured-reclamation receipt. This is
+local model/fixture evidence; no live pressure was triggered. No hosted run,
+publication, merge, tag, or pin change.
+
 ### Consolidated CI candidate reconciliation (2026-12-17)
 
 After fetching `origin/main` at `0090e2753f8263328bec5d56d12c07ec67ab8c3c`,
@@ -9472,3 +9482,20 @@ path and stopped before launching QEMU; retrying with the readable cached
 development kernel passed, so this was an input-permission issue rather than a
 guest or runner failure. No host pressure or production resource claim is
 established. No hosted run, publication, merge, tag or pin change.
+
+### CI consolidation after local checkpoint (2026-12-18)
+
+Read-only fetch confirmed `origin/main` remains
+`0090e2753f8263328bec5d56d12c07ec67ab8c3c`. Local `main` is committed at
+`54f0ca0ed7adc6c357dba44ea2b27459122e1488`, 92 commits ahead with the remote
+head as merge-base and no divergence. The latest hosted O1 run
+`49975609313` is green on `bb94e76d5c9741b9c657db1d1e4a5ef651064f12`; hosted 2C
+run `49968692472` is green on `8ef3f9f62d9ecfea5deeab449cf44978468f1f1d`.
+Neither SHA is an ancestor of the current candidate. A read-only run-list query
+found no active hosted workflow.
+
+`CI=true scripts/check.sh` passed on the exact source/evidence tree immediately
+before the local commit; post-commit `scripts/preflight.sh` passed. The current
+candidate has local integration evidence, including the validated QEMU P2
+replay, but is not hosted-green. No push, publication, merge, tag or pin change
+was made. Existing 2C and production O1 gates remain open.
