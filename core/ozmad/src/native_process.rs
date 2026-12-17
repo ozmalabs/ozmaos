@@ -3540,7 +3540,7 @@ exec /bin/sleep "$@" 2>> "$log"
         assert_eq!(entries[0].record.ozma_workload_id, workload_id);
         let expected_lease_id = fs::read_to_string(root.join("expected-resource-lease")).unwrap();
         assert_eq!(entries[0].record.ozma_resource_lease_id, expected_lease_id);
-        let owner = crate::capability_control_lifecycle::QemuCapabilityWorkerReconnectOwner::new(
+        let owner = crate::capability_control_lifecycle::CapabilityWorkerReconnectOwner::new(
             control,
             service,
             Arc::clone(&backend),
@@ -3645,7 +3645,7 @@ exec /bin/sleep "$@" 2>> "$log"
     #[test]
     fn reconnect_listener_retry_after_lost_acceptance_reuses_adopted_owner() {
         use crate::capability_control_lifecycle::{
-            AuthorizedCapabilityLifecycle, QemuCapabilityWorkerReconnectOwner,
+            AuthorizedCapabilityLifecycle, CapabilityWorkerReconnectOwner,
             VerifiedCapabilityLifecycleContext,
         };
         use crate::capability_dispatch::{
@@ -3781,7 +3781,7 @@ exec /bin/sleep "$@" 2>> "$log"
         drop(dispatch_store);
 
         let control = CapabilityWorkerControl::open(&dispatch_path).unwrap();
-        let owner = QemuCapabilityWorkerReconnectOwner::new(control, service, Arc::clone(&backend));
+        let owner = CapabilityWorkerReconnectOwner::new(control, service, Arc::clone(&backend));
         let authorized = AuthorizedCapabilityLifecycle::from_verified_policy(
             VerifiedCapabilityLifecycleContext {
                 operation:

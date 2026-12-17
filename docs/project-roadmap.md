@@ -8612,3 +8612,38 @@ QEMU report remains development-only, with synthetic peer and O1 grant
 authorization, A4 grant unwired, production endpoint false, restart readmission
 unsupported, and qualification none. This promotes the checked primitive;
 production owner composition and joined P2 remain open.
+
+### GE12 and O1 current-tree checkpoint (2026-12-18)
+
+On local source HEAD `22ec0bb3417056745a33d10aa8714fe4b6d76c66` with
+uncommitted O1 reconnect-owner API promotion, `scripts/preflight.sh` and
+`CI=true scripts/check.sh` passed. The integrated check covered 823 workspace
+tests, 26 SQLite tests, Clippy, release and musl builds, and build-only guest
+helpers. GE12 isolated replay passed: durable resource-graph tests 13/13,
+lease coordinator tests 5/5, and retained-memory sample recovery through
+backend restart 1/1. The cases exercise durable renewal and restart fencing,
+release separately from measured reclamation, retained-sample receipt recovery,
+denial before burst admission creates a lease, and protected-service
+authorization after reopen.
+
+The current-tree P2 QEMU replay passed under QEMU 8.2.2 using the provisional
+Linux 6.18.1 kernel input. Report `/tmp/ozmaos-p2-reconnect-owner-current/boot-report.json`
+SHA-256 `b380e014a44d3eac07f39c944dc262e5f4eab54a296ac90c69566ba39e723905`;
+guest log SHA-256 `abbf1ef70c6c99ce2e03a70c4ee140702da05c6bdc4a270166ca65b30434f3e1`.
+The report records one live owner/effect, interrupted-readiness retry,
+fence/revoke, late-readiness denial and cleanup. It also explicitly records
+`readmit_after_restart=unsupported`, `production_endpoint=false`, synthetic
+peer policy, A4 grant unwired, and `qualification=none`; this does not close
+joined P2 or production O1 composition.
+
+GE12 handoff: OzmaOS owns durable lease renewal, fencing and retained-memory
+accounting; SDK owns RL1 fixtures; Ozagia B3 consumes host authority while
+keeping `taskClaim.claimEpoch` distinct from `leaseEpoch` and
+`ResourceLease.fencing_token`. Graphic Equalisation: recipient outcome is
+protected-service availability in isolated replay; contribution is durable
+renewal, host fencing and restart-recoverable retained-memory accounting;
+alternative cost is a competing 4 GiB request waiting for fence and drain,
+plus replay and recovery overhead. These are model and fixture results: no live
+pressure was triggered, and physical reclamation or real protected-service
+backend recovery is not established. SDK pins and approval gates are unchanged;
+no hosted run, publication, merge, tag or pin change.

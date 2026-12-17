@@ -26,11 +26,11 @@ use crate::mesh_local_admission::{
 use crate::workload::WorkloadId;
 use serde_json::json;
 
-#[cfg(feature = "qemu-smoke")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::collections::BTreeMap;
-#[cfg(feature = "qemu-smoke")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
-#[cfg(feature = "qemu-smoke")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::{Arc, Mutex};
 
 /// Values produced by a trusted O1 authorizer after it resolves a specific
@@ -152,7 +152,7 @@ pub struct CapabilityLifecycleHandler<'a, 'workloads, B> {
     launch_registry: &'a mut CapabilityLaunchRegistry,
 }
 
-#[cfg(feature = "qemu-smoke")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone)]
 struct ReconnectAuthorityInput {
     controller_id: String,
@@ -161,25 +161,25 @@ struct ReconnectAuthorityInput {
     time: LocalAdmissionTime,
 }
 
-#[cfg(feature = "qemu-smoke")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct ReconnectOwnerState {
     control: CapabilityWorkerControl,
     service: MeshWorkloadService<'static>,
     authority: BTreeMap<String, ReconnectAuthorityInput>,
 }
 
-/// QEMU/development owner that joins held native candidates to the current
-/// dispatch journal, signed membership and ResourceLease journal. It is not
-/// installed by production main; without this explicit owner the worker
-/// listener denies reconnect frames.
-#[cfg(feature = "qemu-smoke")]
-pub struct QemuCapabilityWorkerReconnectOwner {
+/// Owner that joins held native candidates to the current dispatch journal,
+/// signed membership and ResourceLease journal. It is not installed by the
+/// production runtime loop yet; without an explicit owner the worker listener
+/// denies reconnect frames.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub struct CapabilityWorkerReconnectOwner {
     state: Mutex<ReconnectOwnerState>,
     backend: Arc<Mutex<crate::native_process::NativeProcessBackend>>,
 }
 
-#[cfg(feature = "qemu-smoke")]
-impl QemuCapabilityWorkerReconnectOwner {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl CapabilityWorkerReconnectOwner {
     pub fn new(
         control: CapabilityWorkerControl,
         service: MeshWorkloadService<'static>,
@@ -230,9 +230,9 @@ impl QemuCapabilityWorkerReconnectOwner {
     }
 }
 
-#[cfg(feature = "qemu-smoke")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl crate::capability_worker_channel::CapabilityWorkerReconnectAdoption
-    for QemuCapabilityWorkerReconnectOwner
+    for CapabilityWorkerReconnectOwner
 {
     fn authenticate_and_adopt(
         &self,
