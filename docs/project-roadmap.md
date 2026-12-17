@@ -8490,3 +8490,19 @@ The tested implementation changes were committed locally as
 validation passed. The full integrated check preceded only the final roadmap
 and ledger wording updates; no implementation source changed afterward. This
 local commit has not been pushed.
+
+### Exact local integrated CI candidate (2026-12-18)
+
+Local main HEAD `19535c61b54217615c942b1752554d96cf19a2be` passed
+`CI=true scripts/check.sh`: 823 workspace tests, 26 SQLite tests, Clippy,
+release/musl builds, and build-only guest helpers. The reconnect-specific
+supervisor restart/adoption replay and retry/binding checks passed separately
+on implementation commit `a07285d8fc3032eefe7bec5bee472df88b86220d`.
+
+`origin/main` remains `0090e2753f8263328bec5d56d12c07ec67ab8c3c`; local main
+is 56 commits ahead. No workflow was active. Hosted O1 run `49975609313` at
+`bb94e76d5c9741b9c657db1d1e4a5ef651064f12` and 2C run `49968692472` at
+`8ef3f9f62d9ecfea5deeab449cf44978468f1f1d` remain successful but cover other
+SHAs. No hosted run was started because this candidate remains local and
+unpublished. 2C native Windows capacity passed; shared-vector parity remains
+open. O1 production composition, joined P2 and qualification gates remain open.
