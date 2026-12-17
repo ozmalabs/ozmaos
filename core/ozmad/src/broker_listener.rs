@@ -1070,6 +1070,105 @@ mod tests {
         path
     }
 
+    fn root_pinned_membership_fixture(
+        dir: &Path,
+    ) -> (
+        crate::node_identity::NodeIdentityStore,
+        crate::mesh_runtime_policy::RootPinnedMeshRuntime,
+    ) {
+        use crate::enrollment_revocation::{RevokedIdentity, SignedRevocationSnapshot};
+        use crate::membership_credential::SignedMembershipCredential;
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::collections::BTreeSet;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+
+        let uid = unsafe { libc::geteuid() };
+        let node = crate::node_identity::NodeIdentityStore::open_or_create(
+            dir.join("node.key"),
+            "node-a",
+            uid,
+        )
+        .unwrap();
+        let now = SystemTime::now();
+        let now_unix = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let membership_key = SigningKey::from_bytes(&[131; 32]);
+        let revocation_key = SigningKey::from_bytes(&[132; 32]);
+        let mut credential = SignedMembershipCredential {
+            credential_id: "listener-test-membership".into(),
+            identity: node.identity().clone(),
+            issued_at_unix: now_unix.saturating_sub(1),
+            expires_at_unix: now_unix + 3600,
+            scopes: ["mesh.lease.start".to_owned(), "mesh.lease.stop".to_owned()]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            signature: [0; 64],
+        };
+        credential.signature = membership_key
+            .sign(&credential.canonical_signing_bytes().unwrap())
+            .to_bytes();
+        let mut revocations = SignedRevocationSnapshot {
+            sequence: 1,
+            issued_at_unix: now_unix.saturating_sub(1),
+            expires_at_unix: now_unix + 3600,
+            revoked: Vec::<RevokedIdentity>::new(),
+            signature: [0; 64],
+        };
+        revocations.signature = revocation_key
+            .sign(&revocations.canonical_signing_bytes().unwrap())
+            .to_bytes();
+        let config = dir.join("mesh-runtime.json");
+        fs::write(
+            &config,
+            serde_json::to_vec(&json!({
+                "format": 1,
+                "membership_authority_key_hex": hex(&membership_key.verifying_key().to_bytes()),
+                "revocation_authority_key_hex": hex(&revocation_key.verifying_key().to_bytes()),
+                "credential": {
+                    "credential_id": credential.credential_id,
+                    "node_id": credential.identity.node_id.0,
+                    "public_key_fingerprint": credential.identity.public_key_fingerprint.0,
+                    "issued_at_unix": credential.issued_at_unix,
+                    "expires_at_unix": credential.expires_at_unix,
+                    "scopes": credential.scopes,
+                    "signature_hex": hex(&credential.signature),
+                },
+                "revocations": {
+                    "sequence": revocations.sequence,
+                    "issued_at_unix": revocations.issued_at_unix,
+                    "expires_at_unix": revocations.expires_at_unix,
+                    "revoked": revocations.revoked.iter().map(|entry| json!({
+                        "node_id": entry.node_id.0,
+                        "public_key_fingerprint": entry.public_key_fingerprint.0,
+                    })).collect::<Vec<_>>(),
+                    "signature_hex": hex(&revocations.signature),
+                },
+                "selected_node_id": node.identity().node_id.0,
+                "allowed_owners": ["tenant.app"],
+                "policy_digest": "ab".repeat(32),
+                "claim": {"cpu_millis": 250, "memory_bytes": 4096, "process_count": 1},
+                "backend": "native_process",
+                "lease_ttl_ms": 30000,
+                "max_observation_age_ms": 5000,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let membership = crate::mesh_runtime_policy::RootPinnedMeshRuntime::load(
+            &config,
+            &dir.join("revocations.journal"),
+            uid,
+            &node,
+            now,
+        )
+        .unwrap();
+        (node, membership)
+    }
+
     fn send_request(stream: &mut UnixStream) {
         let request = BrokerRequest {
             protocol_version: broker::PROTOCOL_VERSION,
@@ -1808,7 +1907,8 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_o1_authorized_fixture_uses_one_owner_for_peer_dispatch_grant_receipt_and_effect() {
+    fn forwarded_o1_authorized_fixture_uses_one_owner_for_membership_peer_dispatch_grant_and_receipt(
+    ) {
         use crate::capability_control_authority::{
             O1ControlGrantVerifier, ResolvedCapabilityDispatch, TrustedCapabilityControlAuthorizer,
         };
@@ -1943,6 +2043,7 @@ mod tests {
         }
 
         let dir = private_dir("forwarded-o1-authorized-dev");
+        let (node_identity, membership) = root_pinned_membership_fixture(&dir);
         let broker = BrokerListener::bind(dir.join("broker.sock"), Duration::from_secs(1)).unwrap();
         let control =
             BrokerListener::bind(dir.join("control.sock"), Duration::from_secs(1)).unwrap();
@@ -2019,6 +2120,10 @@ mod tests {
                 id: PROVIDER_ID.into(),
             },
         };
+        let authorizer = crate::o1_runtime_authority::MembershipGatedO1Authorizer::new(
+            authorizer,
+            Some(membership),
+        );
         let handler = ReceiptEffect {
             journal: Arc::clone(&receipt_journal),
             effect: Effect(Arc::clone(&effect_calls)),
@@ -2088,6 +2193,7 @@ mod tests {
         shutdown.store(true, Ordering::Release);
         server.join().unwrap().unwrap();
         drop(receipt_journal);
+        drop(node_identity);
         fs::remove_dir_all(dir).unwrap();
     }
 }

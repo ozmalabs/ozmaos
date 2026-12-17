@@ -8775,3 +8775,35 @@ execution SHAs. Shared-ledger/path and QEMU fixture defects are fixed; native
 Windows shared-vector parity and broader 2C gates remain open. O1 still needs
 provisioned trust/capacity inputs, provider-grant effect enforcement, production
 owner composition, restart readmission and joined P2.
+
+### O1 serialized listener with root-pinned membership fixture (2026-12-18)
+
+On the current main worktree based on source HEAD `f12d70d`, extended the
+existing authorized owner-loop regression
+`broker_listener::tests::forwarded_o1_authorized_fixture_uses_one_owner_for_membership_peer_dispatch_grant_and_receipt`.
+The fixture now loads explicit test-only Ed25519 membership and revocation keys,
+a signed node credential and sequence-1 empty revocation snapshot through
+`RootPinnedMeshRuntime`, then sends the control request over the forwarded
+Unix listener. The same serialized owner wraps its
+`TrustedCapabilityControlAuthorizer` with `MembershipGatedO1Authorizer`, then
+verifies membership and peer policy, resolves the dispatch, checks the fixture
+grant, records one receipt and reaches the fixture effect once. The focused
+selector passed 1/1. This exercises the joined authorization path with fixture
+trust; it does not establish production key provenance/config or enable
+production effects. Production `NoLifecycleEffects` and `mesh_workloads: None`
+remain unchanged. After this test-only integration, `CI=true scripts/check.sh`
+passed the full workspace, SQLite provider, Clippy, release/musl and build-only
+guest-helper checks; `scripts/preflight.sh` and the focused selector passed.
+
+A live revocation-head advance is not currently expressible through public APIs
+on the accepted authority. `RootPinnedMeshRuntime` privately owns and locks its
+`RevocationJournal` and `FileRevocationAnchor`; another opener cannot safely
+mutate that owner, and no O1 owner method ingests a signed successor snapshot.
+The test therefore does not fake an update or claim post-update denial. A
+future revocation-feed slice must deliver a verified signed snapshot through
+the serialized owner, advance the journal and external anchor atomically, then
+prove the next control and grant request is denied before receipt/effect state
+changes. Production key provenance, live feed, capacity observation, provider
+grant checks, shared lease/backend lifecycle composition, worker adoption and
+joined P2 remain open. No release, main merge, pin or approval-gate status
+changed.
