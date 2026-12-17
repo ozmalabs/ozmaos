@@ -8305,3 +8305,20 @@ durability and qualification. O1 remains open for production trust and owner
 composition, provider-grant enforcement, same-owner restart adoption and
 joined controller P2. No hosted run, push, publication, merge, tag or pin
 change.
+
+### O1 restart-adoption primitive revalidation (2026-12-18)
+
+On local HEAD `1dcecdc6de48c4f2a4c73389bb1be59e5cd9245a`,
+`cargo test -p ozmad --lib --features qemu-smoke native_process::tests::supervisor_process_restart_adopts_retained_worker -- --nocapture`
+passed 1/1 in 20.22 seconds. Two fresh Supervisor processes reopened the
+dispatch and resource-lease journals, authenticated and adopted the same
+retained worker, and replayed the exact durable adoption receipt; the output
+reported one launch and one unchanged worker PID. This is the qemu-smoke-gated
+cross-process primitive over synthetic cgroup files and fixture authority.
+
+It does not close the joined O1/P2 gate: the production broker does not install
+the reconnect owner into its serialized lifecycle authority, the worker-listener
+reconnect API remains test/QEMU-gated, and the current P2 guest reports
+readmission unsupported. Production composition must serialize reconnect with
+controller effects and verify the final A4 provider-grant and lease/fencing
+bindings before enabling it. No production authority or effect was enabled.
