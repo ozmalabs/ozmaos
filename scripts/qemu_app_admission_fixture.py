@@ -7,6 +7,7 @@ import json
 import hashlib
 import math
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -38,9 +39,22 @@ def write_resource_budget(path: Path) -> None:
     path.chmod(0o600)
 
 
-def write_native_workload_backend(rootfs: Path) -> None:
+REGISTERED_BUSYBOX = Path("/usr/lib/ozma/workload-artifacts/busybox")
+
+
+def register_native_workload_artifact(rootfs: Path) -> Path:
+    """Copy the shell BusyBox into a private immutable workload artifact."""
     busybox = rootfs / "bin/busybox"
-    digest = hashlib.sha256(busybox.read_bytes()).hexdigest()
+    registered = rootfs / REGISTERED_BUSYBOX.relative_to("/")
+    registered.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(busybox, registered)
+    registered.chmod(0o555)
+    return registered
+
+
+def write_native_workload_backend(rootfs: Path) -> None:
+    registered = register_native_workload_artifact(rootfs)
+    digest = hashlib.sha256(registered.read_bytes()).hexdigest()
     config = {
         "format": 1,
         "enabled": True,
@@ -49,7 +63,7 @@ def write_native_workload_backend(rootfs: Path) -> None:
         "artifacts": [
             {
                 "digest": digest,
-                "executable": "/bin/busybox",
+                "executable": str(REGISTERED_BUSYBOX),
                 "arguments": ["sleep", "3600"],
                 "environment": {},
             }
@@ -77,6 +91,16 @@ def validate_fixture(rootfs: Path) -> None:
     budget = json.loads(budget_path.read_text(encoding="utf-8"))
     backend = json.loads(backend_path.read_text(encoding="utf-8"))
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+    busybox = rootfs / "bin/busybox"
+    registered = rootfs / REGISTERED_BUSYBOX.relative_to("/")
+    if not busybox.is_file() or not registered.is_file():
+        raise ValueError("BusyBox workload input or its private registered copy is missing")
+    if busybox.resolve() == registered.resolve() or os.path.samefile(busybox, registered):
+        raise ValueError("registered BusyBox must be a private file copy")
+    if registered.stat().st_nlink != 1 or registered.stat().st_mode & 0o777 != 0o555:
+        raise ValueError("registered BusyBox must be a single-link mode-0555 artifact")
+    if busybox.read_bytes() != registered.read_bytes():
+        raise ValueError("registered BusyBox differs from the shell BusyBox bytes")
     if budget != QEMU_RESOURCE_BUDGET:
         raise ValueError("unexpected QEMU resource budget fixture")
     if catalog.get("limits") != QEMU_APP_LIMITS:
@@ -88,8 +112,8 @@ def validate_fixture(rootfs: Path) -> None:
         "limits": QEMU_APP_LIMITS,
         "artifacts": [
             {
-                "digest": hashlib.sha256((rootfs / "bin/busybox").read_bytes()).hexdigest(),
-                "executable": "/bin/busybox",
+                "digest": hashlib.sha256(registered.read_bytes()).hexdigest(),
+                "executable": str(REGISTERED_BUSYBOX),
                 "arguments": ["sleep", "3600"],
                 "environment": {},
             }

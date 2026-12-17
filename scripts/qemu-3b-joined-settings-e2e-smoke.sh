@@ -161,9 +161,11 @@ GROUP
   install -m 0600 "$OUT/3b-update-transaction.json" "$root/etc/ozma/3b-update-transaction.json"
   install -m 0600 "$OUT/core-generation-trust.json" "$root/etc/ozma/core-generation-trust.json"
   install -m 0600 "$OUT/generation-management.json" "$root/etc/ozma/generation-management.json"
-  python3 - "$root/etc/ozma/apps-v1.json" "$APP_PUBLIC_KEY" "$APP_ENVELOPE" "$phase" <<'PY'
+  python3 - "$root/etc/ozma/apps-v1.json" "$APP_PUBLIC_KEY" "$APP_ENVELOPE" "$phase" "$ROOT" <<'PY'
 import json, pathlib, sys
-out, public_key, envelope_path, phase = sys.argv[1:]
+out, public_key, envelope_path, phase, repository = sys.argv[1:]
+sys.path.insert(0, repository)
+from scripts.qemu_app_admission_fixture import QEMU_APP_LIMITS, QEMU_UID_RANGE
 update_policy = json.loads(pathlib.Path(out).with_name("3b-update-transaction.json").read_text())
 update_algorithm = update_policy["signature_algorithm"]
 envelope = json.loads(pathlib.Path(envelope_path).read_text())
@@ -178,9 +180,9 @@ catalog = {
     "format": 1,
     "signer_algorithm": "ml-dsa-65-v1",
     "signer_public_key_hex": public_key,
-    "uid_range_start": 61000,
-    "uid_range_end": 61010,
-    "limits": {"cpu_quota_us": 50000, "cpu_period_us": 100000, "memory_max_bytes": 67108864, "pids_max": 8},
+    "uid_range_start": QEMU_UID_RANGE["start"],
+    "uid_range_end": QEMU_UID_RANGE["end"],
+    "limits": QEMU_APP_LIMITS,
     "replay_capacity": 16,
     "apps": [{
         "app_id": "org.ozmaos.qemu.3b-joined-settings",
@@ -200,6 +202,19 @@ path.chmod(0o600)
 PY
   install -m 0600 "$root/etc/ozma/apps-v1.json" "$OUT/apps-$slot.json"
   install -m 0755 "$(command -v busybox)" "$root/bin/busybox"
+  python3 - "$root" "$ROOT" <<'PY'
+import pathlib, sys
+sys.path.insert(0, sys.argv[2])
+from scripts.qemu_app_admission_fixture import (
+    validate_fixture,
+    write_native_workload_backend,
+    write_resource_budget,
+)
+rootfs = pathlib.Path(sys.argv[1])
+write_resource_budget(rootfs / "etc/ozma/resource-budget.json")
+write_native_workload_backend(rootfs)
+validate_fixture(rootfs)
+PY
   for app in sh mkdir mount sleep cat dd od tr; do ln -sf busybox "$root/bin/$app"; done
   cat > "$root/init" <<INIT
 #!/bin/sh

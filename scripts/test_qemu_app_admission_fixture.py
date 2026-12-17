@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import json
+import hashlib
+import os
 import sys
 import tempfile
 import unittest
@@ -9,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.qemu_app_admission_fixture import (  # noqa: E402
     QEMU_APP_LIMITS,
     QEMU_RESOURCE_BUDGET,
+    REGISTERED_BUSYBOX,
     validate_fixture,
     write_native_workload_backend,
     write_resource_budget,
@@ -36,14 +39,40 @@ class QemuAppAdmissionFixtureTests(unittest.TestCase):
 
     def test_positive_five_app_fixture_fits_bounded_guest_budget(self) -> None:
         rootfs = self.make_rootfs()
+        shell_busybox = rootfs / "bin/busybox"
+        original_bytes = shell_busybox.read_bytes()
+        original_mode = shell_busybox.stat().st_mode & 0o777
         validate_fixture(rootfs)
+        registered = rootfs / REGISTERED_BUSYBOX.relative_to("/")
+        self.assertEqual(registered.read_bytes(), original_bytes)
+        self.assertEqual(hashlib.sha256(registered.read_bytes()).hexdigest(),
+                         json.loads((rootfs / "etc/ozma/workload-backend.json").read_text())["artifacts"][0]["digest"])
+        self.assertEqual(registered.stat().st_mode & 0o777, 0o555)
+        self.assertEqual(registered.stat().st_nlink, 1)
+        self.assertFalse(os.path.samefile(shell_busybox, registered))
+        self.assertEqual(shell_busybox.read_bytes(), original_bytes)
+        self.assertEqual(shell_busybox.stat().st_mode & 0o777, original_mode)
         self.assertEqual(
             json.loads((rootfs / "etc/ozma/resource-budget.json").read_text()),
             QEMU_RESOURCE_BUDGET,
         )
         backend = json.loads((rootfs / "etc/ozma/workload-backend.json").read_text())
-        self.assertEqual(backend["artifacts"][0]["executable"], "/bin/busybox")
+        self.assertEqual(backend["artifacts"][0]["executable"], str(REGISTERED_BUSYBOX))
         self.assertEqual(backend["artifacts"][0]["arguments"], ["sleep", "3600"])
+
+    def test_unsafe_private_artifact_mode_or_digest_is_rejected(self) -> None:
+        rootfs = self.make_rootfs()
+        registered = rootfs / REGISTERED_BUSYBOX.relative_to("/")
+        registered.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "mode-0555"):
+            validate_fixture(rootfs)
+        registered.chmod(0o555)
+        backend_path = rootfs / "etc/ozma/workload-backend.json"
+        backend = json.loads(backend_path.read_text())
+        backend["artifacts"][0]["digest"] = "0" * 64
+        backend_path.write_text(json.dumps(backend))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            validate_fixture(rootfs)
 
     def test_overcommitted_autostart_fixture_is_rejected(self) -> None:
         rootfs = self.make_rootfs()

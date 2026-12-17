@@ -958,7 +958,19 @@ jobs:
         with:
           cache-directories: target/ozmaos-qemu-cargo-target
       - name: Install isolated StatusRead QEMU inputs
-        run: sudo apt-get update && sudo apt-get install --yes musl-tools busybox-static cpio qemu-system-x86 binutils build-essential libgnutls28-dev
+        run: |
+          set -euo pipefail
+          # Hosted runners may include the Microsoft package feed, which can
+          # return 403 and make apt-get update fail even though every required
+          # package is available from Ubuntu. Restrict this tool install to
+          # Ubuntu's distro feed; it needs no Microsoft packages.
+          ubuntu_sources="$RUNNER_TEMP/ozmaos-ubuntu-sources"
+          mkdir -p "$ubuntu_sources"
+          test -r /etc/apt/sources.list.d/ubuntu.sources
+          cp /etc/apt/sources.list.d/ubuntu.sources "$ubuntu_sources/ubuntu.sources"
+          apt_options=(-o Dir::Etc::sourcelist=/dev/null -o "Dir::Etc::sourceparts=$ubuntu_sources")
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install --yes musl-tools busybox-static cpio qemu-system-x86 binutils build-essential libgnutls28-dev
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22.2'
