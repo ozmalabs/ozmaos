@@ -2039,7 +2039,10 @@ impl<'a> RuntimeWorkloadOwner<'a> {
                             .map_err(admission_io_error)?;
                         // The committed hold is durable before the launcher can
                         // create a cgroup or release its child past the barrier.
-                        host.launch(&app_id)?;
+                        let pid = host.launch(&app_id)?;
+                        eprintln!(
+                            "ozmad-app-host: catalog validation passed; autostart launch returned success app_id={app_id} pid={pid}"
+                        );
                     }
                     Ok(())
                 })

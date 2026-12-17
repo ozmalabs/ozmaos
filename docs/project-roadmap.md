@@ -7320,9 +7320,11 @@ catalog data but omitted both `/etc/ozma/workload-backend.json` and
 `/etc/ozma/resource-budget.json`. Without the backend config, the native
 backend was not selected and admission loading was skipped; with it selected,
 the finite budget is required by `load_runtime_admission`. The production
-denial was correct. The fixture now registers the existing `/bin/busybox`
-artifact by SHA-256 with a bounded `sleep 3600` command, and supplies a private
-finite cgroup budget sized for its two-vCPU, 1 GiB guest. It reduces each of
+denial was correct. The fixture now copies the shell `/bin/busybox` byte for
+byte to the private `/usr/lib/ozma/workload-artifacts/busybox` path, registers
+that single-link mode-0555 file by SHA-256 with a bounded `sleep 3600`
+command, and supplies a finite cgroup budget sized for its two-vCPU, 1 GiB
+guest. It reduces each of
 five possible autostarts to 250m CPU, 64 MiB and eight PIDs.
 The aggregate (1.25 CPU, 320 MiB, 40 PIDs) fits the fixture budget (2 CPU,
 512 MiB, 64 PIDs). A preboot validator and unit tests reject missing/private
@@ -7335,6 +7337,19 @@ modes, bounded budget and absence of O1 trust inputs; `scripts/preflight.sh`
 passes locally. No hosted QEMU rerun has yet shown that the signed-app matrix
 completes with this fixture, so guest behavior remains unverified and
 production app admission remains fail-closed without operator budget input.
+
+Run `49953288846` exercised the updated fixture. The wrong-identity,
+revoked-pin, wrong-pin and related negative-case logs show the app result
+markers, while the runner rejected the missing app-host launch-success line.
+The recorded initramfs confirms that the private BusyBox artifact is a
+root-owned mode-0555 single-link file with the configured matching digest; the
+shell `/bin/busybox` remains mode 0755. The launch path is the deferred
+transactional `RuntimeWorkloadOwner::start_autostart_apps`, which commits the
+durable admission hold and successfully calls `host.launch` but had omitted
+the success line emitted by the non-deferred `RuntimeAppHost::launch_autostart`
+path. The runtime now emits the same truthful app ID/PID marker after each
+successful deferred launch. Hosted verification of this marker correction is
+pending; the failure did not show an app launch or admission failure.
 
 The first hosted push, run `49944960588` on `f9256e2`, passed focused tests and
 other completed jobs but Core local conformance stopped in workspace Clippy on
