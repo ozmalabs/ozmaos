@@ -3966,7 +3966,7 @@
       "stage": 2,
       "owner": "ozmad-runtime",
       "status": "blocked",
-      "evidence": "none",
+      "evidence": "model-tested",
       "prerequisites": [],
       "evidence_paths": [
         "core/ozmad/src/capability_control_lifecycle.rs",
