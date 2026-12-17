@@ -1403,7 +1403,7 @@ fn load_runtime_admission(
     let clock = ozmad::broker_runtime::RuntimeMonotonicClock::new();
     let mut controller = match ozmad::admission::LocalAdmissionController::open_persistent(
         state_dir.join("admission-v1.json"),
-        clock.clone(),
+        clock,
         enforcement,
     ) {
         Ok(controller) => controller,

@@ -857,6 +857,7 @@ mod tests {
                         process_count: 100,
                     },
                     observed_at_ms: 100,
+                    age_ms_at_receipt: None,
                 })
                 .unwrap();
             LocalLeaseCoordinator::new(graph)

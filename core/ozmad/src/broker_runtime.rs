@@ -42,7 +42,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const RUNTIME_DIR: &str = "/run/ozma";
 const SOCKET_PATH: &str = "/run/ozma/broker.sock";
@@ -1159,26 +1159,31 @@ struct RuntimeHandlerMetadata {
     workload_backend: &'static str,
 }
 
-/// A clock that is valid only for this Supervisor process epoch. Persistent
-/// admission journals convert prior active leases into recovery holds.
-#[derive(Clone)]
-pub struct RuntimeMonotonicClock(Instant);
+/// Linux boot-relative clock shared across Supervisor process restarts. The
+/// boot ID is also available to journals that need to detect host reboot.
+#[derive(Clone, Copy, Default)]
+pub struct RuntimeMonotonicClock;
 
 impl RuntimeMonotonicClock {
     pub fn new() -> Self {
-        Self(Instant::now())
+        Self
     }
-}
 
-impl Default for RuntimeMonotonicClock {
-    fn default() -> Self {
-        Self::new()
+    pub fn try_now_ms(&self) -> std::io::Result<u64> {
+        use crate::o1_control_grants::O1ControlClock;
+        crate::o1_control_grants::KernelO1ControlClock.now_ms()
+    }
+
+    pub fn boot_epoch(&self) -> std::io::Result<String> {
+        use crate::o1_control_grants::O1ControlClock;
+        crate::o1_control_grants::KernelO1ControlClock.boot_epoch()
     }
 }
 
 impl MonotonicClock for RuntimeMonotonicClock {
     fn now_ms(&self) -> u64 {
-        self.0.elapsed().as_millis().min(u64::MAX as u128) as u64
+        self.try_now_ms()
+            .expect("Linux CLOCK_BOOTTIME is required for runtime lease time")
     }
 }
 
@@ -1777,6 +1782,16 @@ mod tests {
     use crate::app_session::{AppSessionContext, SessionRegistry, SessionSettingsScope};
     use crate::broker::{Operation, StrictJson, PROTOCOL_VERSION};
     use crate::status_broker::StatusReadPolicy;
+
+    #[test]
+    fn runtime_clock_is_boot_relative_across_clock_instances() {
+        let first = RuntimeMonotonicClock::new();
+        let epoch = first.boot_epoch().unwrap();
+        let first_now = first.try_now_ms().unwrap();
+        let restarted = RuntimeMonotonicClock::new();
+        assert_eq!(restarted.boot_epoch().unwrap(), epoch);
+        assert!(restarted.try_now_ms().unwrap() >= first_now);
+    }
 
     #[derive(Clone)]
     struct StorageTestClock(u64);

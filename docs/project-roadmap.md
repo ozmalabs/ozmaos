@@ -7385,6 +7385,46 @@ has no persisted clock/boot epoch. Cross-supervisor monotonic continuity,
 cross-boot recovery, host-measured retained-memory accounting, physical
 reclamation, and real backend protected-service recovery remain open.
 
+### GE12 reboot-domain and admission replay follow-up (2026-12-17)
+
+The local worktree based on `8d05f90388832c26e36315f3eafea1c56f364d00`
+adds a Linux boot ID to the durable ResourceLease graph epoch and uses
+`CLOCK_BOOTTIME` for runtime lease time. Reopening within one boot preserves
+active authority and fresh observations. A changed boot ID retains leases,
+reservations, fencing tokens, lease epochs and observation sequence
+high-water marks, while clearing old capacity observations and making old-boot
+leases unable to authorize. No lease is silently released or auto-fenced.
+Signed observation freshness carries verified age at receipt separately from
+the new boot-relative receive time. The graph journal is now v3; pre-boot-epoch
+v2 snapshots fail closed as corrupt. The production runtime opener still needs
+call-site integration review before this can be claimed as full O1 recovery.
+
+Evidence on this exact uncommitted worktree: the durable graph replay passed
+12/12, signed resource-observation tests passed 3/3, all `ozmad` test targets
+compiled, and `scripts/preflight.sh` passed. After fixing one Clippy error
+(removing a redundant clone of the now-`Copy` runtime clock),
+`CI=true scripts/check.sh` passed the workspace tests, 26 SQLite tests,
+Clippy, release and musl builds, and feature-gated helper builds. Helpers were
+build-only. The modified source SHA-256 values are recorded in the
+GE12 ledger row. No hosted run was started.
+
+The isolated replay covers restart fencing and sequence retention, fresh
+capacity re-observation before new admission, fifth-claim denial before lease
+creation under the synthetic burst, and protected-service authorization
+through journal reopen and a competing lease's fence/drain. Fenced release
+returns model reservation capacity only; no measured byte-reclamation source
+or receipt exists. The burst is not kernel pressure, and protected-service
+recovery is not a real backend restart. No live pressure was triggered.
+Recipient outcome remains protected-service model availability; contribution
+is the reserve, durable hold, boot-scoped lease and explicit fencing/drain;
+alternative cost is one 4 GiB request waiting for a competing reservation to
+be fenced and drained. SDK owns RL1 fixtures, OzmaOS owns durable renewal,
+fencing and host retained-memory accounting, and Ozagia B3 consumes this
+authority with `taskClaim.claimEpoch` separate. SDK pins are unchanged.
+Remaining gates include production O1 graph-open integration, measured
+retained-byte accounting and reclamation, real protected-service restart,
+SDK RL1 integration and Ozagia B3 integration. Do not trigger live pressure.
+
 ### Consolidated O1 / 2C hosted checkpoint (2026-12-17)
 
 O1 candidate `bb94e76d5c9741b9c657db1d1e4a5ef651064f12`, run

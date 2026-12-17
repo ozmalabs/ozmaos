@@ -194,6 +194,7 @@ mod tests {
                     process_count: 10,
                 },
                 observed_at_ms: 1_800_000_100_000,
+                age_ms_at_receipt: None,
             })
             .unwrap();
         graph

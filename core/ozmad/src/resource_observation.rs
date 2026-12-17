@@ -84,7 +84,6 @@ pub enum ResourceObservationError {
     ScopeDenied,
     FutureObservation,
     StaleObservation,
-    MonotonicUnderflow,
     TimeOutOfRange,
 }
 
@@ -140,17 +139,16 @@ pub(crate) fn verify_signed_observation(
         return Err(ResourceObservationError::StaleObservation);
     }
     let observation_age_ms = now_ms - observation.observed_at_unix_ms;
-    let monotonic_observed_at_ms = monotonic_now_ms
-        .checked_sub(observation_age_ms)
-        .ok_or(ResourceObservationError::MonotonicUnderflow)?;
     Ok(VerifiedResourceBudgetObservation {
         observation: ResourceBudgetObservation {
             node_id: observation.identity.node_id.0.clone(),
             budget: observation.budget,
-            // Signatures and freshness use Unix time, while graph leases use
-            // the current process monotonic epoch. Preserve the verified age
-            // without persisting a wall-clock timestamp into that graph.
-            observed_at_ms: monotonic_observed_at_ms,
+            // Store receive time and verified source age separately. A recent
+            // boot may have less uptime than the observation's age, so the
+            // observation time cannot always be represented as a nonnegative
+            // boot-relative timestamp.
+            observed_at_ms: monotonic_now_ms,
+            age_ms_at_receipt: Some(observation_age_ms),
         },
         sequence: observation.sequence,
     })
@@ -439,7 +437,8 @@ mod tests {
             5000,
         )
         .unwrap();
-        assert_eq!(verified.observation.observed_at_ms, 750);
+        assert_eq!(verified.observation.observed_at_ms, 1000);
+        assert_eq!(verified.observation.age_ms_at_receipt, Some(250));
         drop(service);
         drop(fixture.node);
         fs::remove_dir_all(fixture.directory).unwrap();
@@ -462,18 +461,11 @@ mod tests {
             service.ingest(&fixture.credential, &future, fixture.now, 100, 5000),
             Err(ResourceObservationError::FutureObservation)
         ));
-        let too_old_for_epoch = signed_observation(&fixture.node, 1, now_ms - 500, 2000);
-        assert!(matches!(
-            service.ingest(
-                &fixture.credential,
-                &too_old_for_epoch,
-                fixture.now,
-                100,
-                5000
-            ),
-            Err(ResourceObservationError::MonotonicUnderflow)
-        ));
-        assert_eq!(service.observation_sequence("node-a"), None);
+        let near_boot = signed_observation(&fixture.node, 1, now_ms - 500, 2000);
+        service
+            .ingest(&fixture.credential, &near_boot, fixture.now, 100, 5000)
+            .unwrap();
+        assert_eq!(service.observation_sequence("node-a"), Some(1));
 
         let mut tampered = signed_observation(&fixture.node, 1, now_ms, 2000);
         tampered.budget.cpu_millis = 9000;
@@ -481,7 +473,7 @@ mod tests {
             service.ingest(&fixture.credential, &tampered, fixture.now, 100, 5000),
             Err(ResourceObservationError::InvalidSignature)
         ));
-        assert_eq!(service.observation_sequence("node-a"), None);
+        assert_eq!(service.observation_sequence("node-a"), Some(1));
 
         let limited = build_fixture(&["mesh.resource.read"]);
         let mut limited_service = ingestor(&limited);

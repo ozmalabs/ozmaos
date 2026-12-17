@@ -2918,6 +2918,7 @@ exec /bin/sleep "$@" 2>> "$log"
                 expires_at_ms: 1_000,
                 fencing_token: launch_binding.resource_fencing_epoch,
                 lease_epoch: 1,
+                boot_epoch: None,
                 phase: crate::resource_graph_lease::LeasePhase::Active,
             },
             readmitted_at_ms: 500,

@@ -598,6 +598,7 @@ mod tests {
             expires_at_ms: 100,
             fencing_token: 1,
             lease_epoch: 1,
+            boot_epoch: None,
             phase: LeasePhase::Active,
         };
         {
@@ -626,6 +627,7 @@ mod tests {
                     node_id: "node-a".into(),
                     budget: capacity(1000, 1024, 10),
                     observed_at_ms: 10,
+                    age_ms_at_receipt: None,
                 })
                 .unwrap();
         }

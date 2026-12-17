@@ -247,6 +247,7 @@ fn workload_service(authority: &TestAuthority, revoked: bool) -> MeshWorkloadSer
                 process_count: 10,
             },
             observed_at_ms: authority.now_ms,
+            age_ms_at_receipt: None,
         })
         .expect("observe local node");
     graph
@@ -258,6 +259,7 @@ fn workload_service(authority: &TestAuthority, revoked: bool) -> MeshWorkloadSer
                 process_count: 100,
             },
             observed_at_ms: authority.now_ms,
+            age_ms_at_receipt: None,
         })
         .expect("observe remote node");
     let membership =

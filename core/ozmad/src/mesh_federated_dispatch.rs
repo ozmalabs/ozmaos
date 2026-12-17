@@ -399,6 +399,7 @@ mod tests {
                 expires_at_ms: issued_at_ms + request.ttl_ms,
                 fencing_token: 1,
                 lease_epoch: 1,
+                boot_epoch: None,
                 phase: LeasePhase::Active,
             };
             let mut receipt = RemotePlacementReceipt {

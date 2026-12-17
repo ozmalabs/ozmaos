@@ -776,6 +776,7 @@ mod tests {
             expires_at_ms: 2,
             fencing_token: 40,
             lease_epoch: 1,
+            boot_epoch: None,
             phase: LeasePhase::Fencing { required_token: 41 },
         };
         let lifecycle = DispatchLifecycle {

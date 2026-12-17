@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_LEASE_TTL_MS: u64 = 300_000;
 const MAX_RESOURCE_LEASES: usize = 4096;
-const JOURNAL_VERSION: u32 = 2;
+const JOURNAL_VERSION: u32 = 3;
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -30,7 +30,12 @@ pub struct ResourceBudgetObservation {
     pub node_id: String,
     /// Capacity ceiling, not unreserved free capacity.
     pub budget: ResourceVector,
+    /// Monotonic receive time in the graph's current boot epoch.
     pub observed_at_ms: u64,
+    /// Verified source age at receipt. `None` means `observed_at_ms` itself is
+    /// the observation time, as used by deterministic model fixtures.
+    #[serde(default)]
+    pub age_ms_at_receipt: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +89,10 @@ pub struct ResourceLease {
     /// Host renewal epoch; distinct from both SDK service lease epochs and
     /// the OS fencing token.
     pub lease_epoch: u64,
+    /// Linux boot ID for the monotonic deadlines in this lease. Old-boot
+    /// leases remain held but cannot authorize in the current graph epoch.
+    #[serde(default)]
+    pub boot_epoch: Option<String>,
     pub phase: LeasePhase,
 }
 
@@ -149,6 +158,8 @@ pub struct ResourceGraphLeaseModel {
     next_fencing_token: u64,
     max_leases: usize,
     last_now_ms: u64,
+    #[serde(default)]
+    boot_epoch: Option<String>,
 }
 
 impl ResourceGraphLeaseModel {
@@ -166,6 +177,7 @@ impl ResourceGraphLeaseModel {
             next_fencing_token: 1,
             max_leases,
             last_now_ms: 0,
+            boot_epoch: None,
         })
     }
 
@@ -203,6 +215,13 @@ impl ResourceGraphLeaseModel {
                 .is_some_and(|previous| sequence <= *previous)
         {
             return Err(ResourceLeaseError::ObservationSequenceRollback);
+        }
+        if !self
+            .observation_sequences
+            .contains_key(&observation.node_id)
+            && self.observation_sequences.len() >= MAX_RESOURCE_LEASES
+        {
+            return Err(ResourceLeaseError::LeaseCapacity);
         }
         let node_id = observation.node_id.clone();
         self.observe_node(observation)?;
@@ -270,15 +289,24 @@ impl ResourceGraphLeaseModel {
         let candidates = self
             .nodes
             .values()
-            .map(|node| NodeCapacity {
-                node_id: node.node_id.clone(),
-                available: subtract_reservations(
-                    node,
-                    self.leases
-                        .values()
-                        .filter(|lease| lease.node_id == node.node_id),
-                ),
-                observed_at_ms: node.observed_at_ms,
+            .filter_map(|node| {
+                let elapsed = now_ms.checked_sub(node.observed_at_ms)?;
+                let age_at_receipt = node.age_ms_at_receipt.unwrap_or(0);
+                if age_at_receipt.checked_add(elapsed)? > max_observation_age_ms {
+                    return None;
+                }
+                Some(NodeCapacity {
+                    node_id: node.node_id.clone(),
+                    available: subtract_reservations(
+                        node,
+                        self.leases
+                            .values()
+                            .filter(|lease| lease.node_id == node.node_id),
+                    ),
+                    // Exact age was checked above, including when it exceeds
+                    // the current boot's uptime.
+                    observed_at_ms: now_ms,
+                })
             })
             .collect::<Vec<_>>();
         let decision = rank_candidates(&candidates, request.claim, now_ms, max_observation_age_ms)
@@ -315,6 +343,7 @@ impl ResourceGraphLeaseModel {
             expires_at_ms,
             fencing_token: token,
             lease_epoch: 1,
+            boot_epoch: self.boot_epoch.clone(),
             phase: LeasePhase::Active,
         };
         self.leases.insert(lease_id.clone(), lease.clone());
@@ -364,6 +393,7 @@ impl ResourceGraphLeaseModel {
             || now_ms >= lease.expires_at_ms
             || lease.owner != request.owner
             || lease.lease_epoch != request.expected_lease_epoch
+            || lease.boot_epoch != self.boot_epoch
             || lease.fencing_token != request.expected_fencing_token
             || lease.expires_at_ms != request.expected_expires_at_ms
         {
@@ -412,6 +442,7 @@ impl ResourceGraphLeaseModel {
                     && now_ms >= lease.issued_at_ms
                     && now_ms < lease.expires_at_ms
                     && lease.node_id == node_id
+                    && lease.boot_epoch == self.boot_epoch
                     && lease.lease_epoch == lease_epoch
                     && lease.fencing_token == fencing_token
                     && lease.permitted_operations.contains(operation)
@@ -553,6 +584,7 @@ pub enum ResourceGraphJournalError {
     Corrupt,
     Unsafe,
     ConfigurationMismatch,
+    BootEpochRequired,
     StateUnavailable,
 }
 
@@ -569,6 +601,7 @@ impl std::fmt::Display for ResourceGraphJournalError {
                     "resource graph journal lease bound differs from configuration"
                 )
             }
+            Self::BootEpochRequired => write!(f, "resource graph requires a current boot epoch"),
             Self::StateUnavailable => write!(f, "resource graph journal durability is uncertain"),
         }
     }
@@ -593,20 +626,90 @@ pub struct DurableResourceGraphLeaseModel {
 }
 
 impl DurableResourceGraphLeaseModel {
+    /// Open using the host's Linux boot ID and CLOCK_BOOTTIME sample.
+    pub fn open_on_kernel_boot(
+        path: impl Into<PathBuf>,
+        owner_uid: u32,
+        max_leases: usize,
+    ) -> Result<Self, ResourceGraphJournalError> {
+        use crate::o1_control_grants::O1ControlClock;
+        let clock = crate::o1_control_grants::KernelO1ControlClock;
+        let boot_epoch = clock.boot_epoch()?;
+        let now_ms = clock.now_ms()?;
+        if clock.boot_epoch()? != boot_epoch {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "host boot epoch changed while sampling graph clock",
+            )
+            .into());
+        }
+        Self::open_for_boot(path, owner_uid, max_leases, boot_epoch, now_ms)
+    }
+
     pub fn open(
         path: impl Into<PathBuf>,
         owner_uid: u32,
         max_leases: usize,
     ) -> Result<Self, ResourceGraphJournalError> {
-        let path = path.into();
+        Self::open_inner(path.into(), owner_uid, max_leases, None)
+    }
+
+    /// Open the graph in a kernel boot-time domain. A changed boot ID retires
+    /// all prior capacity observations but retains sequence high-water marks
+    /// and every lease reservation. Prior-boot leases remain held and cannot
+    /// authorize in the new boot epoch.
+    pub fn open_for_boot(
+        path: impl Into<PathBuf>,
+        owner_uid: u32,
+        max_leases: usize,
+        boot_epoch: String,
+        now_ms: u64,
+    ) -> Result<Self, ResourceGraphJournalError> {
+        if !valid_boot_epoch(&boot_epoch) {
+            return Err(ResourceGraphJournalError::Corrupt);
+        }
+        Self::open_inner(
+            path.into(),
+            owner_uid,
+            max_leases,
+            Some((boot_epoch, now_ms)),
+        )
+    }
+
+    fn open_inner(
+        path: PathBuf,
+        owner_uid: u32,
+        max_leases: usize,
+        boot: Option<(String, u64)>,
+    ) -> Result<Self, ResourceGraphJournalError> {
         validate_graph_parent(&path, owner_uid)?;
         let lock = open_graph_lock(&path.with_extension("resource-graph.lock"), owner_uid)?;
-        let model = match read_graph_model(&path, owner_uid)? {
+        let existed = path.exists();
+        let mut model = match read_graph_model(&path, owner_uid)? {
             Some(model) if model.max_leases == max_leases => model,
             Some(_) => return Err(ResourceGraphJournalError::ConfigurationMismatch),
             None => ResourceGraphLeaseModel::new(max_leases)
                 .map_err(ResourceGraphJournalError::Model)?,
         };
+        let mut persist_transition = !existed;
+        match boot {
+            Some((boot_epoch, now_ms)) => {
+                if model.boot_epoch.as_deref() != Some(boot_epoch.as_str()) {
+                    model.nodes.clear();
+                    model.boot_epoch = Some(boot_epoch);
+                    model.last_now_ms = now_ms;
+                    persist_transition = true;
+                } else if now_ms < model.last_now_ms {
+                    return Err(ResourceGraphJournalError::Model(
+                        ResourceLeaseError::ClockRegression,
+                    ));
+                }
+            }
+            None if model.boot_epoch.is_some() => {
+                return Err(ResourceGraphJournalError::BootEpochRequired);
+            }
+            None => {}
+        }
         validate_graph_model(&model)?;
         let journal = Self {
             path,
@@ -615,7 +718,7 @@ impl DurableResourceGraphLeaseModel {
             poisoned: false,
             _lock: lock,
         };
-        if !journal.path.exists() {
+        if persist_transition {
             journal.persist(&journal.model)?;
         }
         Ok(journal)
@@ -893,7 +996,11 @@ fn validate_graph_model(model: &ResourceGraphLeaseModel) -> Result<(), ResourceG
         || model.leases.len() > model.max_leases
         || model.leases.len() != model.requests.len()
         || model.nodes.len() > MAX_RESOURCE_LEASES
-        || model.observation_sequences.len() > model.nodes.len()
+        || model.observation_sequences.len() > MAX_RESOURCE_LEASES
+        || model
+            .boot_epoch
+            .as_deref()
+            .is_some_and(|epoch| !valid_boot_epoch(epoch))
         || model.requests.len() > MAX_RESOURCE_LEASES
         || model.last_renewals.len() > model.leases.len()
         || model
@@ -913,7 +1020,7 @@ fn validate_graph_model(model: &ResourceGraphLeaseModel) -> Result<(), ResourceG
     if model
         .observation_sequences
         .iter()
-        .any(|(node_id, sequence)| *sequence == 0 || !model.nodes.contains_key(node_id))
+        .any(|(node_id, sequence)| *sequence == 0 || !valid_id(node_id))
     {
         return Err(ResourceGraphJournalError::Corrupt);
     }
@@ -934,9 +1041,12 @@ fn validate_graph_model(model: &ResourceGraphLeaseModel) -> Result<(), ResourceG
             || !valid_digest(&lease.policy_digest)
             || !valid_id(&lease.issuer)
             || !valid_id(&lease.node_id)
-            || !model.nodes.contains_key(&lease.node_id)
             || !valid_vector(lease.claim)
             || lease.lease_epoch == 0
+            || lease
+                .boot_epoch
+                .as_deref()
+                .is_some_and(|epoch| !valid_boot_epoch(epoch))
             || lease.permitted_operations.is_empty()
             || lease.permitted_operations.len() > 32
             || lease
@@ -1107,6 +1217,13 @@ fn valid_digest(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn valid_boot_epoch(value: &str) -> bool {
+    value.len() == 36
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1142,6 +1259,7 @@ mod tests {
                 node_id: "node-a".into(),
                 budget: vector(1000, 1024, 10),
                 observed_at_ms: 10,
+                age_ms_at_receipt: None,
             })
             .unwrap();
         graph
@@ -1149,6 +1267,7 @@ mod tests {
                 node_id: "node-b".into(),
                 budget: vector(2000, 2048, 20),
                 observed_at_ms: 10,
+                age_ms_at_receipt: None,
             })
             .unwrap();
         graph
@@ -1220,6 +1339,7 @@ mod tests {
                 node_id: "node-a".into(),
                 budget: vector(1000, 1024, 10),
                 observed_at_ms: 9,
+                age_ms_at_receipt: None,
             }),
             Err(ResourceLeaseError::ClockRegression)
         );
@@ -1298,6 +1418,7 @@ mod tests {
                 node_id: "node-a".into(),
                 budget: vector(1000, 1024, 10),
                 observed_at_ms: 112,
+                age_ms_at_receipt: None,
             })
             .unwrap();
         let successor = graph
@@ -1426,6 +1547,43 @@ mod durable_tests {
         )
     }
 
+    fn open_at_boot(
+        path: &std::path::Path,
+        owner_uid: u32,
+        max_leases: usize,
+        boot_epoch: &str,
+        now_ms: u64,
+    ) -> Result<DurableResourceGraphLeaseModel, ResourceGraphJournalError> {
+        crate::test_support::retry_fork_inherited_lock(
+            || {
+                super::DurableResourceGraphLeaseModel::open_for_boot(
+                    path,
+                    owner_uid,
+                    max_leases,
+                    boot_epoch.to_owned(),
+                    now_ms,
+                )
+            },
+            |error| matches!(error, ResourceGraphJournalError::Io(io) if io.kind() == io::ErrorKind::AddrInUse),
+        )
+    }
+
+    #[test]
+    fn kernel_boot_clock_opens_and_reopens_graph_in_one_domain() {
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        let graph =
+            DurableResourceGraphLeaseModel::open_on_kernel_boot(&path, owner_uid, 8).unwrap();
+        let first_now = graph.last_now_ms().unwrap();
+        drop(graph);
+        let graph =
+            DurableResourceGraphLeaseModel::open_on_kernel_boot(&path, owner_uid, 8).unwrap();
+        assert!(graph.last_now_ms().unwrap() >= first_now);
+        drop(graph);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     fn temp_dir() -> PathBuf {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1468,6 +1626,7 @@ mod durable_tests {
                 node_id: "node-a".into(),
                 budget: capacity(1000, 1024, 10),
                 observed_at_ms: 10,
+                age_ms_at_receipt: None,
             })
             .unwrap();
     }
@@ -1623,6 +1782,7 @@ mod durable_tests {
                 node_id: "node-a".into(),
                 budget: capacity(1000, 1024, 10),
                 observed_at_ms: 111,
+                age_ms_at_receipt: None,
             })
             .unwrap();
         let successor = graph
@@ -1690,6 +1850,7 @@ mod durable_tests {
                 // system reserve once, before any claim is admitted.
                 budget: capacity(3000, 18 * GIB, 8),
                 observed_at_ms: 10,
+                age_ms_at_receipt: None,
             })
             .unwrap();
 
@@ -1710,6 +1871,7 @@ mod durable_tests {
                 other => panic!("unexpected burst admission result: {other:?}"),
             }
         }
+
         assert_eq!(admitted_burst.len(), 4);
         assert_eq!(graph.held_capacity("node-a"), Some(capacity(500, 0, 3)));
         assert!(graph.authorize(
@@ -1763,6 +1925,181 @@ mod durable_tests {
             31,
         ));
 
+        drop(graph);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn same_boot_reopen_preserves_fresh_observations_and_active_authority() {
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        let epoch = "11111111-1111-1111-1111-111111111111";
+        let mut graph = open_at_boot(&path, owner_uid, 8, epoch, 100).unwrap();
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-a".into(),
+                budget: capacity(1000, 1024, 10),
+                observed_at_ms: 100,
+                age_ms_at_receipt: None,
+            })
+            .unwrap();
+        let lease = graph
+            .grant(request("same-boot", capacity(400, 512, 4)), 100, 100)
+            .unwrap();
+        drop(graph);
+
+        let graph = open_at_boot(&path, owner_uid, 8, epoch, 101).unwrap();
+        assert_eq!(graph.lease(&lease.lease_id), Some(&lease));
+        assert_eq!(graph.held_capacity("node-a"), Some(capacity(600, 512, 6)));
+        assert!(graph.authorize(
+            &lease.lease_id,
+            &lease.node_id,
+            lease.lease_epoch,
+            lease.fencing_token,
+            "start",
+            101,
+        ));
+        drop(graph);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn changed_boot_holds_leases_clears_capacity_and_retains_sequence_watermarks() {
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        let old_epoch = "11111111-1111-1111-1111-111111111111";
+        let new_epoch = "22222222-2222-2222-2222-222222222222";
+        let mut graph = open_at_boot(&path, owner_uid, 8, old_epoch, 100).unwrap();
+        graph
+            .observe_node_sequence(
+                ResourceBudgetObservation {
+                    node_id: "node-a".into(),
+                    budget: capacity(1000, 1024, 10),
+                    observed_at_ms: 100,
+                    age_ms_at_receipt: None,
+                },
+                7,
+            )
+            .unwrap();
+        let lease = graph
+            .grant(request("old-boot-lease", capacity(400, 512, 4)), 100, 100)
+            .unwrap();
+        drop(graph);
+
+        let mut graph = open_at_boot(&path, owner_uid, 8, new_epoch, 5).unwrap();
+        let retained = graph.lease(&lease.lease_id).unwrap();
+        assert_eq!(retained.phase, LeasePhase::Active);
+        assert_eq!(retained.fencing_token, lease.fencing_token);
+        assert_eq!(retained.lease_epoch, lease.lease_epoch);
+        assert_eq!(retained.boot_epoch.as_deref(), Some(old_epoch));
+        assert_eq!(graph.held_capacity("node-a"), None);
+        assert_eq!(graph.observation_sequence("node-a"), Some(7));
+        assert!(!graph.authorize(
+            &lease.lease_id,
+            "node-a",
+            lease.lease_epoch,
+            lease.fencing_token,
+            "start",
+            6,
+        ));
+        assert!(matches!(
+            graph.observe_node_sequence(
+                ResourceBudgetObservation {
+                    node_id: "node-a".into(),
+                    budget: capacity(1000, 1024, 10),
+                    observed_at_ms: 1,
+                    age_ms_at_receipt: None,
+                },
+                7,
+            ),
+            Err(ResourceGraphJournalError::Model(
+                ResourceLeaseError::ObservationSequenceRollback
+            ))
+        ));
+        graph
+            .observe_node_sequence(
+                ResourceBudgetObservation {
+                    node_id: "node-a".into(),
+                    budget: capacity(1000, 1024, 10),
+                    observed_at_ms: 5,
+                    age_ms_at_receipt: None,
+                },
+                8,
+            )
+            .unwrap();
+        assert_eq!(graph.held_capacity("node-a"), Some(capacity(600, 512, 6)));
+        assert!(matches!(
+            graph.grant(request("over-held-capacity", capacity(700, 600, 7)), 6, 100),
+            Err(ResourceGraphJournalError::Model(
+                ResourceLeaseError::NoEligibleNode
+            ))
+        ));
+        let successor = graph
+            .grant(
+                request("fits-after-fresh-observation", capacity(600, 512, 6)),
+                6,
+                100,
+            )
+            .unwrap();
+        assert_eq!(successor.boot_epoch.as_deref(), Some(new_epoch));
+        assert_eq!(
+            graph.lease(&lease.lease_id).unwrap().phase,
+            LeasePhase::Active
+        );
+        drop(graph);
+        assert!(matches!(
+            open_after_fork(&path, owner_uid, 8),
+            Err(ResourceGraphJournalError::BootEpochRequired)
+        ));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn observation_age_larger_than_boot_uptime_has_exact_freshness_cutoff() {
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        let epoch = "33333333-3333-3333-3333-333333333333";
+        let mut graph = open_at_boot(&path, owner_uid, 8, epoch, 10).unwrap();
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-a".into(),
+                budget: capacity(1000, 1024, 10),
+                observed_at_ms: 10,
+                age_ms_at_receipt: Some(500),
+            })
+            .unwrap();
+        assert!(graph
+            .grant(
+                request("fresh-at-boundary", capacity(100, 128, 1)),
+                4510,
+                5000,
+            )
+            .is_ok());
+        drop(graph);
+
+        let path = directory.join("other-graph.json");
+        let mut graph = open_at_boot(&path, owner_uid, 8, epoch, 10).unwrap();
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-a".into(),
+                budget: capacity(1000, 1024, 10),
+                observed_at_ms: 10,
+                age_ms_at_receipt: Some(500),
+            })
+            .unwrap();
+        assert!(matches!(
+            graph.grant(
+                request("stale-after-boundary", capacity(100, 128, 1)),
+                4511,
+                5000,
+            ),
+            Err(ResourceGraphJournalError::Model(
+                ResourceLeaseError::NoEligibleNode
+            ))
+        ));
         drop(graph);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -1844,6 +2181,23 @@ mod durable_tests {
         let mut persisted: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         persisted["model"]["next_lease_id"] = serde_json::Value::from(42);
+        fs::write(&path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+        assert!(matches!(
+            open_after_fork(&path, owner_uid, 8),
+            Err(ResourceGraphJournalError::Corrupt)
+        ));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn pre_boot_epoch_journal_version_fails_closed() {
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        drop(open_after_fork(&path, owner_uid, 8).unwrap());
+        let mut persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        persisted["version"] = serde_json::Value::from(JOURNAL_VERSION - 1);
         fs::write(&path, serde_json::to_vec(&persisted).unwrap()).unwrap();
         assert!(matches!(
             open_after_fork(&path, owner_uid, 8),
