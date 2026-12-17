@@ -168,6 +168,10 @@ struct ReconnectOwnerState {
     authority: BTreeMap<String, ReconnectAuthorityInput>,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) type ReconnectTimeSource =
+    dyn Fn() -> std::io::Result<(std::time::SystemTime, u64)> + Send + Sync;
+
 /// Owner that joins held native candidates to the current dispatch journal,
 /// signed membership and ResourceLease journal. It is not installed by the
 /// production runtime loop yet; without an explicit owner the worker listener
@@ -176,6 +180,7 @@ struct ReconnectOwnerState {
 pub struct CapabilityWorkerReconnectOwner {
     state: Mutex<ReconnectOwnerState>,
     backend: Arc<Mutex<crate::native_process::NativeProcessBackend>>,
+    time_source: Arc<ReconnectTimeSource>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -185,6 +190,23 @@ impl CapabilityWorkerReconnectOwner {
         service: MeshWorkloadService<'static>,
         backend: Arc<Mutex<crate::native_process::NativeProcessBackend>>,
     ) -> Self {
+        Self::new_with_time_source(
+            control,
+            service,
+            backend,
+            Arc::new(|| {
+                let now_ms = crate::broker_runtime::RuntimeMonotonicClock::new().try_now_ms()?;
+                Ok((std::time::SystemTime::now(), now_ms))
+            }),
+        )
+    }
+
+    pub(crate) fn new_with_time_source(
+        control: CapabilityWorkerControl,
+        service: MeshWorkloadService<'static>,
+        backend: Arc<Mutex<crate::native_process::NativeProcessBackend>>,
+        time_source: Arc<ReconnectTimeSource>,
+    ) -> Self {
         Self {
             state: Mutex::new(ReconnectOwnerState {
                 control,
@@ -192,6 +214,7 @@ impl CapabilityWorkerReconnectOwner {
                 authority: BTreeMap::new(),
             }),
             backend,
+            time_source,
         }
     }
 
@@ -213,6 +236,15 @@ impl CapabilityWorkerReconnectOwner {
             .control
             .dispatch_controller_id(&authorized.dispatch_id)
             .is_none_or(|controller_id| controller_id != authorized.controller_id)
+        {
+            return Err(BrokerFault::Denied);
+        }
+        if state
+            .authority
+            .get(&authorized.dispatch_id)
+            .is_some_and(|previous| {
+                validate_reconnect_admission_time(previous.time, authorized.time).is_err()
+            })
         {
             return Err(BrokerFault::Denied);
         }
@@ -294,7 +326,7 @@ impl crate::capability_worker_channel::CapabilityWorkerReconnectAdoption
                     "dispatch recovery context unavailable",
                 )
             })?;
-        let authority = state
+        let mut authority = state
             .authority
             .get(&entry.record.dispatch_id)
             .cloned()
@@ -329,6 +361,30 @@ impl crate::capability_worker_channel::CapabilityWorkerReconnectAdoption
             policy,
         )?;
         check_budget()?;
+        let mut backend = match self.backend.lock() {
+            Ok(backend) => backend,
+            Err(_) => return Err(std::io::Error::other("native backend lock poisoned")),
+        };
+        let refreshed_time =
+            refresh_reconnect_admission_time(authority.time, self.time_source.as_ref())?;
+        let current_authority = state
+            .authority
+            .get_mut(&entry.record.dispatch_id)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "current controller authority unavailable",
+                )
+            })?;
+        if validate_reconnect_admission_time(current_authority.time, refreshed_time).is_err() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "reconnect adoption clock regressed",
+            ));
+        }
+        current_authority.time = refreshed_time;
+        authority.time = refreshed_time;
+        check_budget()?;
         let session = registry
             .lock()
             .map_err(|_| std::io::Error::other("worker registry lock poisoned"))?
@@ -339,22 +395,12 @@ impl crate::capability_worker_channel::CapabilityWorkerReconnectAdoption
                     "reconnect session unavailable",
                 )
             })?;
-        let mut backend = match self.backend.lock() {
-            Ok(backend) => backend,
-            Err(_) => {
-                registry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .close_session(&session);
-                return Err(std::io::Error::other("native backend lock poisoned"));
-            }
-        };
         let mut lease_backend =
             crate::local_lease_coordinator::NativeProcessLeaseBackend::new(&mut backend);
         let authority_ref = VerifiedWorkloadAuthority {
             credential: &authority.credential,
             trusted: &authority.trusted,
-            time: authority.time,
+            time: refreshed_time,
         };
         if let Err(error) = check_budget() {
             registry
@@ -388,6 +434,40 @@ impl crate::capability_worker_channel::CapabilityWorkerReconnectAdoption
         }
         Ok(session)
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn refresh_reconnect_admission_time(
+    previous: LocalAdmissionTime,
+    time_source: &ReconnectTimeSource,
+) -> std::io::Result<LocalAdmissionTime> {
+    let (now, now_ms) = time_source().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "reconnect adoption clock unavailable",
+        )
+    })?;
+    let refreshed = LocalAdmissionTime {
+        now,
+        now_ms,
+        max_observation_age_ms: previous.max_observation_age_ms,
+    };
+    validate_reconnect_admission_time(previous, refreshed)?;
+    Ok(refreshed)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn validate_reconnect_admission_time(
+    previous: LocalAdmissionTime,
+    current: LocalAdmissionTime,
+) -> std::io::Result<()> {
+    if current.now_ms < previous.now_ms || current.now < previous.now {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "reconnect adoption clock regressed",
+        ));
+    }
+    Ok(())
 }
 
 impl<'a, 'workloads, B: LocalLeaseBackend> CapabilityLifecycleHandler<'a, 'workloads, B> {
@@ -780,6 +860,36 @@ mod authorization_boundary_tests {
                 max_observation_age_ms: 1_000,
             },
         )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn reconnect_adoption_rejects_regressed_clock_samples() {
+        let previous = LocalAdmissionTime {
+            now: SystemTime::UNIX_EPOCH + Duration::from_secs(20),
+            now_ms: 20_000,
+            max_observation_age_ms: 500,
+        };
+        let current = LocalAdmissionTime {
+            now: previous.now + Duration::from_secs(1),
+            now_ms: previous.now_ms + 1_000,
+            max_observation_age_ms: 500,
+        };
+        assert!(validate_reconnect_admission_time(previous, current).is_ok());
+
+        let regressed_monotonic = LocalAdmissionTime {
+            now: current.now,
+            now_ms: previous.now_ms - 1,
+            max_observation_age_ms: 500,
+        };
+        assert!(validate_reconnect_admission_time(previous, regressed_monotonic).is_err());
+
+        let regressed_wall = LocalAdmissionTime {
+            now: previous.now - Duration::from_secs(1),
+            now_ms: current.now_ms,
+            max_observation_age_ms: 500,
+        };
+        assert!(validate_reconnect_admission_time(previous, regressed_wall).is_err());
     }
 
     fn prepare_request(request_id: &str, dispatch_id: &str) -> CapabilityPrepareRequest {

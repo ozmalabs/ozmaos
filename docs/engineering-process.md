@@ -51,6 +51,13 @@ change set:
   `native-host-tested`, `kernel-path-security-qualified`, or
   `physical-board-qualified` are not interchangeable.
 
+`locally-validated` records integrated local checks for a candidate. It does
+not imply hosted CI, native-host execution, or qualification.
+
+`qemu-tested` records an exercised QEMU guest at the stated development scope;
+`joined-development-tested` records a joined cross-component development
+replay. Neither implies production authority or qualification.
+
 A partial matrix is `in_progress`, even when most cases pass. A blocked or
 attempted probe is not a pass.
 

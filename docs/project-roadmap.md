@@ -4091,7 +4091,8 @@ recorded; it must not be inferred from adjacent model or guest evidence.
 For every stage and capability gate, keep a ledger entry with:
 
 - status: `ready`, `in_progress`, `blocked`, or `passed`, and a separate
-  evidence level such as `none`, `model-tested`, `guest-tested`, `native-host-tested`,
+  evidence level such as `none`, `locally-validated`, `model-tested`, `qemu-tested`,
+  `joined-development-tested`, `guest-tested`, `native-host-tested`,
   `kernel-path-security-qualified`, or `physical-board-qualified`;
 - exact prerequisite and owner, while distinguishing a dependency on one
   capability from a project-wide blocker;
@@ -9215,6 +9216,35 @@ issuance and enforcement across the worker boundary, and joined production P2
 remain open. No hosted run, publication, merge, tag or pin change.
 
 
+### GE12 current-head isolated replay and ownership handoff (2026-12-18)
+
+Revalidated on local `main` HEAD `217cb5a080f1110b0cc81200432993c113a7ccaf`:
+`cargo test -p ozmad resource_graph_lease::durable_tests --lib --
+--test-threads=1` passed 13/13; `cargo test -p ozmad
+local_lease_coordinator::tests --lib -- --test-threads=1` passed 5/5; and
+`cargo test -p ozmad
+reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit
+--lib -- --test-threads=1` passed 1/1. The replay covers durable lease
+renewal across restart, distinct host lease and OS fencing epochs, release
+without claiming reclamation, fenced durable measurement receipts, pressure
+rejection before lease admission, and protected-service reservation and
+authorization across reopen and burst. No live pressure was triggered.
+
+Handoff: OzmaOS owns durable lease renewal and retained-memory accounting; SDK
+owns RL1 fixtures; Ozagia B3 consumes host authority. Keep
+`taskClaim.claimEpoch`, SDK lease epoch and `ResourceLease.fencing_token`
+distinct. Graphic Equalisation: recipient outcome is protected-service
+availability through isolated restart and burst replay; contribution is durable
+renewal, fencing and restart-recoverable retained-memory evidence; alternative
+cost is a competing synthetic 4 GiB request waiting for fence/drain plus replay
+and recovery overhead. Reservation release is not measured reclamation; only a
+persisted lease-bound receipt records measured reduction. This fixture/model
+evidence does not establish physical reclamation or real protected-service
+backend recovery. Production composition, SDK RL1 consumption and Ozagia B3
+integration remain open. CI consolidation and existing approval gates remain
+active; no hosted run, publication, merge, tag or pin change.
+
+
 ### GE12 current-head isolated replay and handoff (2026-12-18)
 
 At source HEAD `b7a87becf5b693d8070d78f6434b6982a1be1799`, the focused durable
@@ -9380,3 +9410,65 @@ and installation. The retained-worker restart adoption selector passed 1/1 in
 `30c12adcd522d436a407752d96e80329afae4527e81b45caa9a4dd6cc4599750`). This
 exercises synthetic-cgroup restart adoption only; it does not compose this
 owner with the joined controller endpoint or enable production O1 effects.
+
+### O1 reconnect readmission clock freshness and ledger repair (2026-12-18)
+
+On working-tree source based on HEAD
+`217cb5a080f1110b0cc81200432993c113a7ccaf`, reconnect adoption now samples a
+fresh `SystemTime` and Linux `CLOCK_BOOTTIME` value immediately before lease
+readmission, preserves the trusted observation-age limit, and rejects
+unavailable or regressed time. The owner advances its stored time sample
+monotonically on Reconcile and rejects a later Reconcile sample that regresses.
+Production construction uses the runtime kernel clock; the deterministic
+synthetic-cgroup fixture injects its matching boot-time sample.
+
+The clock regression selector passed 1/1, and the feature-gated
+`reconnect_listener_retry_after_lost_acceptance_reuses_adopted_owner` replay
+passed 1/1, including lost acceptance followed by exact reconnect retry.
+`scripts/preflight.sh` and `CI=true scripts/check.sh` passed on this source tree.
+The integrated check includes workspace tests, 26 SQLite tests, Clippy,
+release and musl builds, and build-only guest helpers. An initial fixture run
+exposed its synthetic timestamp mismatch with the production boot clock; the
+fixture now injects the matching deterministic source. No hosted run was
+started.
+
+CI consolidation found that `scripts/check.sh` rejected ledger evidence labels
+already used by current items and unresolved prerequisite IDs. The validator
+now accepts the existing `locally-validated`, `qemu-tested`, and
+`joined-development-tested` evidence levels with scoped meanings in the
+engineering process, and dangling dependency references were linked to
+existing gates or explicit gate entries. The integrated ledger validation and
+preflight now pass. The local candidate is not hosted-green; the existing
+native Windows run remains evidence for its recorded older SHA only.
+
+Working-tree file SHA-256: `capability_control_lifecycle.rs`
+`e397fbe5b62172071de52f313819b1f64cd11e58292741aa4f7201f685842713`,
+`native_process.rs`
+`f9b40294239f707a6eb97fbc8b5c6fa6679bfb5bb6d5b0aa5e9adcc40aa180a0`, and
+`scripts/check.sh`
+`dcb35e34ae88095840bb5645cf8f2c6cef184ab134863bc36a8b08484017a0db`.
+This is isolated joined-development evidence; production runtime owner
+composition, provider-grant enforcement, joined controller restart/readmission,
+and production P2 remain open. No pin, publication, merge, tag or approval
+gate changed.
+
+### Current-source QEMU P2 replay (2026-12-18)
+
+After local preflight, `scripts/qemu-cgroup-v2-smoke.sh --p2` passed on the
+working tree based on HEAD `217cb5a080f1110b0cc81200432993c113a7ccaf`, using
+QEMU 8.2.2 and the available Linux 6.18.1 kernel (SHA-256
+`1dae1dd9ae8a0ede1b31467e7667d69256bc63e007848c4e51a2cf848b1bac8a`). The
+closed report validates and records authenticated worker readiness, exact
+retry after an interrupted reply, one live owner/effect, revoke/fence/drain,
+late-readiness denial, and cgroup cleanup. Retained [report](evidence/o1-current-head-217cb5a-qemu-p2/boot-report.json)
+SHA-256 `25674a5588fa6bf6c13e5d4cd8890e0e06431e77281a69aadd54f178b8f84fbc`
+and [serial log](evidence/o1-current-head-217cb5a-qemu-p2/qemu.log) SHA-256
+`6131fda3679061c35258570ed1b7eb1d7ec14ec7b02f8da89332dc81f5c5f9cf`.
+
+The report remains development-only: `production_endpoint=false`, synthetic
+peer/controller authority, A4 grant not wired, restart readmission unsupported,
+and qualification `none`. The first attempt used a root-only `/boot` kernel
+path and stopped before launching QEMU; retrying with the readable cached
+development kernel passed, so this was an input-permission issue rather than a
+guest or runner failure. No host pressure or production resource claim is
+established. No hosted run, publication, merge, tag or pin change.

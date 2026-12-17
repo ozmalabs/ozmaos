@@ -277,7 +277,7 @@ if missing_ids:
     raise SystemExit(f"work ledger omits named plan gates: {sorted(missing_ids)}")
 known = set()
 allowed_status = {"ready", "in_progress", "blocked", "passed"}
-allowed_evidence = {"none", "model-tested", "host-tested", "cross-target-compiled", "guest-tested", "native-host-tested", "hardware-tested", "qualified", "kernel-path-security-qualified", "physical-board-qualified"}
+allowed_evidence = {"none", "locally-validated", "model-tested", "qemu-tested", "joined-development-tested", "host-tested", "cross-target-compiled", "guest-tested", "native-host-tested", "hardware-tested", "qualified", "kernel-path-security-qualified", "physical-board-qualified"}
 ci_mode = os.environ.get("CI", "").lower() in {"true", "1", "yes"}
 missing_host_local_evidence = 0
 for item in entries:

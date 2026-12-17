@@ -1,0 +1,100 @@
+{
+  "capability_p2": {
+    "active_sessions_after_revoke": 0,
+    "cgroup_populated_after_cleanup": false,
+    "cgroup_populated_during_run": true,
+    "cgroup_removed_after_cleanup": true,
+    "fences": 1,
+    "fixture_sha256": "ffec63dd969bb73296937b5f7cd933c5719468c4e7897cc5cab5f84f4533a5e7",
+    "interrupted_readiness_replayed": true,
+    "late_readiness_denied": true,
+    "o1_capabilities": {
+      "process_tree_containment": "hard",
+      "trusted_artifact_verification": "hard"
+    },
+    "o1_receipts": {
+      "automatic_pending_reexecution": false,
+      "changed_typed_request": "conflict",
+      "inner_workload_start_effects": 1,
+      "journal_reopened_before_exact_retry": true,
+      "max_live_owners": 1,
+      "outer_request_receipt_replays": 1,
+      "outer_response": "exact_serialized_replay",
+      "pending_before_handler": true,
+      "production_endpoint": false,
+      "qualification": "none",
+      "reopened_pending": "unresolved",
+      "scope": "authorized controller/peer/dispatch/provider scope; bearer token excluded",
+      "start_reply_dropped": true,
+      "unauthorized_request_persisted": false
+    },
+    "o1_transport": {
+      "authorization": "synthetic peer policy + exact persisted dispatch + ozc1 verifier; A4 grant not wired",
+      "operations": [
+        "capabilities",
+        "prepare",
+        "start",
+        "observe",
+        "reconcile",
+        "revoke",
+        "stop",
+        "cancel"
+      ],
+      "qualification": "none",
+      "transport": "forwarded Unix socket + bounded owner queue + serialized runtime owner loop"
+    },
+    "prepare_spawned": false,
+    "process_tree_containment": "hard",
+    "qualification": "none",
+    "readmit_after_restart": "unsupported",
+    "replacement_after_readmit_attempt": false,
+    "start_effects": 1,
+    "start_live_owners": 1,
+    "worker_readiness_ack_retry": "first_reply_dropped_exact_retry_replayed",
+    "worker_readiness_authenticated": true
+  },
+  "classification": "development-only",
+  "guest_log": {
+    "path": "qemu.log",
+    "sha256": "6131fda3679061c35258570ed1b7eb1d7ec14ec7b02f8da89332dc81f5c5f9cf",
+    "size_bytes": 30461
+  },
+  "guest_markers": [
+    "cgroup-v2-root=mounted controllers-enabled=cpu,memory,pids",
+    "cgroup-v2-limits=cpu,memory,pids applied cgroup.kill=available",
+    "cgroup-v2-pre-exec-placement=passed",
+    "cgroup-v2-privilege-drop=uid:65534,gid:65534,nnp:1,caps:0",
+    "cgroup-v2-escape=denied",
+    "cgroup-v2-pids-limit=denied-extra-fork",
+    "cgroup-v2-descendant-cleanup=populated-0",
+    "cgroup-v2-native-backend=fd-exec,uid-drop,start-stop-natural-exit-cleanup=passed",
+    "cgroup-v2-trusted-launcher=fd-exec,identity-drop,session-grants,stop-natural-cleanup=passed",
+    "p2-cgroup-capability=ProcessTreeContainment:hard",
+    "p2-cgroup-prepare=committed,spawned=0",
+    "p2-cgroup-o1-capabilities=trusted_artifact_verification:hard,process_tree_containment:hard",
+    "p2-cgroup-o1-prepare=trusted-intent,committed,spawned=0",
+    "p2-cgroup-start=one-owner,one-effect,populated-1",
+    "p2-cgroup-readiness=authenticated,interrupted-reply-replayed,observe=running,uid-drop=nnp:1,caps:0",
+    "p2-cgroup-readiness-ack=first-reply-dropped,exact-retry-replayed=true",
+    "p2-cgroup-o1-transport=forwarded-unix-socket,bounded-owner-queue,serialized-runtime-owner,peer-policy,persisted-dispatch,ozc1-grant,allowlist=capabilities,prepare,start,observe,reconcile,revoke,stop,cancel",
+    "p2-cgroup-o1-receipts=auth-before-receipt,pending-durable,reopen-unresolved,changed-typed-request-conflict,reply-dropped,reopened-exact-response-replay,outer-receipt-replays=1,inner-workload-start-effects=1,owners=1",
+    "p2-cgroup-o1-reconcile=recovery-required,readmission-unsupported,replacement-starts=0",
+    "p2-cgroup-o1-revoke=signed-snapshot,fence-drain,observed-stopped",
+    "p2-cgroup-revoke-stop=one-fence,late-readiness-denied,active-sessions=0",
+    "p2-cgroup-cleanup=populated-0,cgroup-removed",
+    "p2-cgroup-result=passed"
+  ],
+  "initramfs_sha256": "df5b98e6cfc233735736263d485a4c9dff041228e40c21bae9b52de9b5c2fc1b",
+  "kernel_sha256": "1dae1dd9ae8a0ede1b31467e7667d69256bc63e007848c4e51a2cf848b1bac8a",
+  "observation_timeout_seconds": 20,
+  "probe_sha256": "63fa968fae013cd7e6a6eb73b4ee8fa7aee7664bb12f22c74c498e3a2069dc11",
+  "qemu": {
+    "path": "/usr/bin/qemu-system-x86_64",
+    "sha256": "8d2c592a87347b64383f01c531c6a1a13775e85396373d9377593cec1b748a99",
+    "version": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.16)"
+  },
+  "qualification": "none",
+  "report_version": 1,
+  "result": "passed",
+  "runner_sha256": "3b346c72b405a59a9efda3c28296ebcebe37a886846229d94acc1e46fe11ec4f"
+}

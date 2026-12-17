@@ -3540,10 +3540,12 @@ exec /bin/sleep "$@" 2>> "$log"
         assert_eq!(entries[0].record.ozma_workload_id, workload_id);
         let expected_lease_id = fs::read_to_string(root.join("expected-resource-lease")).unwrap();
         assert_eq!(entries[0].record.ozma_resource_lease_id, expected_lease_id);
-        let owner = crate::capability_control_lifecycle::CapabilityWorkerReconnectOwner::new(
+        let reconnect_now = mesh.now;
+        let owner = crate::capability_control_lifecycle::CapabilityWorkerReconnectOwner::new_with_time_source(
             control,
             service,
             Arc::clone(&backend),
+            Arc::new(move || Ok((reconnect_now, 1_800_000_100_000))),
         );
         let authorized = crate::capability_control_lifecycle::AuthorizedCapabilityLifecycle::from_verified_policy(
             crate::capability_control_lifecycle::VerifiedCapabilityLifecycleContext {
@@ -3781,7 +3783,13 @@ exec /bin/sleep "$@" 2>> "$log"
         drop(dispatch_store);
 
         let control = CapabilityWorkerControl::open(&dispatch_path).unwrap();
-        let owner = CapabilityWorkerReconnectOwner::new(control, service, Arc::clone(&backend));
+        let reconnect_now = mesh_fixture.now;
+        let owner = CapabilityWorkerReconnectOwner::new_with_time_source(
+            control,
+            service,
+            Arc::clone(&backend),
+            Arc::new(move || Ok((reconnect_now, 1_800_000_100_000))),
+        );
         let authorized = AuthorizedCapabilityLifecycle::from_verified_policy(
             VerifiedCapabilityLifecycleContext {
                 operation:

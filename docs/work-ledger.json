@@ -3781,8 +3781,7 @@
       "status": "in_progress",
       "evidence": "model-tested",
       "prerequisites": [
-        "resource-graph-lease",
-        "retained-memory-accounting"
+        "ge12-host-lease-retained-memory"
       ],
       "evidence_paths": [
         "core/ozmad/src/model/resource_graph_lease.rs",
@@ -3794,7 +3793,8 @@
         "cargo test -p ozmad reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit --lib -- --test-threads=1 passed 1/1. Retained-memory before/after samples survive backend restart until the graph receipt commits. An initial --exact selector matched zero tests; the corrected selector passed.",
         "All pressure was isolated and modeled; no live resource pressure was triggered. Reservation release returns modeled capacity and is not physical reclamation. Physical reclamation, production accounting composition and real protected-service backend restart/recovery remain unproven.",
         "Handoff: OzmaOS owns durable lease renewal, OS fencing and retained-memory accounting; SDK owns RL1 fixtures; Ozagia B3 consumes host authority. Keep taskClaim.claimEpoch, SDK lease epoch and ResourceLease.fencing_token distinct. Graphic Equalisation: recipient outcome is protected-service availability through restart and modeled burst; contribution is durable renewal/fencing with receipt-bound retained-memory evidence; alternative cost is a competing 4 GiB request waiting through fence/drain plus replay/recovery overhead.",
-        "CI consolidation remains the active priority. No hosted run, publication, merge, tag, pin change or approval-gate change."
+        "CI consolidation remains the active priority. No hosted run, publication, merge, tag, pin change or approval-gate change.",
+        "Revalidated on local main HEAD 217cb5a080f1110b0cc81200432993c113a7ccaf: resource_graph_lease::durable_tests passed 13/13, local_lease_coordinator::tests passed 5/5, and reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit passed 1/1. Coverage includes restart and fencing with distinct host lease/OS fencing domains, reservation release separate from measured reclamation, fenced durable measurement receipts, pressure rejection before lease admission, and protected-service reservation/authorization across reopen and burst. No live pressure was triggered. Graphic Equalisation: recipient outcome is protected-service availability through isolated restart/burst replay; contribution is durable renewal, fencing and restart-recoverable retained-memory evidence; alternative cost is a synthetic 4 GiB request delayed through fence/drain plus replay/recovery overhead. Model/fixture evidence does not prove physical reclamation or real protected-service backend recovery. OzmaOS owns durable lease renewal and retained-memory accounting; SDK owns RL1 fixtures; Ozagia B3 consumes host authority, keeping taskClaim.claimEpoch, SDK lease epoch, and ResourceLease.fencing_token distinct. Production composition, SDK RL1 consumption and B3 integration remain open. CI priority and approval gates remain unchanged; no hosted run, publication, merge, tag or pin change."
       ]
     },
     {
@@ -3828,7 +3828,7 @@
       "evidence": "qemu-tested",
       "prerequisites": [
         "local-integrated-candidate",
-        "runtime-app-workload-admission"
+        "workload-runtime"
       ],
       "evidence_paths": [
         "scripts/qemu-runtime-admitted-workload-e2e-smoke.sh",
@@ -3886,6 +3886,134 @@
         "This is joined development evidence only. Authority is synthetic; no A4 provider-effect grant or production artifact verification; native worker stop is uncontained best-effort process-group cleanup. Logical mode spawns no worker and has no readiness. Same-owner endpoint restart adoption remains fail-closed, so restart/readmission/reconcile is not complete. No controller files, SDK pins or approval gates changed.",
         "Restart-owner composition audit: CapabilityWorkerReconnectOwner privately owns a CapabilityWorkerControl and MeshWorkloadService behind its mutex, while CapabilityLifecycleHandler independently accepts mutable control/service/backend/launch-registry references. The development endpoint refuses a non-empty state directory and starts the worker listener without a reconnect owner; production main has not installed one and O1 mutations still use NoLifecycleEffects. Next implementation must serialize lifecycle commands and reconnect adoption through the same dispatch writer, lease service, native backend, launch registry and receipts; a second CapabilityWorkerControl for the journal is not acceptable. This documents the design constraint and does not claim joined endpoint restart support.",
         "Follow-up atomically validates the Reconcile operation and dispatch controller then inserts current authority under one owner-state lock in CapabilityWorkerReconnectOwner::set_current_authority. `cargo fmt --check`, `git diff --check` and `cargo test -p ozmad --lib --features qemu-smoke native_process::tests::supervisor_process_restart_adopts_retained_worker -- --test-threads=1` passed (1/1, 20.23 seconds) on source based on 5a237705213e014ec88d446d7f78025efdd464f9; implementation diff SHA-256 30c12adcd522d436a407752d96e80329afae4527e81b45caa9a4dd6cc4599750. This remains synthetic-cgroup primitive evidence; joined controller endpoint adoption and production O1 composition remain open."
+      ]
+    },
+    {
+      "id": "local-integrated-candidate",
+      "stage": 2,
+      "owner": "integration-validation",
+      "status": "passed",
+      "evidence": "locally-validated",
+      "prerequisites": [],
+      "evidence_paths": [
+        "docs/project-roadmap.md",
+        "scripts/check.sh"
+      ],
+      "limitations": [
+        "CI=true scripts/check.sh passed locally on working-tree source based on HEAD 217cb5a080f1110b0cc81200432993c113a7ccaf after scripts/preflight.sh. The run completed workspace tests/doc-tests, 26 SQLite tests, Clippy, release and musl builds, and build-only guest helpers. Current code file SHA-256 values: capability_control_lifecycle.rs e397fbe5b62172071de52f313819b1f64cd11e58292741aa4f7201f685842713; native_process.rs f9b40294239f707a6eb97fbc8b5c6fa6679bfb5bb6d5b0aa5e9adcc40aa180a0; scripts/check.sh dcb35e34ae88095840bb5645cf8f2c6cef184ab134863bc36a8b08484017a0db. Local evidence is not hosted CI, native-host execution on this exact source, or qualification."
+      ]
+    },
+    {
+      "id": "hosted-windows-evidence",
+      "stage": 2,
+      "owner": "integration-validation",
+      "status": "passed",
+      "evidence": "native-host-tested",
+      "prerequisites": [],
+      "evidence_paths": [
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "Native Windows evidence is scoped to hosted 2C run 49968692472 at 8ef3f9f62d9ecfea5deeab449cf44978468f1f1d, not the current local HEAD or whole-tree integration. The recorded Windows host suite passed its declared scope; wider 2C and qualification remain open."
+      ]
+    },
+    {
+      "id": "ledger-evidence-path-policy",
+      "stage": 2,
+      "owner": "integration-validation",
+      "status": "passed",
+      "evidence": "model-tested",
+      "prerequisites": [],
+      "evidence_paths": [
+        "scripts/check.sh",
+        "scripts/test_ledger_evidence_policy.py",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "Ledger path-policy unit tests pass 5/5 and preflight validates workspace-relative and retained absolute evidence paths. This is validator behavior evidence; hosted runners can only skip absent absolute host-local artifacts, while local checks remain strict."
+      ]
+    },
+    {
+      "id": "windows-workload-capacity",
+      "stage": 2,
+      "owner": "windows-host",
+      "status": "in_progress",
+      "evidence": "locally-validated",
+      "prerequisites": [],
+      "evidence_paths": [
+        "platform/windows-host/src/workload_process.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "Current-source Windows GNU/Wine selectors for pending starts/stops and reopened lost-running records passed 1/1 each. Native Windows evidence is retained on a separate hosted SHA. Broader editions, concurrency/retention and qualification remain open."
+      ]
+    },
+    {
+      "id": "o1-provider-grant-enforcement",
+      "stage": 2,
+      "owner": "ozmad-runtime",
+      "status": "blocked",
+      "evidence": "none",
+      "prerequisites": [],
+      "evidence_paths": [
+        "core/ozmad/src/capability_control_lifecycle.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "A4 provider-grant issuance and enforcement across the controller-to-worker effect boundary is not implemented. Joined O1 development replay still uses synthetic authority; no production effect is enabled."
+      ]
+    },
+    {
+      "id": "o1-restart-readmission",
+      "stage": 2,
+      "owner": "ozmad-runtime",
+      "status": "blocked",
+      "evidence": "joined-development-tested",
+      "prerequisites": [],
+      "evidence_paths": [
+        "core/ozmad/src/capability_control_lifecycle.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "The feature-gated reconnect-owner replay passes exact retry after lost acceptance, and adoption now refreshes and checks time before readmission. However, same-owner reconnect/readmission is not composed into the joined controller endpoint or production runtime loop. No production authority, provider grant or joined P2 lifecycle completion is established."
+      ]
+    },
+    {
+      "id": "o1-reconnect-adoption-fresh-time-2026-12-18",
+      "stage": 2,
+      "owner": "ozmad-runtime",
+      "status": "passed",
+      "evidence": "joined-development-tested",
+      "prerequisites": [
+        "o1-shared-dispatch-runtime-owner-scaffold"
+      ],
+      "evidence_paths": [
+        "core/ozmad/src/capability_control_lifecycle.rs",
+        "core/ozmad/src/native_process.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "On working-tree source based on HEAD 217cb5a080f1110b0cc81200432993c113a7ccaf, reconnect adoption samples fresh wall and boot-relative time immediately before lease readmission, preserves max observation age, rejects unavailable/regressed time, and stores non-regressing Reconcile time. Clock regression unit selector passed 1/1; `cargo test -p ozmad --features qemu-smoke reconnect_listener_retry_after_lost_acceptance_reuses_adopted_owner --lib -- --test-threads=1` passed 1/1. Production owner installation, provider-grant enforcement and joined controller restart/readmission remain open."
+      ]
+    },
+    {
+      "id": "o1-current-head-qemu-p2-replay-2026-12-18",
+      "stage": 2,
+      "owner": "ozmad-runtime",
+      "status": "in_progress",
+      "evidence": "qemu-tested",
+      "prerequisites": [
+        "local-integrated-candidate"
+      ],
+      "evidence_paths": [
+        "docs/evidence/o1-current-head-217cb5a-qemu-p2/boot-report.json",
+        "docs/evidence/o1-current-head-217cb5a-qemu-p2/qemu.log",
+        "scripts/qemu-cgroup-v2-smoke.sh",
+        "core/ozmad/src/capability_p2_cgroup_qemu.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "On working-tree source based on HEAD 217cb5a080f1110b0cc81200432993c113a7ccaf, scripts/qemu-cgroup-v2-smoke.sh --p2 passed under QEMU 8.2.2 with provisional Linux 6.18.1 kernel SHA-256 1dae1dd9ae8a0ede1b31467e7667d69256bc63e007848c4e51a2cf848b1bac8a. Validator accepted report SHA-256 25674a5588fa6bf6c13e5d4cd8890e0e06431e77281a69aadd54f178b8f84fbc and serial log SHA-256 6131fda3679061c35258570ed1b7eb1d7ec14ec7b02f8da89332dc81f5c5f9cf. Evidence is development-only and explicitly reports synthetic authority, A4 grant unwired, production_endpoint=false, restart readmission unsupported and qualification none. An initial attempt used an unreadable root-owned /boot kernel path and stopped before QEMU launch; a readable cached development kernel passed."
       ]
     }
   ]
