@@ -7638,3 +7638,25 @@ publication, merge, tag or approval gate was altered. The committed tree then
 passed `scripts/preflight.sh` at `2414dd79c7959af4d3ef635b7350b3edad9e2aa3`,
 including formatting, pinned digests, selector suites, contract references,
 threat and mesh selectors, resource-observation/lease selectors, and whitespace.
+
+
+### O1 mesh admission clock-domain alignment (2026-12-17)
+
+Local commit `ec76559636d7b0bf3f3e9ee98caca10fceaae228` changes
+`RootPinnedMeshWorkloadPolicy` from a process-relative `Instant` to the shared
+`RuntimeMonotonicClock` abstraction used by runtime admission. If CLOCK_BOOTTIME
+cannot be sampled, policy authorization returns `Unavailable`; it does not
+fall back to a process clock. The new Linux
+`mesh_runtime_policy::tests::policy_clock_remains_in_boot_domain_across_runtime_reopen`
+test verifies that a newly loaded policy continues increasing in the same boot
+domain after a runtime reopen. Source SHA-256:
+`c87baadad0e6e82dbd67c647bbea4699b8fe66c666ee437d75751795b6894675`.
+
+The focused test, `scripts/preflight.sh`, and `CI=true scripts/check.sh` passed
+on the exact code tree. The full check covered workspace tests, 26 SQLite tests,
+Clippy, release and musl builds, and build-only feature-gated guest helpers. No
+hosted run was started. This fixes the process-restart clock mismatch at the
+policy seam; it does not construct the production ResourceLease graph, capacity
+link, observation feed, authenticated owner, or lifecycle backend. The
+production O1 handler remains effect-disabled. Do not synthesize membership,
+capacity, or grants to close those gaps.
