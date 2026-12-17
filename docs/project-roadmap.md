@@ -9352,3 +9352,20 @@ adoption. Logical mode spawns no worker and has no readiness. It therefore does
 not complete the requested restart/readmit/reconcile lifecycle or production
 P2. No controller files were changed; audit outputs were written to `/tmp`
 before being copied here. Pins and approval gates remain unchanged.
+
+### P2 restart-owner composition audit (2026-12-18)
+
+The local test confirms why P2 restart remains open. In
+`capability_control_lifecycle.rs`, `CapabilityWorkerReconnectOwner` privately
+owns its `CapabilityWorkerControl`, `MeshWorkloadService` and current authority
+behind a separate mutex; `CapabilityLifecycleHandler` independently receives
+mutable control/service/backend/launch-registry references. The native
+development endpoint refuses a non-empty state directory, and its worker
+listener currently uses the no-reconnect-owner path. Production main likewise
+does not install a reconnect owner and still supplies `NoLifecycleEffects` for
+O1 mutations. Restart support must route lifecycle commands and reconnect
+adoption through one serialized owner of the same dispatch writer, lease
+service, native backend, launch registry and receipts. Opening a second
+`CapabilityWorkerControl` for the same journal would violate that owner model.
+This is a design constraint for the next O1/P2 implementation slice; no
+restart capability or production effect is claimed here.
