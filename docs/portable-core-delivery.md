@@ -90,8 +90,9 @@ and global entry-row limits independently with test limits 3/5 and change-feed
 limits 8/8. Core LocalItemStore, Core SQLite, and Windows SQLite compare full
 revision, head, receipt, payload, entry, and feed state at both denials and
 after reopen. Local conformance passed 46 checks with one native-Windows-only
-group skipped; native Windows confirmation for this row-capacity selector is
-pending. Keep the full 2C matrix and durability gates open.
+group skipped. Native Windows confirmation for this row-capacity selector was
+later recorded in the bounded provider evidence below; the broader 2C matrix
+and durability gates remain open.
 
 The native SCM file-entry authorization case now also changes the content
 revision of an already mapped item through the signed pipe route. It captures
