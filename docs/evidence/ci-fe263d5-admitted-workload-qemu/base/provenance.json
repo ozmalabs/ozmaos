@@ -1,0 +1,728 @@
+{
+  "classification": "development-only",
+  "inputs": {
+    "busybox": {
+      "path": "/tmp/opencode/ozmaos-initramfs/bin/busybox",
+      "sha256": "dbac288c29ba568459550a2da9e7ae0ded6b1fc728ee9fad3044c44e62d6ac14",
+      "size_bytes": 2124608
+    },
+    "kernel": {
+      "classification": "provisional-development-input",
+      "path": "/tmp/opencode/linux-image-extract/boot/vmlinuz-6.18.1-061801-generic",
+      "sha256": "1dae1dd9ae8a0ede1b31467e7667d69256bc63e007848c4e51a2cf848b1bac8a",
+      "size_bytes": 17232064
+    },
+    "ozmad": {
+      "path": "/applications/data/projects/ozmadev/ozmaos/target/x86_64-unknown-linux-musl/release/ozmad",
+      "sha256": "5ef44c280d2d06cc6ad790dfe78946416498dd0b9920e789bcfefebee3826e1d",
+      "size_bytes": 12582128
+    }
+  },
+  "manifest_version": 1,
+  "outputs": {
+    "initramfs.cpio": {
+      "sha256": "5d8b1d9036ce27ef795457ebdfb19531a5b31d0c69ae5a589399481d1d13cb57",
+      "size_bytes": 14709760
+    },
+    "initramfs.cpio.gz": {
+      "sha256": "bff73436c661457b8402dba71792cdd8c9a6bdef0291c3d5beaf04e8efd14a31",
+      "size_bytes": 5566776
+    }
+  },
+  "qualification": "none",
+  "source": {
+    "files": [
+      {
+        "path": "Cargo.lock",
+        "sha256": "19c22ed6a2dfc112ba5bff9f55c138a0bc679c2005b0b0fbcbc5b4a6894712b6"
+      },
+      {
+        "path": "Cargo.toml",
+        "sha256": "1035c90eed2a356242f12c421450a2ec09066a88e455ca0e1805cdb5ab18c5c4"
+      },
+      {
+        "path": "core/ozmad/Cargo.toml",
+        "sha256": "f86e10b9573328e5a21209d5e73439bbbc267b6eedbe38fc241f4404b9eb12f3"
+      },
+      {
+        "path": "core/ozmad/profiles/qemu-dev-capabilities.json",
+        "sha256": "a200fe88e21f5226144e5d94ede0c826217d1acacdbd930bb4d958e9cc703871"
+      },
+      {
+        "path": "core/ozmad/profiles/qemu-dev.json",
+        "sha256": "d84e10196fc05fb619c46af6bfd0b83ccb48603e3b0c6db799fb6deee8105769"
+      },
+      {
+        "path": "core/ozmad/src/admission.rs",
+        "sha256": "3fe96f77eb105805f1854af23edc6561442289d29d4c20cacc626a0127bad374"
+      },
+      {
+        "path": "core/ozmad/src/admitted_workload.rs",
+        "sha256": "82afeda6f6424197a1e0d053fb8eb7b02f0a21a9341a482d2b3d3eade7e861f6"
+      },
+      {
+        "path": "core/ozmad/src/admitted_workload_service.rs",
+        "sha256": "607317c98a9fd92766f84c7c86e6f8afd2c28ff30bd90774646251b44a69a246"
+      },
+      {
+        "path": "core/ozmad/src/app_session.rs",
+        "sha256": "72fb676d02943f224ee3b296bca0fe4453705a9b00593a4395eb326e412494a8"
+      },
+      {
+        "path": "core/ozmad/src/bin/cgroup-v2-qemu-smoke.rs",
+        "sha256": "c060ac40fb131e64da0cf0e62365e8ad7605197deb5c7def8dedd944e5a9a21c"
+      },
+      {
+        "path": "core/ozmad/src/bin/o1-p2-dev-endpoint.rs",
+        "sha256": "fa4786dc2be27f892c50ed955c0fb12a87f1467d9704f7430053345722430250"
+      },
+      {
+        "path": "core/ozmad/src/bin/private-settings-qemu-smoke.rs",
+        "sha256": "111a0ea3f66f555a5f3095813c242099e8e83c9056e05659afe3b5840e9ed378"
+      },
+      {
+        "path": "core/ozmad/src/bin/qemu-0d-0e-2b-guest-e2e.rs",
+        "sha256": "b827c73b9ff5d14124db607c12ab27c19f89515756c918b6b17a6f24568fabeb"
+      },
+      {
+        "path": "core/ozmad/src/bin/qemu-2b-runtime-status-e2e.rs",
+        "sha256": "8be429b3d5d44ec11ac1cfb28bcd090ceea5ae8a1a2d1b1e4acba6ea20431a57"
+      },
+      {
+        "path": "core/ozmad/src/bin/qemu-3b-joined-settings-e2e.rs",
+        "sha256": "55f08ce11641aa6229e7f4027720f594cbba194d533a4204e8d5005a7f22c83e"
+      },
+      {
+        "path": "core/ozmad/src/bin/qemu-generation-management-e2e.rs",
+        "sha256": "9431333b24438ac15e65113f09b14d5e8ea49fc09dd66768d3ff32b95228fb2f"
+      },
+      {
+        "path": "core/ozmad/src/bin/qemu-guest-manager-smoke.rs",
+        "sha256": "06ecec28065dc761089f0e44c3d45e542fd32a841dd61d01df5a856f48f7b1ba"
+      },
+      {
+        "path": "core/ozmad/src/bin/qemu-runtime-admitted-workload-e2e.rs",
+        "sha256": "44732024a8aa9ab9ca50d0b5446a509d5c3b708085bada000bc7801ca02f0caa"
+      },
+      {
+        "path": "core/ozmad/src/bin/qemu-runtime-app-broker-e2e.rs",
+        "sha256": "9ef06f5ae1b850af53b8dfb5eb2da3845a6891c14045f29147833aa586ad92dd"
+      },
+      {
+        "path": "core/ozmad/src/bin/qemu-supervisor-vm-workload-smoke.rs",
+        "sha256": "00280e2ce5d7e458fe506891539c5d5d923e23227402a6f33aeb611a05c4937e"
+      },
+      {
+        "path": "core/ozmad/src/bin/sign-core-generation.rs",
+        "sha256": "9f48657da5ddfa8723710a2d945e1202e2aaeb8b287c44026941dcb524f6733c"
+      },
+      {
+        "path": "core/ozmad/src/bin/sign-portable-app.rs",
+        "sha256": "d02d835edb5ef9301c9ed40a84a3dced39efa7ad3c7f3c0d3d557e004cd730d4"
+      },
+      {
+        "path": "core/ozmad/src/bin/update-selector-qemu-smoke.rs",
+        "sha256": "e1d55f24529634679fa165b422acfbccfbf759b931e8d486d8a79016778ac536"
+      },
+      {
+        "path": "core/ozmad/src/boot_integrity.rs",
+        "sha256": "a864002ad343a075b30c7d1ca35b47218f0d850f109306161e565b93643106c1"
+      },
+      {
+        "path": "core/ozmad/src/boot_integrity_claim.rs",
+        "sha256": "d4646297395e958c004bd5b2dd559cbddd83385c656abaf55d5d77d5cd7f7c5e"
+      },
+      {
+        "path": "core/ozmad/src/broker.rs",
+        "sha256": "a429a809a4fb3b88e73b25998e8e38cd0a4976673d545f7b96226dcf5a74a67b"
+      },
+      {
+        "path": "core/ozmad/src/broker_health.rs",
+        "sha256": "4d16c4dad42c00de745f988bf6e8c7968a96389896b16d7022a3f93dbfcf539d"
+      },
+      {
+        "path": "core/ozmad/src/broker_listener.rs",
+        "sha256": "1d2dd4d854e8b32718d4d5d59b2de0c0abc28b0b66332d544a8b5d13a5b410af"
+      },
+      {
+        "path": "core/ozmad/src/broker_runtime.rs",
+        "sha256": "a086aaec41769862786a194550afe5f26684246a70ff2a66586e921a5a2d3ca9"
+      },
+      {
+        "path": "core/ozmad/src/broker_services.rs",
+        "sha256": "35ab2ef0109608b1219c35e3a51deea72f7407350d9db968660ce1fbd557d848"
+      },
+      {
+        "path": "core/ozmad/src/broker_settings.rs",
+        "sha256": "309482427a20c20a475d511fa3e4ba3916bb8360f9170c29f2bc8d2622fff8c5"
+      },
+      {
+        "path": "core/ozmad/src/capability_control_authority.rs",
+        "sha256": "776f61b368ae6d180ea706efde516c225fd345a34482f016c7e07cfc63b3674a"
+      },
+      {
+        "path": "core/ozmad/src/capability_control_lifecycle.rs",
+        "sha256": "e397fbe5b62172071de52f313819b1f64cd11e58292741aa4f7201f685842713"
+      },
+      {
+        "path": "core/ozmad/src/capability_control_observe.rs",
+        "sha256": "7717c44cde5da8d230c035248e00a2829da0af82a99a7993c26470188c021959"
+      },
+      {
+        "path": "core/ozmad/src/capability_control_protocol.rs",
+        "sha256": "c9c4025c43303deca4cd1fc564bf5c1ad0a5f4a8cc9dc212da15f8cd9cb0bfef"
+      },
+      {
+        "path": "core/ozmad/src/capability_control_receipts.rs",
+        "sha256": "c47a010cfa35a9e20e0401bf66d74e92528e40fad4cfbcb2ab8b3af10fac15e8"
+      },
+      {
+        "path": "core/ozmad/src/capability_dispatch.rs",
+        "sha256": "b384d6f2ef5b0e732884a6ea48022aea0af96fb6be68b05826145bad526c2b8b"
+      },
+      {
+        "path": "core/ozmad/src/capability_launch.rs",
+        "sha256": "55ab4fe40557c23801347c39f3890163e93b4037cb8c4a6a82899535e75c42be"
+      },
+      {
+        "path": "core/ozmad/src/capability_lease_delivery.rs",
+        "sha256": "916375a0f657ddbcfb9c35e00a48cdfcc83718a29cdbc4e0b5f4ed3df265045a"
+      },
+      {
+        "path": "core/ozmad/src/capability_lease_handoff.rs",
+        "sha256": "a40d3aa7d5b099186e827aa8ad11e8281357cffc709352793faba5333730eaba"
+      },
+      {
+        "path": "core/ozmad/src/capability_p2_cgroup_qemu.rs",
+        "sha256": "95225aa9cb04a5bf8f8dc44240f02df65323a19d683b30b0bb59dda3ed11f473"
+      },
+      {
+        "path": "core/ozmad/src/capability_p2_cgroup_qemu/dev_endpoint.rs",
+        "sha256": "0ce519324bdbb18f9accd7e8fc0aa9159c04fe810bb3fc58ff46089532c2dace"
+      },
+      {
+        "path": "core/ozmad/src/capability_worker_channel.rs",
+        "sha256": "242bb9d0ad0f41931a786da69ae41f4a961f0e528c9d04c7a6f2b3fa0f336d86"
+      },
+      {
+        "path": "core/ozmad/src/capability_worker_control.rs",
+        "sha256": "a152f0aa59f4ce5f207e144ac1aba9719b3b1958565aea55e518cc6922a065e8"
+      },
+      {
+        "path": "core/ozmad/src/cgroup_v2.rs",
+        "sha256": "01d26d19eba3cb132ae2f8126b933b97366e2120c8112d2d74b312060e36c8f9"
+      },
+      {
+        "path": "core/ozmad/src/controller_peer_policy.rs",
+        "sha256": "e6066b3befe62fb54f5ab9d14b8b3b511e13563480b307feec88fe2cc1ab1d47"
+      },
+      {
+        "path": "core/ozmad/src/development_selector.rs",
+        "sha256": "b68825e91d8b1ec91ce2dab7d0aaa14aea339b04bede7846bc1ef4dd16e6205d"
+      },
+      {
+        "path": "core/ozmad/src/document_docx.rs",
+        "sha256": "cd626e4eee5c5336ef5b75416ca8c84537c1d18f673959fd2cbc5447894e5d8d"
+      },
+      {
+        "path": "core/ozmad/src/document_html.rs",
+        "sha256": "4ea1eb9d3319f1ecf920e197a43d0af0b770eb11468a983eb680f83f6b4ba38a"
+      },
+      {
+        "path": "core/ozmad/src/document_import.rs",
+        "sha256": "19bbdd68c6f869dc51628c5fa3027f6b1548a64e569f7c11437e3fbc5bc04836"
+      },
+      {
+        "path": "core/ozmad/src/document_ir.rs",
+        "sha256": "e882f8eba0d5b5a9496616c625f9c2b093234c440435e885050d6bfe7c2199cc"
+      },
+      {
+        "path": "core/ozmad/src/document_loss.rs",
+        "sha256": "29828103917ad9b74c53593d0d9e23727620ddbafe4f86a416ddab260b37efe7"
+      },
+      {
+        "path": "core/ozmad/src/document_markdown.rs",
+        "sha256": "07ee03394932e4cbcee08bc1268f6ee875f82e47b8b69d2c721164e8a5c5896b"
+      },
+      {
+        "path": "core/ozmad/src/document_odt.rs",
+        "sha256": "acf6cc926495e3cb74df758441a8ba47d23d3dbfc1d1ae368b2fd0a63f29b814"
+      },
+      {
+        "path": "core/ozmad/src/document_outline.rs",
+        "sha256": "237ccc3172644208482f210edeca2154ca3342a3d453cd59fe31db7b457b1f58"
+      },
+      {
+        "path": "core/ozmad/src/enrollment.rs",
+        "sha256": "ceea8679a1de7aef97f02fe6fe2209c4e6f1ec3335985b56d70bc8b04e3d211a"
+      },
+      {
+        "path": "core/ozmad/src/enrollment_authority.rs",
+        "sha256": "94fc0aae124091bbb0e1331890cf8a8a3fe13f97e2ca2bc3ea8dcc719710fe96"
+      },
+      {
+        "path": "core/ozmad/src/enrollment_journal.rs",
+        "sha256": "4d9c2755e07dc63b1b4dc766dfd11372a5391c1a4ad8d5289b0b2052fcd4af38"
+      },
+      {
+        "path": "core/ozmad/src/enrollment_revocation.rs",
+        "sha256": "9fbb88e3a2bc84f586445cbfb674a150bb2634357fea9554acca2085db485138"
+      },
+      {
+        "path": "core/ozmad/src/enrollment_revocation_anchor.rs",
+        "sha256": "4619aa84c4e85e05aa81231b33f8bcef1527c3f0c1086e92c040753290655122"
+      },
+      {
+        "path": "core/ozmad/src/enrollment_revocation_journal.rs",
+        "sha256": "522fa994a2512fec86771df7afe6d6c8d6f9b108ffe1d0272b3aac8a64a2dded"
+      },
+      {
+        "path": "core/ozmad/src/enrollment_runtime.rs",
+        "sha256": "e283459c4bde27c6988111a93a5b9ea056111829c87ba9e2ba978a86250af78e"
+      },
+      {
+        "path": "core/ozmad/src/forced_kernel_status_broker.rs",
+        "sha256": "23a378ffb3fe32d9e6fc339031aa55ab75a7f7b2a83bb51184ea9838373eadbf"
+      },
+      {
+        "path": "core/ozmad/src/generation.rs",
+        "sha256": "616dc52eadc47e23ee107ce325e19f4df87cac601f5324d1f389cf39d0cb50ba"
+      },
+      {
+        "path": "core/ozmad/src/generation_management.rs",
+        "sha256": "663f6bca54e0b641818804955c4f047bd65b08607efc57591c615eaaa0cdda01"
+      },
+      {
+        "path": "core/ozmad/src/generation_trust_policy.rs",
+        "sha256": "11744049232f5b6888a8c92d446f86c63438de3c90747a942fbb7f75815c6180"
+      },
+      {
+        "path": "core/ozmad/src/git_loose_object.rs",
+        "sha256": "8ee6735b0ca9c506cf81b55cac1b02d631d20853d12f77b460a8a9691d9b0b4a"
+      },
+      {
+        "path": "core/ozmad/src/git_pack.rs",
+        "sha256": "a15c93958c2f6cee040ce3e69ffb4881b13c6b2677a78af6ffaf94998c14ba11"
+      },
+      {
+        "path": "core/ozmad/src/git_repository.rs",
+        "sha256": "15657aaf3c2a61eaf54cf32a22c1a36bf3edf11d2753b3e83dc9935f78dbb3f0"
+      },
+      {
+        "path": "core/ozmad/src/kernel_quic_lease.rs",
+        "sha256": "c83d6cf89a8ce1f8eef75bdc272fed05836c119729afbed5a1c7ad2fb0f21dc0"
+      },
+      {
+        "path": "core/ozmad/src/kernel_quic_status_source.rs",
+        "sha256": "421a4c2e8fbf977bb35d47ff83524a6acb3937e2a54520ccf267413ac86646d2"
+      },
+      {
+        "path": "core/ozmad/src/lib.rs",
+        "sha256": "215caf94ede187ed923acfbed1dc8a70582f00f03826a4882cca3f3c058d3083"
+      },
+      {
+        "path": "core/ozmad/src/linux_resource_observer.rs",
+        "sha256": "528dd94aca4f1832d8275e8f07fb22e55e74d64057fdf25c965cf1a5ac1df782"
+      },
+      {
+        "path": "core/ozmad/src/linux_storage_discovery.rs",
+        "sha256": "61670ed249a4067b2f6cc04a038a1d9377ed111e323c5ca478cce2483c861c01"
+      },
+      {
+        "path": "core/ozmad/src/local_lease_coordinator.rs",
+        "sha256": "5ccdaab22923015b16bec7a37eddba5c02524e375a918d098c0d200e0752cb60"
+      },
+      {
+        "path": "core/ozmad/src/local_volume_fence.rs",
+        "sha256": "94d9f8de9d883b733c00cfc94a94d7b80c0f97a55612d4c513d634106eaaf72e"
+      },
+      {
+        "path": "core/ozmad/src/main.rs",
+        "sha256": "d81995d2bddbe9204b60fb865b3e9cbee9501b3941f30be8b0a7130e278df289"
+      },
+      {
+        "path": "core/ozmad/src/manifest_policy.rs",
+        "sha256": "a04a33ccf032e23e4e9306bc2432615c761868b47b65843277b9da99e54b798b"
+      },
+      {
+        "path": "core/ozmad/src/mapping_bootstrap_broker.rs",
+        "sha256": "00142000b5f6b5cd774d86b1dd564622c00f947520839947053cb23811554b36"
+      },
+      {
+        "path": "core/ozmad/src/mapping_tls_carrier_tests.rs",
+        "sha256": "b7e52d24aaf20d34fcc3d9b6f083ffb43e086868d165bd47d9ba9ffe7d9a8354"
+      },
+      {
+        "path": "core/ozmad/src/media_ir.rs",
+        "sha256": "4316677df09198c4a9c758adb54a2c8449d2760682da611d235be8d9080ba2c1"
+      },
+      {
+        "path": "core/ozmad/src/membership_credential.rs",
+        "sha256": "ac5a682a47c4b3b6861c2d46286d8a10af90d8a009f66042b006c13846794597"
+      },
+      {
+        "path": "core/ozmad/src/membership_lease_authorizer.rs",
+        "sha256": "7895cba5e0dde9b9cdc9cb602caf2d4daa4d6e302a598d6f194acc1a5fabd2a5"
+      },
+      {
+        "path": "core/ozmad/src/mesh_authority_simulator.rs",
+        "sha256": "733ab28e308dc56c00850c43f56d8da1be12d3fbadd20d337d8548264fedaedd"
+      },
+      {
+        "path": "core/ozmad/src/mesh_enrollment_membership.rs",
+        "sha256": "be139002ccd2ec01a7cd0f0bb3640fd71794ed6b15a207d8807b8e195414ca40"
+      },
+      {
+        "path": "core/ozmad/src/mesh_enrollment_protocol.rs",
+        "sha256": "fad154505c755ba1199bd56c4c5cbff04a75f93e44f202de1e50239eb1e38185"
+      },
+      {
+        "path": "core/ozmad/src/mesh_federated_dispatch.rs",
+        "sha256": "79dd78d1f990450ac52bdb0b3b2f8e3ff28a5a3588ebbe5607071249b72eb7d8"
+      },
+      {
+        "path": "core/ozmad/src/mesh_local_admission.rs",
+        "sha256": "a76b10243cc78c9f1d2d78f50a78685af3906793edaae13b17e43f4bfcbd66bb"
+      },
+      {
+        "path": "core/ozmad/src/mesh_runtime_policy.rs",
+        "sha256": "7922db104e1f1d7b0f32df9a09355115fc364d8021f0ceade3a5a8b81aa5189c"
+      },
+      {
+        "path": "core/ozmad/src/mesh_workload_broker.rs",
+        "sha256": "255547c7ae6e13f0338bfa6ec721d77c6d896b0b9efa01d505a1e316cfee4898"
+      },
+      {
+        "path": "core/ozmad/src/model/ab_update_model.rs",
+        "sha256": "44488c492a934088505d28e9508261690ef9da17ea62f3699d23cfac1fc296ee"
+      },
+      {
+        "path": "core/ozmad/src/model/exclusive_volume_model.rs",
+        "sha256": "2fa6dc273f0fed77015cf99a825a88a793e09ddb1f83a5b44d4f7add3e7073ac"
+      },
+      {
+        "path": "core/ozmad/src/model/forced_kernel_status.rs",
+        "sha256": "abbf1e01640c8b890ce8a8005f4af89e1b95a0ef337711b4140e0ab1ade74e5a"
+      },
+      {
+        "path": "core/ozmad/src/model/git_graph.rs",
+        "sha256": "f9db0d3fef3972a7a620565efcf1894636360d5daae650413ea469f3cdf0f5bf"
+      },
+      {
+        "path": "core/ozmad/src/model/mapping_bootstrap.rs",
+        "sha256": "d3f66f2f81c8bacca5687893f0c1697536a874a25b2fe41220979aff4d3f9c77"
+      },
+      {
+        "path": "core/ozmad/src/model/placement_model.rs",
+        "sha256": "cc8bd305175ad6b126deb0c047346ac34cfee270fe64c0b3a42f1ddf9e9e9a85"
+      },
+      {
+        "path": "core/ozmad/src/model/resource_graph_lease.rs",
+        "sha256": "c33c0b97f064044cadfd72c0d7519b9e6d1b919e694fcdce4e3f608e8b1bb842"
+      },
+      {
+        "path": "core/ozmad/src/model/status_authorization_model.rs",
+        "sha256": "76dd3b102b5395b5d8ce125e76fc90a721552124803c630cfd96ab86ce745584"
+      },
+      {
+        "path": "core/ozmad/src/model/status_wire_model.rs",
+        "sha256": "f5c05c16b787eaa1c8846097cb6b630a13012bb70142e89eb7bd3c8fe4a3a5ca"
+      },
+      {
+        "path": "core/ozmad/src/model/transition_model.rs",
+        "sha256": "14992bcba642187513b627e98b996c9000246ad2baede665a9eb7ba5583b75a3"
+      },
+      {
+        "path": "core/ozmad/src/model/trial_rollback_model.rs",
+        "sha256": "56608238ccb249206b8071ae64261e4264638115834d55d3131af594828b951e"
+      },
+      {
+        "path": "core/ozmad/src/native_editor_open.rs",
+        "sha256": "8e320a496389ba23317255fa6489bb22ddb14345b3a4650d46581bb5aceb4422"
+      },
+      {
+        "path": "core/ozmad/src/native_process.rs",
+        "sha256": "f9b40294239f707a6eb97fbc8b5c6fa6679bfb5bb6d5b0aa5e9adcc40aa180a0"
+      },
+      {
+        "path": "core/ozmad/src/node_identity.rs",
+        "sha256": "85adc167506bd1a41f8e6a599ed53ba00ff0b5fe62738480c116b5dfcd5e2861"
+      },
+      {
+        "path": "core/ozmad/src/o1_capacity_link.rs",
+        "sha256": "92686467fc3b9af12944be92993274050cdebdc9732f98429b1d0de1af1304a3"
+      },
+      {
+        "path": "core/ozmad/src/o1_control_grants.rs",
+        "sha256": "913a283cc0241d2e7ca1de90795d7d740f07003785085b15c23aa1bd0012e501"
+      },
+      {
+        "path": "core/ozmad/src/o1_grant_issue_protocol.rs",
+        "sha256": "fc3ab74524a5737dfb33c3893ece156c119bc2b8341791b97f6fe156cbb5492a"
+      },
+      {
+        "path": "core/ozmad/src/o1_revocation_update.rs",
+        "sha256": "779da37912bed0e890dcbce305f98dac73e7cb33d6e20ef5b6e5c19fab98f894"
+      },
+      {
+        "path": "core/ozmad/src/o1_runtime_authority.rs",
+        "sha256": "b79372e2863e2fd114461be42c0cd2ca548dacb33ef745371b648e7781da67ae"
+      },
+      {
+        "path": "core/ozmad/src/o1_token_keyring.rs",
+        "sha256": "ec934fd806c91ba9d2b351e3c92528379289b78914887da83409c663f9f5f398"
+      },
+      {
+        "path": "core/ozmad/src/ozma_log.rs",
+        "sha256": "7cbc381848162edefda10c56391c5918bb3b3dc1f17959546f085f2c54d29a41"
+      },
+      {
+        "path": "core/ozmad/src/ozmafs.rs",
+        "sha256": "b168b91d1fdd1157c2e4edccc06bdc0b71bee968db554c33c01fc0560c6a15ca"
+      },
+      {
+        "path": "core/ozmad/src/ozmafs_checkpoint_target.rs",
+        "sha256": "4561bf63d58f36296c11d90f41122ad273145129f90fa34bd8c61e758cf537b3"
+      },
+      {
+        "path": "core/ozmad/src/ozmafs_collaboration.rs",
+        "sha256": "79c883bb9935709460eadee5fcaef0d7ae4f19ede4346d9dba41ccb4f6e73e82"
+      },
+      {
+        "path": "core/ozmad/src/ozmafs_http.rs",
+        "sha256": "d8b6bf3659e8efe42fab21ed20ae350474b227017841c7952082d688aad4d702"
+      },
+      {
+        "path": "core/ozmad/src/ozmafs_index.rs",
+        "sha256": "db67aec9c7be0db601c68a2cbdd5695f6d0a1d797aa7c575c58a71e44f591ee4"
+      },
+      {
+        "path": "core/ozmad/src/ozmafs_remote_origin.rs",
+        "sha256": "5a34405b5b23f38cf26d6f87d3491f9a6e1892282efe8a5a1744d4e7d9c37860"
+      },
+      {
+        "path": "core/ozmad/src/ozmafs_residency.rs",
+        "sha256": "fd0262bf161b467e00fb58197fb75dc54a150aa36a1745c270f4405b07a1825d"
+      },
+      {
+        "path": "core/ozmad/src/platform_update_authority.rs",
+        "sha256": "cb6644cc29ee80bd4b95ba1ca89d287c2b2fc55e582b4f0137dd8af0565a9778"
+      },
+      {
+        "path": "core/ozmad/src/portable_app.rs",
+        "sha256": "532ff9c0d54b5640ba9251f2dd556b83aacd9c4605eb87ed05cd3c0aaf7bb0ad"
+      },
+      {
+        "path": "core/ozmad/src/pqc_tls.rs",
+        "sha256": "eb3af5aac3ae31bd56014623316b92eebedecb4b3031f0379933c07f223ae368"
+      },
+      {
+        "path": "core/ozmad/src/private_settings.rs",
+        "sha256": "fca4a1f832c3893eb2d7a4cc1e917cefb4cdba7defcbc23fa94bf520279b6d23"
+      },
+      {
+        "path": "core/ozmad/src/provider_effect_gate.rs",
+        "sha256": "9397c94dc7cc3fb61c047115456962f4c17ada82b396d7589262a40afd21d89f"
+      },
+      {
+        "path": "core/ozmad/src/provider_grant.rs",
+        "sha256": "b2a7362ba558377ac6f864ff1361f8bfb45a32b04f39c644ddf16c37ecce1033"
+      },
+      {
+        "path": "core/ozmad/src/qemu_guest_manager.rs",
+        "sha256": "9c17f0420bd6e7cb2e17ba5b53250f5491640dadb9f0c257c937b441291a6e4d"
+      },
+      {
+        "path": "core/ozmad/src/qemu_update_transaction.rs",
+        "sha256": "bb50f44cb1261755522e5de9a4e42ae44cc91f5c5842d940b7b5edb440026fbd"
+      },
+      {
+        "path": "core/ozmad/src/qemu_workload_backend.rs",
+        "sha256": "8e612c3012562cfe077768e45c9aa7818349fc58c67a99a94d82b117b78fea45"
+      },
+      {
+        "path": "core/ozmad/src/relationship_continuity.rs",
+        "sha256": "9495d46e0a08ec20c3f39bc538276690d674eadc7f697b71dd9bbe973615eea3"
+      },
+      {
+        "path": "core/ozmad/src/resource_observation.rs",
+        "sha256": "aa4fdb61cc895063adbe79fd4a7403756776b7adb2cd8e0dadcf07a3b1a0182f"
+      },
+      {
+        "path": "core/ozmad/src/runtime_app_host.rs",
+        "sha256": "140c7b63beb64c2b26b2de657a956c39a49651dffe57006588e9fb94f91310d7"
+      },
+      {
+        "path": "core/ozmad/src/sdk_discovery_admission.rs",
+        "sha256": "de89aa9546298a10c62d110dea5b66be29c392b4ec081b2ed1dcf34c80b779d5"
+      },
+      {
+        "path": "core/ozmad/src/seed.rs",
+        "sha256": "cbfa9238b950c9b3121066d2afc3f64a64c7eb7c2f87c0e6c5e2d14731a2e487"
+      },
+      {
+        "path": "core/ozmad/src/slot_stager.rs",
+        "sha256": "a66c6e2f9860b3f36f14d1006dc2aa84f7d3b2c4a15d2a06c874744373db3460"
+      },
+      {
+        "path": "core/ozmad/src/sqlite_item_store.rs",
+        "sha256": "7ef97fa3df9a591d16783f86cfd0f4a1e37f87e498aa1aefc01100518c53108d"
+      },
+      {
+        "path": "core/ozmad/src/status_broker.rs",
+        "sha256": "60e2ca34eee483e4ece049adab2d1de8fee669c4c9ff7f901b15db0106aa31e0"
+      },
+      {
+        "path": "core/ozmad/src/status_profile.rs",
+        "sha256": "c9d29447b7070fad26af0bcee945a1755c652ca62fd3fd2c13d50cde74b3c87d"
+      },
+      {
+        "path": "core/ozmad/src/storage_io_rates.rs",
+        "sha256": "896a146d6f53e65342b93beedb5345c5a73c0325a48b0648e16ec21bdfd24093"
+      },
+      {
+        "path": "core/ozmad/src/storage_reachability.rs",
+        "sha256": "86e872093fab36e1950cc47c1dfd4a43184c003df21463c372e2a4b1b289810a"
+      },
+      {
+        "path": "core/ozmad/src/tpm_nv_boot_authority.rs",
+        "sha256": "15a6cc4963939da69b67affb31efedd4cd795f34e3b2b5c05d378b50c1b2bf26"
+      },
+      {
+        "path": "core/ozmad/src/trusted_launcher.rs",
+        "sha256": "27c42bc4c3c76a0465c34f59487edc7df61159cc7f1e50d2e5529b52f1b7825d"
+      },
+      {
+        "path": "core/ozmad/src/unlock_model.rs",
+        "sha256": "8b274602f8096b7d2e1a975571a7765cf3fcec77fe431e14c0bd8727d8299a88"
+      },
+      {
+        "path": "core/ozmad/src/update_transaction.rs",
+        "sha256": "e32884220c545cd04dd7a0f550620f154f79f46c8eae295c065a4bafa3d7c43c"
+      },
+      {
+        "path": "core/ozmad/src/workload.rs",
+        "sha256": "820f4b3e59ac008caaeeae71034bc1c8588c81b0c13a1fd3a9dae3d5c51c1799"
+      },
+      {
+        "path": "core/ozmad/src/workload_service.rs",
+        "sha256": "24c245c60b2507fadd9ed38ab11d8fd4ed2b04b783564dd7428f6ab5d471c1d6"
+      },
+      {
+        "path": "core/ozmad/src/workspace_graph.rs",
+        "sha256": "e2bc3ef739005b3dcc527c82348b2deb0b64b266ec97e96c7a7d9e1eb8d81668"
+      },
+      {
+        "path": "scripts/build-qemu-dev-initramfs.sh",
+        "sha256": "3ef7fe55894187b77fcba1338b94c697119570f2baf39ab55573192594e97d8a"
+      },
+      {
+        "path": "scripts/qemu-dev-initramfs-smoke.sh",
+        "sha256": "ca2f3491e14448543cfc9f73e49b3bdda831e311b5e2a5f14d99f5862a03c031"
+      },
+      {
+        "path": "scripts/render-dev-image-sbom.py",
+        "sha256": "1d85508363785dfe678bc1ebf546787bf2ae2d244a77237485e8c31d00b671ec"
+      },
+      {
+        "path": "scripts/validate-dev-elf-architecture.py",
+        "sha256": "9f7dc38e471cc8b63bb4e9521fc5bf4a73753fb6cbfa72154ff67fcca34af003"
+      }
+    ],
+    "git_revision": "fe263d5bbe7e81e27c7d0eb297ab11de2d64d694",
+    "tree_sha256": "c27666cc16d3f8361e6593d3f6ecca5520a18468e883478efb7fc7af972fcac1",
+    "worktree_dirty": true
+  },
+  "tools": {
+    "bash": {
+      "path": "/usr/bin/bash",
+      "sha256": "bc5945feb8bd26203ebfafea5ce1878bb2e32cb8fb50ab7ae395cfb1e1aaaef1",
+      "version": "GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)"
+    },
+    "cat": {
+      "path": "/usr/bin/cat",
+      "sha256": "0d5c6788b9e87eb2f6672ae7dd1fb1fc9e4d13b930d988f28e4c040ff5b79c19",
+      "version": "cat (GNU coreutils) 9.4"
+    },
+    "chmod": {
+      "path": "/usr/bin/chmod",
+      "sha256": "636dc2e0792244a537121ec10b6e140797cb8d27d231f5c1d025148d1b0c6fc8",
+      "version": "chmod (GNU coreutils) 9.4"
+    },
+    "cpio": {
+      "path": "/usr/bin/cpio",
+      "sha256": "d342b752fcab2d8d6af40a548bcd6ba096ab34c52c53b608618f55950734ffe5",
+      "version": "cpio (GNU cpio) 2.15"
+    },
+    "find": {
+      "path": "/usr/bin/find",
+      "sha256": "ac1ea1c5391de921aca1572f1bf25d03707beb3887b27c16a5b4948fd553941b",
+      "version": "find (GNU findutils) 4.9.0"
+    },
+    "grep": {
+      "path": "/usr/bin/grep",
+      "sha256": "20a35a4c18f2fe9e6305c1cbf866b9c0fcc3f957132ae66028c99ec353bb0a80",
+      "version": "grep (GNU grep) 3.11"
+    },
+    "gzip": {
+      "path": "/usr/bin/gzip",
+      "sha256": "afea077ce127d4fa9ad410d3066ba2b54dea19c0b44f04adf56c72d5f7b7a9bb",
+      "version": "gzip 1.12"
+    },
+    "head": {
+      "path": "/usr/bin/head",
+      "sha256": "2f990e7472d0c4dc6826c4afd827c61288d8a7f5e12debe8b116a99eeab7b83e",
+      "version": "head (GNU coreutils) 9.4"
+    },
+    "install": {
+      "path": "/usr/bin/install",
+      "sha256": "14e9088c53f771fea828d81866a22c7817177504d1f993a1f5ed2f70373ebe17",
+      "version": "install (GNU coreutils) 9.4"
+    },
+    "ln": {
+      "path": "/usr/bin/ln",
+      "sha256": "059a363e62adcc10e14e55b5c82df6945509303eb32370b02c461311329ad261",
+      "version": "ln (GNU coreutils) 9.4"
+    },
+    "mkdir": {
+      "path": "/usr/bin/mkdir",
+      "sha256": "430c3f949d7d328cd835722f5bbddeac0956fbdfbbb6a197e0abb1def3ed27e2",
+      "version": "mkdir (GNU coreutils) 9.4"
+    },
+    "mktemp": {
+      "path": "/usr/bin/mktemp",
+      "sha256": "7e4b5260cd8eebb68c28c66dd279394aee9139ff6e3b7023d21c875821bc3110",
+      "version": "mktemp (GNU coreutils) 9.4"
+    },
+    "python": {
+      "path": "/usr/bin/python3.12",
+      "sha256": "6aadb2fdb67d93edade833a074619e6be6b060d25ef47b0cebb6f0aa952bd410",
+      "version": "3.12.3"
+    },
+    "readelf": {
+      "path": "/usr/bin/x86_64-linux-gnu-readelf",
+      "sha256": "b48f244581a13e9dc20f2a4760a3e4236e9752e251553b6b33e566809fd469c9",
+      "version": "GNU readelf (GNU Binutils for Ubuntu) 2.42"
+    },
+    "realpath": {
+      "path": "/usr/bin/realpath",
+      "sha256": "3e57a30f3d83065ac5a5feaf47b5c0fe94bac4207b9d9ce148caac7359b68a89",
+      "version": "realpath (GNU coreutils) 9.4"
+    },
+    "sha256sum": {
+      "path": "/usr/bin/sha256sum",
+      "sha256": "4d2db56c867e5324e0084c9e897f6360d37517de77ac96f2bd31494223d69a60",
+      "version": "sha256sum (GNU coreutils) 9.4"
+    },
+    "sort": {
+      "path": "/usr/bin/sort",
+      "sha256": "0052ad741146f4c344e61a9606b37209df7113ae9d569c620d1640e176d982d3",
+      "version": "sort (GNU coreutils) 9.4"
+    },
+    "touch": {
+      "path": "/usr/bin/touch",
+      "sha256": "7b8215bcfe35218b0c084d89a2e0c42d921b94a7d92af525e72bbb460c68b9dc",
+      "version": "touch (GNU coreutils) 9.4"
+    }
+  }
+}

@@ -9499,3 +9499,77 @@ before the local commit; post-commit `scripts/preflight.sh` passed. The current
 candidate has local integration evidence, including the validated QEMU P2
 replay, but is not hosted-green. No push, publication, merge, tag or pin change
 was made. Existing 2C and production O1 gates remain open.
+
+### Ozagia B3 host-lease handoff evidence review (2026-12-18)
+
+The host-side evidence is in OzmaOS source based on
+`54f0ca0ed7adc6c357dba44ea2b27459122e1488` (current documentation checkpoint
+`fe263d5bbe7e81e27c7d0eb297ab11de2d64d694`). `ResourceLease` in
+[`resource_graph_lease.rs`](../core/ozmad/src/model/resource_graph_lease.rs#L144) records
+`lease_id`, request and owner, workload/policy identity, issuer/node, claim and
+permitted operations, expiry, host `lease_epoch`, OS `fencing_token`, boot
+epoch, and phase. `ResourceLeaseRenewalRequest` at
+[`resource_graph_lease.rs:54`](../core/ozmad/src/model/resource_graph_lease.rs#L54)
+compare-and-swaps lease ID,
+owner, lease epoch, fencing token, and previous expiry.
+
+With `CARGO_BUILD_JOBS=1` and targets under `/applications/data`, the current
+source selectors passed: `resource_graph_lease::durable_tests` 13/13,
+`local_lease_coordinator::tests` 5/5, and
+`native_process::tests::reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit`
+1/1. The durable renewal replay advances `lease_epoch`, leaves the OS fence
+token unchanged, denies the old epoch, and recovers exact retry and pending
+fence state after journal reopen. The release-only replay returns reservation
+capacity only after a newer fence is acknowledged and effects are drained; it
+explicitly makes no reclamation claim. The measured-reclamation receipt replay
+binds before/after samples to lease ID, lease epoch, fence token, cgroup device
+and inode, and boot epoch, then recovers the receipt after reopen. These
+samples are synthetic fixtures. The native-process restart test also injects
+samples; it proves their retention through backend restart, not a live cgroup
+measurement. Production cgroup code at
+[`cgroup_v2.rs:480`](../core/ozmad/src/cgroup_v2.rs#L480) samples
+`memory.current` around an empty cgroup, but no live pressure or
+physical/shared-page reclamation was tested.
+
+Ozagia B3 was reviewed at branch `codex/ozagia-b3-admission`, HEAD
+`6b88370cc339932172b76fc15fa2dad124459332`. Its offline
+`ozagia-project-task-journal` suite passed 54/54 using one Cargo job. In
+`rust/noncore/project-task-journal/src/admission_adapter.rs`,
+`AdmissionRequest` in
+`rust/noncore/project-task-journal/src/admission_adapter.rs:37` takes
+caller-provided budget/capacity numbers and returns `QualifiedClaim` from
+`rust/noncore/project-task-journal/src/lib.rs:258`; that record carries task
+address, snapshot/revision pins, owner/generation and receipts. The B3
+`CoordinatorState.epoch` fences
+per-task pause/resume/revoke transitions. The README explicitly says this
+adapter cannot validate host leases or reserve capacity. Those task/control
+epochs are not the OzmaOS host `lease_epoch` or `fencing_token`, and no B3
+binding to OzmaOS `ResourceLease.lease_id`/owner/workload authority exists.
+No mapping from the requested `taskClaim.claimEpoch` to a host lease or OS fence
+is implemented in this B3 checkout.
+
+The related admitted-workload fixture was rerun on this source with QEMU 8.2.2.
+Its retained [report](evidence/ci-fe263d5-admitted-workload-qemu/runtime-admitted-workload-e2e-report.json)
+SHA-256 is `a459fd499251c46a81e1e2ffafcd8881d179c376ba46c34d326f15e1f4310429`;
+positive and negative logs are
+`85f8021762e97ca728a2943f8a83907bf6ab7f2cc0254dc04e17600441228992` and
+`49ca1650fc8f802695b42a9afec0d3928d4324e464a65282fd643a689cb55c70`.
+It passes the signed-app workload lifecycle and fail-closed missing-config
+case, but reports `storage_claim_enforcement=observe_only`; it does not test
+lease renewal, fencing, restart adoption, or reclamation.
+
+Handoff: B3 must consume the OzmaOS-issued lease identity and validate its
+owner/workload binding, host renewal epoch, OS fence token, expiry and boot
+domain at admission and effect dispatch; keep B3 task claim/control epochs,
+SDK service-lease epochs, host `lease_epoch`, and `ResourceLease.fencing_token`
+separate. Restart/adoption must retain one serialized host lease owner and
+deny stale epochs. Reservation release must remain distinct from measured
+reclamation; a receipt is accepted only for the exact fenced/drained lease and
+decreasing cgroup charge. The unproven conditions are B3 host-grant/lease
+integration, production O1 owner and effect composition, restart readmission
+through that owner, actual post-drain cgroup sampling under a controlled
+workload, physical/shared-memory reclamation, and protected-service recovery
+on a real backend. The current admitted-workload QEMU fixture replay is
+development-only and does not cover these lease gates. No live pressure or
+service change occurred; approvals, SDK pins, publication, merge and tag state
+are unchanged.
