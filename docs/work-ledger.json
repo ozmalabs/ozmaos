@@ -3465,6 +3465,32 @@
         "RootPinnedMeshRuntime::load can verify a root-configured signed membership credential, current revocation snapshot and rollback anchor against a NodeIdentityStore, then into_mesh_service moves them into MeshLocalAdmission; main selects no identity/config/journal paths and does not call these entry points. ResourceObservationIngestor is also unused, so no current ResourceBudgetObservation populates the lease graph. O1 authorization opens o1-dispatches.json independently from CapabilityWorkerControl, while the receipt handler is no-effect. Main supplies only a boxed WorkloadBackend for the app route, not the LocalLeaseBackend/LocalLeaseCoordinator lifecycle path. Grant issuance is crate-private and has no authenticated production issuer/resolver owner.",
         "No effect-enabling code or synthetic trust was added. O1 lifecycle effects and joined controller P2 remain deny-by-default until a production membership/revocation and capacity source plus one serialized owner over existing dispatch, workload, lease, backend, receipt and worker authorities are composed. A4.4 SDK epoch/handoff records are present, but route withdrawal, successor reservation/grant and effect-bound SDK epoch checks remain open; worker reconnect ownership remains QEMU-gated."
       ]
+    },
+    {
+      "id": "o1-shared-dispatch-runtime-owner",
+      "stage": 3,
+      "owner": "ozmad-runtime",
+      "status": "blocked",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "o1-production-trust-input-composition",
+        "o1-production-membership-owner-audit"
+      ],
+      "evidence_paths": [
+        "core/ozmad/src/capability_worker_control.rs",
+        "core/ozmad/src/o1_runtime_authority.rs",
+        "core/ozmad/src/capability_control_protocol.rs",
+        "core/ozmad/src/broker_listener.rs",
+        "core/ozmad/src/broker_runtime.rs",
+        "docs/project-roadmap.md",
+        "docs/failure-log.md"
+      ],
+      "limitations": [
+        "Production O1 authorization now uses CapabilityWorkerControl as the dispatch resolver, avoiding a second CapabilityDispatchStore writer. The existing forwarded runtime owner callback can use the exact authorizer and RuntimeHandler on the same serialized thread; O1 processing re-resolves the authorized dispatch and borrows RuntimeHandler's existing LocalWorkloadStore. A changed dispatch snapshot or absent admitted workload store is denied. Missing O1 config fails before creating dispatch or receipt state, and startup retains deny-all.",
+        "Focused tests pass: dispatch_resolver_uses_the_single_capability_worker_control_writer, missing_o1_trust_input_fails_before_creating_dispatch_or_receipt_state, and forwarded_o1_endpoint_uses_runtime_owner_and_deny_all_authority. cargo check -j1 -p ozmad --bin ozmad passes. This is owner and denial wiring only; no lifecycle effects are enabled.",
+        "Production membership/revocation input, trusted lifecycle-context and Prepare resolver, authenticated grant issuer, resource lease coordinator/observer, LocalLeaseBackend, and worker listener/adoption remain absent. Even with O1 trust and app capacity, the endpoint handler returns denial. Joined P2 remains blocked; do not create credentials or capacity observations as fixtures.",
+        "Hosted run 49949405395 failed independently in 3B and StatusRead QEMU. The 3B fixture lacked workload-backend and resource-budget configs. Seven StatusRead cases rejected /bin/busybox at mode 0755 and then could not autostart. The wrong-identity setup failed at apt update because packages.microsoft.com returned HTTP 403; the strict matrix's missing report is downstream of that infrastructure failure."
+      ]
     }
   ]
 }

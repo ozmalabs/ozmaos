@@ -3,7 +3,8 @@
 //! This module is not a broker handler. Callers must supply membership
 //! credentials and trusted workload context obtained from an authenticated
 //! policy path; it does not derive principal/session identity or provider
-//! grants from request data. Production `main` does not yet compose it.
+//! grants from request data. Production main uses this owner's dispatch store
+//! for O1 resolution but still does not compose lifecycle effects.
 //!
 //! Preparation commits Ozmad's local workload/resource reservation before it
 //! stores the dispatch mapping. A crash in that interval leaves a held,
@@ -296,6 +297,35 @@ impl CapabilityWorkerControl {
 
     pub fn lifecycle(&self, dispatch_id: &str) -> Option<&DispatchLifecycle> {
         self.dispatches.lifecycle(dispatch_id)
+    }
+
+    /// Resolve the exact dispatch snapshot from the same store this owner
+    /// mutates. Production authorization must reuse this instance instead of
+    /// opening a second dispatch writer for the same journal.
+    pub(crate) fn resolve_for_control(
+        &mut self,
+        dispatch_id: &str,
+    ) -> Result<
+        crate::capability_control_authority::ResolvedCapabilityDispatch,
+        crate::broker::BrokerFault,
+    > {
+        let record = self
+            .dispatches
+            .get(dispatch_id)
+            .cloned()
+            .ok_or(crate::broker::BrokerFault::Denied)?;
+        let lifecycle = self
+            .dispatches
+            .lifecycle(dispatch_id)
+            .cloned()
+            .ok_or(crate::broker::BrokerFault::Unavailable)?;
+        Ok(
+            crate::capability_control_authority::ResolvedCapabilityDispatch {
+                record,
+                lifecycle,
+                recovery_required: self.dispatches.recovery_required(dispatch_id),
+            },
+        )
     }
 
     /// Resolve the exact persisted dispatch snapshot for serialized O1
@@ -1000,6 +1030,18 @@ impl CapabilityWorkerControl {
     }
 }
 
+impl crate::capability_control_authority::CapabilityDispatchResolver for CapabilityWorkerControl {
+    fn resolve(
+        &mut self,
+        dispatch_id: &str,
+    ) -> Result<
+        crate::capability_control_authority::ResolvedCapabilityDispatch,
+        crate::broker::BrokerFault,
+    > {
+        self.resolve_for_control(dispatch_id)
+    }
+}
+
 struct RevokedStopCompletion<'a> {
     identity: &'a EnrollmentIdentity,
     now: std::time::SystemTime,
@@ -1173,6 +1215,23 @@ mod tests {
             ensure_startable(&control.dispatches, "dispatch-1"),
             Err(CapabilityWorkerControlError::RecoveryRequired)
         ));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn dispatch_resolver_uses_the_single_capability_worker_control_writer() {
+        use crate::capability_control_authority::CapabilityDispatchResolver;
+
+        let directory = private_dir();
+        let path = directory.join("dispatch.json");
+        let mut owner = CapabilityWorkerControl::open(&path).unwrap();
+        assert!(CapabilityWorkerControl::open(&path).is_err());
+        assert_eq!(
+            owner.resolve("missing-dispatch"),
+            Err(crate::broker::BrokerFault::Denied)
+        );
+        drop(owner);
+        assert!(CapabilityWorkerControl::open(&path).is_ok());
         fs::remove_dir_all(directory).unwrap();
     }
 }

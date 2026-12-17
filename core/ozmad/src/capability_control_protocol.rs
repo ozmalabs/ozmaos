@@ -446,6 +446,26 @@ impl CapabilityControlRequestOwner {
         A: CapabilityControlAuthorizer,
         H: CapabilityControlHandler<A::Context>,
     {
+        self.handle_next_with(timeout, authorizer, |_, context, request| {
+            handler.handle(context, request)
+        })
+    }
+
+    /// Handle one request with an owner callback that also receives the
+    /// authorizer after authorization. This lets one serialized owner retain
+    /// its dispatch controller while the callback borrows the broker's
+    /// existing runtime handler and workload store. It does not add authority
+    /// or change the fail-closed result when lifecycle inputs are absent.
+    pub fn handle_next_with<A, F>(
+        &mut self,
+        timeout: Duration,
+        authorizer: &mut A,
+        mut handler: F,
+    ) -> Result<(), RecvTimeoutError>
+    where
+        A: CapabilityControlAuthorizer,
+        F: FnMut(&mut A, &A::Context, &CapabilityControlRequest) -> Result<StrictJson, BrokerFault>,
+    {
         let pending = self.rx.recv_timeout(timeout)?;
         let request_id = pending.request.request_id.clone();
         let result = if Instant::now() >= pending.deadline {
@@ -455,7 +475,7 @@ impl CapabilityControlRequestOwner {
                 Ok(()) => match authorizer.preflight(pending.peer) {
                     Ok(()) => match authorizer.authorize(pending.peer, &pending.request) {
                         Ok(context) if Instant::now() < pending.deadline => {
-                            handler.handle(&context, &pending.request)
+                            handler(authorizer, &context, &pending.request)
                         }
                         Ok(_) => Err(BrokerFault::Unavailable),
                         Err(fault) => Err(fault),

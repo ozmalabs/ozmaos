@@ -492,6 +492,79 @@ impl BrokerListener {
         })
     }
 
+    /// Variant of the forwarded O1 loop whose operation callback can borrow
+    /// the exact broker handler while the runtime owner is serialized. Use
+    /// this when O1 lifecycle composition needs the broker's existing
+    /// `RuntimeHandler` workload store; the transport still never authorizes
+    /// or performs effects.
+    pub fn run_with_forwarded_capability_control_and_runtime<A, H, F, OA, OH, P>(
+        &self,
+        shutdown: &AtomicBool,
+        broker_authorizer: &mut A,
+        broker_handler: &mut H,
+        ready: F,
+        control_owner: ForwardedCapabilityControlOwner<OA, OH>,
+        mut process_o1: P,
+    ) -> io::Result<()>
+    where
+        A: RequestAuthorizer,
+        H: RequestHandler<A::Context>,
+        F: FnOnce() -> io::Result<()>,
+        OA: crate::capability_control_protocol::CapabilityControlAuthorizer,
+        P: FnMut(
+            &mut OA,
+            &mut OH,
+            &mut H,
+            &OA::Context,
+            &crate::capability_control_protocol::CapabilityControlRequest,
+        ) -> Result<crate::broker::StrictJson, crate::broker::BrokerFault>,
+    {
+        let ForwardedCapabilityControlOwner {
+            listener: control_listener,
+            forwarder,
+            mut request_owner,
+            authorizer: mut o1_authorizer,
+            handler: mut o1_handler,
+        } = control_owner;
+        thread::scope(|scope| {
+            let transport = thread::Builder::new()
+                .name("ozmad-o1-transport".into())
+                .spawn_scoped(scope, move || {
+                    control_listener.run_capability_control_forwarded(shutdown, &forwarder)
+                })?;
+            let owner_result = self.run_with_ready_and_owner_work(
+                shutdown,
+                broker_authorizer,
+                broker_handler,
+                ready,
+                |_, runtime_handler| match request_owner.handle_next_with(
+                    Duration::ZERO,
+                    &mut o1_authorizer,
+                    |authorizer, context, request| {
+                        process_o1(
+                            authorizer,
+                            &mut o1_handler,
+                            runtime_handler,
+                            context,
+                            request,
+                        )
+                    },
+                ) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "O1 request owner queue disconnected",
+                    )),
+                },
+            );
+            shutdown.store(true, Ordering::Release);
+            let transport_result = transport
+                .join()
+                .map_err(|_| io::Error::other("O1 transport thread panicked"))?;
+            owner_result.and(transport_result)
+        })
+    }
+
     fn serve_client<A, H>(&self, stream: &mut UnixStream, authorizer: &mut A, handler: &mut H)
     where
         A: RequestAuthorizer,
@@ -1252,7 +1325,7 @@ mod tests {
             let mut broker_authorizer = Deny;
             let mut broker_handler = MustNotRun;
             broker
-                .run_with_forwarded_capability_control(
+                .run_with_forwarded_capability_control_and_runtime(
                     &run_shutdown,
                     &mut broker_authorizer,
                     &mut broker_handler,
@@ -1269,6 +1342,11 @@ mod tests {
                             crate::capability_control_authority::DenyAllCapabilityControlAuthorizer,
                         handler:
                             crate::capability_control_authority::DenyAllCapabilityControlHandler,
+                    },
+                    |_authorizer, o1_handler, _runtime_handler, context, request| {
+                        crate::capability_control_protocol::CapabilityControlHandler::handle(
+                            o1_handler, context, request,
+                        )
                     },
                 )
                 .unwrap();

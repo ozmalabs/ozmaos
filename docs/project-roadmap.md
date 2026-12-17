@@ -7048,6 +7048,7 @@ provider effect-bound SDK epoch enforcement remain unwired and are still
 required for end-to-end A4.4 closure. No production hand-off or joined P2
 acceptance is claimed.
 
+
 ### O1 production owner and membership-source audit (2026-12-17)
 
 No lifecycle effect handler was enabled after auditing main at `582f636`.
@@ -7081,16 +7082,15 @@ lease from that app quota record.
 
 The broker already serializes O1 and broker requests on one owner thread and
 `RuntimeHandler::with_workload_store` can borrow its existing workload store.
-However, `run_local_runtime_listener` currently gives O1 a separate
-`RuntimeO1Handler` with no effects. Its `o1-dispatches.json` resolver is not
-the `CapabilityWorkerControl` dispatch owner, which main does not open. The
-O1 receipt journal is connected only to the no-effect denial handler. Main
-selects a `Box<dyn WorkloadBackend>` for the ordinary app route, but constructs
-neither the `LocalLeaseBackend`/`LocalLeaseCoordinator` required by the
-capability lifecycle handler nor a shared owner adapter over the runtime's
-workload store. `CapabilityWorkerControl::open` uses its own dispatch store,
-while `load_runtime_owner` opens `o1-dispatches.json`; they cannot both become
-independent writers to one journal. The crate-private
+The serialized owner-composition increment below now uses one
+`CapabilityWorkerControl` dispatch store for O1 authorization and borrows the
+existing `RuntimeHandler` workload store during O1 processing. The installed
+O1 handler remains no-effect and uses the endpoint receipt journal only for
+denial receipts. Main selects a `Box<dyn WorkloadBackend>` for
+the ordinary app route, but constructs neither the `LocalLeaseBackend`/
+`LocalLeaseCoordinator` required by the capability lifecycle handler nor a
+trusted lifecycle-context resolver over membership, leases and current
+capacity. The crate-private
 `O1ControlGrantRegistry::issue_for_control_intent` has no authenticated
 production issuer/resolver owner. Main also does not start the capability
 worker listener. These are owner-composition gaps; opening duplicate
@@ -7107,3 +7107,34 @@ next safe step is to establish a production membership/revocation authority
 source and a single O1 owner that shares the runtime's existing workload and
 dispatch authorities; until then O1 effects and joined P2 remain blocked and
 deny-by-default.
+
+### O1 serialized owner composition increment (2026-12-17)
+
+Production O1 authorization now resolves the dispatch through the existing
+`CapabilityWorkerControl` instance, rather than opening a parallel
+`CapabilityDispatchStore`. The forwarded owner-loop callback passes that same
+authorizer and the broker's `RuntimeHandler` to O1 processing on the existing
+serialized thread. Before the no-effect handler returns denial, it re-resolves
+the dispatch through that owner and borrows the already-owned workload store
+through `RuntimeHandler::with_workload_store`, requiring the authorized
+dispatch snapshot to remain unchanged. A second dispatch writer is rejected by
+the store lock. Missing trust config fails before dispatch or receipt state is
+created; startup continues to install deny-all.
+
+Focused tests cover the single `CapabilityWorkerControl` writer, missing-input
+startup denial, and the forwarded endpoint's deny-all response. `cargo check
+-j1 -p ozmad --bin ozmad` and `scripts/preflight.sh` pass. No lifecycle effects
+are enabled: production membership/revocation state, trusted O1 lifecycle
+context/Prepare resolution, grant issuance, resource-lease coordinator and
+backend adapter are still not composed. Even with authorization and workload
+capacity present, the runtime handler records and returns denial. Joined P2
+remains blocked pending those trusted sources and independent review.
+
+Hosted run `49949405395` also exposed two unrelated QEMU fixture gaps. Core's
+3B guest lacked native workload-backend and resource-budget configs, so
+autostart was disabled and the seed marker timed out. Seven StatusRead jobs
+rejected shared `/bin/busybox` at mode 0755; register a byte-identical private
+non-writable copy instead. The wrong-identity job stopped earlier because
+apt's Microsoft package repository returned HTTP 403, which led the strict
+matrix validator to report that missing case artifact. See the failure log for
+the exact run distinction and next fixture corrections.
