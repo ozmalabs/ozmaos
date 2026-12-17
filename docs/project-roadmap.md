@@ -9502,9 +9502,11 @@ was made. Existing 2C and production O1 gates remain open.
 
 ### Ozagia B3 host-lease handoff evidence review (2026-12-18)
 
-The host-side evidence is in OzmaOS source based on
-`54f0ca0ed7adc6c357dba44ea2b27459122e1488` (current documentation checkpoint
-`fe263d5bbe7e81e27c7d0eb297ab11de2d64d694`). `ResourceLease` in
+The host-side checks ran with local `main` at
+`fe263d5bbe7e81e27c7d0eb297ab11de2d64d694`; the tested source is based on
+`54f0ca0ed7adc6c357dba44ea2b27459122e1488`. The evidence was recorded in
+documentation commits `04015e74b9dfb249b7b02c42ff5f7f441b2202ad` and
+`87a71db0b9da8af2a4de2ca279c955553cf763a5`. `ResourceLease` in
 [`resource_graph_lease.rs`](../core/ozmad/src/model/resource_graph_lease.rs#L144) records
 `lease_id`, request and owner, workload/policy identity, issuer/node, claim and
 permitted operations, expiry, host `lease_epoch`, OS `fencing_token`, boot
