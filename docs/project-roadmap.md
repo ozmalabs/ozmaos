@@ -7575,3 +7575,34 @@ coverage, physical power-loss evidence, and qualification. O1 still needs
 production trust and single-owner composition, backend restart adoption, and
 joined controller P2. The local combined candidate is not published or merged;
 the SDK worker retains lease-contract ownership and SDK pins remain fixed.
+
+The same local source closure then passed the positive and negative admitted
+workload QEMU smoke using QEMU 8.2.2 and two fresh guests. Inputs were the
+provisional kernel SHA-256
+`3d8ba4b1c3db27ba6cc078e00c9e05884cc1133f6ddead9908b9c2b8dd75d580`, static
+musl `ozmad` SHA-256
+`28dd8bdeca81234a4eed337b258025fd2fb719102b77fd7bd9a74ede0b4cb9f7`, and
+static BusyBox SHA-256
+`dbac288c29ba568459550a2da9e7ae0ded6b1fc728ee9fad3044c44e62d6ac14`. The
+base initramfs SHA-256 is `5234a31daeb0cc5acccb5eab138f151b43c8922e36cdc13a1b95805f87fa561c`
+and its provenance SHA-256 is
+`647a1eaec49a609b0fdee98583ee3b448007aaa30a95f2e0c7302705e66db75d`. The
+source closure SHA-256 is
+`13d15e0e8d37d0010cd488dae69de59578b39926e593adb61a69b73887d2fb88`, at
+revision `7b3cce13affe9257dbeba6a2aae2159eb6f3dad0`. The provenance reports a
+dirty worktree because the two preserved untracked paths existed; the declared
+source closure and tracked worktree were unchanged.
+
+Cold report
+`/tmp/ozmaos-integrated-candidate-d900dd5-qemu/runtime-admitted-workload-e2e-report.json`
+SHA-256 `ce431752930bf1b066c90626c2e4ad19036991f0b7b3b700477f477204de649a`;
+warm report
+`/tmp/ozmaos-integrated-candidate-d900dd5-qemu-warm/runtime-admitted-workload-e2e-report.json`
+SHA-256 `6df547d3579bfb8d758cbebc988b330be61ada8aa63a28db9d2195bbcad656cb`.
+Both reports passed with `qualification=none`; the positive storage-exclusive
+conflict/Stop/reclaim lifecycle and negative missing-config Submit denial
+markers were present. Summed measured phases were 60 seconds cold and 19
+seconds warm, with Cargo build falling from 41 seconds to below one second;
+the positive and negative fresh guest boots remained 7 seconds each. This is
+one cold/warm pair, not a stable RTT budget. Storage accounting remains
+`observe_only`, and the guest replay did not trigger live host pressure.
