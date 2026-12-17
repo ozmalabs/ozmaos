@@ -6890,6 +6890,30 @@ plaintext token in serialized journal bytes. This increment supplies the
 registry/keyring primitive; trusted production issuer configuration and
 composition remain open.
 
+### O1 authenticated grant-minting owner seam (2026-12-18)
+
+Added a crate-private issuer path that takes kernel-authenticated peer
+credentials, the root-owned controller peer policy, the single dispatch
+resolver, and the O1 grant registry. It validates the request, resolves the
+current dispatch, blocks new-effect grants while recovery is required, checks
+the peer and dispatch binding, then mints the request-bound token. The
+serialized membership wrapper revalidates the signed membership/revocation
+state before calling the issuer. The O1 token remains separate from the A4
+provider grant; provider-grant verification is still required at each effect
+boundary.
+
+`o1_control_grants::tests::authenticated_issue_binds_peer_policy_and_current_dispatch`
+passed 1/1, including denial for a wrong peer and unknown dispatch. The missing
+membership test also confirms issuance is denied before entering a deny-all
+issuer. `scripts/preflight.sh` and `CI=true scripts/check.sh` passed on source
+commit `5356b77` (817 workspace tests, 26 SQLite tests, Clippy, release/musl
+builds, and build-only guest helpers).
+
+This is the authenticated minting boundary, not a token-delivery endpoint. The
+framed grant-issuance transport, production issuer provisioning, provider-grant
+effect checks, lifecycle composition, backend adoption and joined P2 remain
+open. No authority was synthesized and no hosted run or publication occurred.
+
 ### O1 retained-worker fresh-process adoption fixture (2026-12-17)
 
 The qemu-smoke selector
