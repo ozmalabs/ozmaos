@@ -69,6 +69,22 @@ impl<A> MembershipGatedO1Authorizer<A> {
             .verify_current_membership(std::time::SystemTime::now())
             .map_err(|_| BrokerFault::Denied)
     }
+
+    /// Apply a signed membership/revocation update while holding the same
+    /// serialized O1 owner that authorizes control requests. This is an owner
+    /// API only; external feed ingress remains a separate composition step.
+    #[allow(dead_code)] // Called when the trusted revocation feed is owner-wired.
+    pub(crate) fn accept_signed_revocation_snapshot(
+        &mut self,
+        snapshot: &crate::enrollment_revocation::SignedRevocationSnapshot,
+        now: std::time::SystemTime,
+    ) -> Result<(), BrokerFault> {
+        self.membership
+            .as_mut()
+            .ok_or(BrokerFault::Denied)?
+            .accept_signed_revocation_snapshot(snapshot, now)
+            .map_err(|_| BrokerFault::Denied)
+    }
 }
 
 #[cfg(unix)]

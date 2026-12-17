@@ -92,6 +92,7 @@ struct ClaimConfig {
 /// so every workload operation rechecks the same durable revocation head.
 pub struct RootPinnedMeshRuntime {
     membership_verifier: PinnedMembershipVerifier,
+    revocation_verifier: PinnedRevocationVerifier,
     revocations: RevocationJournal,
     revocation_anchor: FileRevocationAnchor,
     policy: RootPinnedMeshWorkloadPolicy,
@@ -244,6 +245,7 @@ impl RootPinnedMeshRuntime {
         };
         Ok(Self {
             membership_verifier,
+            revocation_verifier,
             revocations,
             revocation_anchor,
             policy,
@@ -285,6 +287,25 @@ impl RootPinnedMeshRuntime {
                 )
             })?;
         Ok(())
+    }
+
+    /// Accept a newer signed revocation snapshot in this authority owner.
+    /// The verifier is pinned at load time; the external monotonic anchor is
+    /// advanced before the durable journal, using the shared crash-safe helper.
+    pub fn accept_signed_revocation_snapshot(
+        &mut self,
+        snapshot: &SignedRevocationSnapshot,
+        now: SystemTime,
+    ) -> io::Result<()> {
+        accept_revocation_with_anchor(
+            &mut self.revocations,
+            &self.revocation_verifier,
+            &mut self.revocation_anchor,
+            snapshot,
+            now,
+        )
+        .map(|_| ())
+        .map_err(map_anchored_revocation_error)
     }
 
     /// Construct the workload service with the exact verifier and durable
@@ -559,7 +580,9 @@ fn map_anchored_revocation_error(error: AnchoredRevocationError) -> io::Error {
 mod tests {
     use super::*;
     use crate::enrollment::NodeId;
-    use crate::enrollment_revocation::{PinnedRevocationVerifier, SignedRevocationSnapshot};
+    use crate::enrollment_revocation::{
+        PinnedRevocationVerifier, RevokedIdentity, SignedRevocationSnapshot,
+    };
     use crate::enrollment_revocation_anchor::{
         canonical_signed_snapshot_digest, FileRevocationAnchor, RevocationSequenceAnchor,
     };
@@ -695,6 +718,26 @@ mod tests {
                 self.now,
             )
         }
+
+        fn signed_revocations(
+            &self,
+            sequence: u64,
+            revoked: Vec<RevokedIdentity>,
+        ) -> SignedRevocationSnapshot {
+            let now = self.now.duration_since(UNIX_EPOCH).unwrap().as_secs();
+            let mut snapshot = SignedRevocationSnapshot {
+                sequence,
+                issued_at_unix: now.saturating_sub(1),
+                expires_at_unix: now + 3600,
+                revoked,
+                signature: [0; 64],
+            };
+            snapshot.signature = self
+                .revocation_key
+                .sign(&snapshot.canonical_signing_bytes().unwrap())
+                .to_bytes();
+            snapshot
+        }
     }
 
     impl Drop for Fixture {
@@ -767,6 +810,138 @@ mod tests {
         let expired = UNIX_EPOCH + Duration::from_secs(1_800_000_101);
         assert!(matches!(
             loaded.verify_current_membership(expired),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serialized_o1_owner_accepts_new_signed_revocation_then_denies_before_grant_receipt_or_effect(
+    ) {
+        use crate::broker::{AuthenticatedPeerCredentials, BrokerFault};
+        use crate::capability_control_protocol::{
+            CapabilityControlAuthorizer, CapabilityControlContext, CapabilityControlOperation,
+            CapabilityControlRequest, CapabilityDispatchTarget, OzmadControlAuthorizationContext,
+            CAPABILITY_CONTROL_SCHEMA_VERSION,
+        };
+        use crate::o1_runtime_authority::MembershipGatedO1Authorizer;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingControllerAndGrant {
+            preflight: Arc<AtomicUsize>,
+            grant: Arc<AtomicUsize>,
+        }
+
+        impl CapabilityControlAuthorizer for CountingControllerAndGrant {
+            type Context = ();
+
+            fn preflight(
+                &mut self,
+                _peer: AuthenticatedPeerCredentials,
+            ) -> Result<(), BrokerFault> {
+                self.preflight.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn authorize(
+                &mut self,
+                _peer: AuthenticatedPeerCredentials,
+                _request: &CapabilityControlRequest,
+            ) -> Result<Self::Context, BrokerFault> {
+                self.grant.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let mut fixture = Fixture::new("o1-owner-live-revocation");
+        fixture.now = SystemTime::now();
+        let now_unix = fixture.now.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let path = fixture.write_config(
+            "mesh",
+            false,
+            now_unix + 3600,
+            false,
+            false,
+            now_unix + 3600,
+            false,
+        );
+        let membership = fixture.load(&path).unwrap();
+        let preflight_calls = Arc::new(AtomicUsize::new(0));
+        let grant_calls = Arc::new(AtomicUsize::new(0));
+        let mut owner = MembershipGatedO1Authorizer::new(
+            CountingControllerAndGrant {
+                preflight: Arc::clone(&preflight_calls),
+                grant: Arc::clone(&grant_calls),
+            },
+            Some(membership),
+        );
+        let receipt_count = Arc::new(AtomicUsize::new(0));
+        let effect_count = Arc::new(AtomicUsize::new(0));
+        let peer =
+            crate::broker::test_authenticated_peer_credentials(crate::broker::PeerCredentials {
+                pid: 77,
+                uid: unsafe { libc::geteuid() },
+                gid: unsafe { libc::getegid() },
+            });
+        let request = CapabilityControlRequest {
+            schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+            request_id: "o1-before-revocation".into(),
+            operation: CapabilityControlOperation::Start,
+            context: CapabilityControlContext {
+                ozmad_control_authorization: OzmadControlAuthorizationContext::test_context(),
+            },
+            payload: CapabilityDispatchTarget {
+                dispatch_id: "dispatch-1".into(),
+            },
+        };
+
+        // Model the serialized owner order: membership, peer preflight,
+        // authorization/grant, then durable receipt and effect handling.
+        owner.preflight(peer).unwrap();
+        owner.authorize(peer, &request).unwrap();
+        receipt_count.fetch_add(1, Ordering::Relaxed);
+        effect_count.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(preflight_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(grant_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(receipt_count.load(Ordering::Relaxed), 1);
+        assert_eq!(effect_count.load(Ordering::Relaxed), 1);
+
+        let identity = fixture.node.identity();
+        let next_snapshot = fixture.signed_revocations(
+            2,
+            vec![RevokedIdentity {
+                node_id: identity.node_id.clone(),
+                public_key_fingerprint: identity.public_key_fingerprint.clone(),
+            }],
+        );
+        owner
+            .accept_signed_revocation_snapshot(&next_snapshot, fixture.now)
+            .unwrap();
+
+        let journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.root.join("revocations.journal")).unwrap())
+                .unwrap();
+        assert_eq!(journal["sequence"], 2);
+        let anchor: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.root.join("revocations.anchor")).unwrap())
+                .unwrap();
+        assert!(anchor["heads"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|head| head["sequence"] == 2));
+
+        assert_eq!(owner.preflight(peer), Err(BrokerFault::Denied));
+        assert_eq!(owner.authorize(peer, &request), Err(BrokerFault::Denied));
+        assert_eq!(preflight_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(grant_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(receipt_count.load(Ordering::Relaxed), 1);
+        assert_eq!(effect_count.load(Ordering::Relaxed), 1);
+
+        drop(owner);
+        assert!(matches!(
+            fixture.load(&path),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied
         ));
     }

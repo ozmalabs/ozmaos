@@ -8807,3 +8807,29 @@ changes. Production key provenance, live feed, capacity observation, provider
 grant checks, shared lease/backend lifecycle composition, worker adoption and
 joined P2 remain open. No release, main merge, pin or approval-gate status
 changed.
+
+### O1 serialized membership revocation update owner API (2026-12-18)
+
+On source HEAD `53c5408`, `RootPinnedMeshRuntime` now retains its pinned
+`PinnedRevocationVerifier` and exposes `accept_signed_revocation_snapshot`,
+which advances the existing `FileRevocationAnchor` and `RevocationJournal`
+through `accept_revocation_with_anchor`. `MembershipGatedO1Authorizer` exposes
+a crate-local owner forwarding method so an O1 owner can apply an update while
+it holds the authority and its journal locks. No socket or transport was added;
+`run_local_runtime_listener` does not yet poll a revocation-feed queue, so
+external trusted feed ingress and production key provenance remain open.
+
+The focused unit regression
+`mesh_runtime_policy::tests::serialized_o1_owner_accepts_new_signed_revocation_then_denies_before_grant_receipt_or_effect`
+passed 1/1. On one MembershipGatedO1Authorizer instance it first allows a
+fixture request, then accepts a correctly signed sequence-2 snapshot revoking
+the fixture node, verifies sequence 2 in both durable journal and anchor, and
+checks the next preflight and authorization are denied without increasing the
+inner grant counter or receipt/effect counters. After dropping and reopening
+the authority, loading the revoked membership is denied. The inner controller,
+grant, receipt and effect counters are test fixtures; this is not a production
+effect path or feed integration. `NoLifecycleEffects`, main's
+`mesh_workloads: None`, and approval gates are unchanged.
+After this update, `CI=true scripts/check.sh` passed the full 824-test library
+suite, 26 SQLite tests, Clippy, release/musl builds and build-only guest helpers;
+the focused selector and preflight also passed on this implementation.
