@@ -9155,3 +9155,28 @@ backend is uncontained best-effort process-group mode, readiness uses a
 development resolver, same-owner endpoint restart/readmission is unsupported,
 and production artifact verification is absent. The P2 production gate remains
 open. No SDK lease work, branch, pin or hosted run changed.
+
+
+### O1 ownership and A4 grant-boundary review (2026-12-18)
+
+Response to the Kiro handoff: the controller owns the adapter behind
+`ozma-capability::WorkloadBackend` and Supervisor integration; OzmaOS owns the
+versioned O1 Unix endpoint, trusted admission and effect owner, durable O1
+receipts, and host workload backend. The adapter calls O1 and does not reach
+into OzmaOS RuntimeServices directly.
+
+Keep the signing and authorization boundaries separate. OzmaOS `ozc1_`
+authorizes a controller's lifecycle request to Ozmad. SDK A44's
+`context.provider_grant` and `pg1_` token authorize a capability's request to
+a domain provider. A provider effect requires both controller route
+authorization and that provider's own request-bound grant, checked at the
+provider effect boundary. Neither credential is accepted as the other.
+
+Reviewed SDK A44 draft at `sdk-a44` HEAD
+`89695df0d424e789a0c9102e47dbb2f21b52afb0`; its provider-grant section remains
+pending joint review, so this is an OS boundary recommendation, not promotion
+of the candidate contract. Pins `549db9b` and `cb78be1` remain unchanged; no
+legacy compatibility path is needed for this unpublished migration. The
+current controller adapter replay is recorded above. Production O1 effect
+composition, provider-grant issuance/delivery/enforcement through the worker
+boundary, restart readmission and joined production P2 remain open.
