@@ -8338,3 +8338,22 @@ helpers. This removes cross-socket head-of-line blocking; it is not an overall
 RTT benchmark and does not remove sequential handling within each socket.
 Production trust, provider-grant verification, lifecycle/backend composition,
 restart adoption and joined P2 remain open. No hosted workflow was started.
+
+### Controller adapter to Ozmad development endpoint join (2026-12-18)
+
+Rebuilt `o1-p2-dev-endpoint` from OzmaOS HEAD `517eab148be7c1d767d5dac913fbf21142e0c645`
+and ran the existing ignored adapter integration in controller worktree
+`/applications/data/projects/ozma-wt/controller-o1-backend` at HEAD
+`ac923bf5e7de3cddf0d130a83eef60b3219ddd63`. The locked/offline test passed
+1/1. Audit `/tmp/ozmaos-controller-o1-p2-517eab1-audit.json` SHA-256
+`7ea927fd0f4d8bb543138d6d469e0c7d027c632ed86241da7b3535b21162cac3` records
+one committed start effect, one dropped Prepare reply, one exact receipt
+replay, one launch delivery, one fence effect, and zero live owners after
+cleanup. The controller worktree's pre-existing modified evidence file was
+left untouched; this run wrote its output under `/tmp`.
+
+This confirms the adapter path against the current OzmaOS development endpoint,
+not joined production P2: the endpoint uses synthetic authorization and lease
+effects, verifies no production artifact, spawns no worker, exposes no worker
+readiness, and does not adopt across endpoint restart. A4 provider-effect
+grants are outside this fixture. Joined P2 remains open.
