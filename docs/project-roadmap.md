@@ -7726,6 +7726,18 @@ commit, including workspace tests, 26 SQLite tests, Clippy, release/musl builds
 and build-only guest helpers. These are local development checks; no hosted run
 was started.
 
+The same release binary then passed the existing QEMU 8.2.2 catalog/autostart
+smoke with provisional Linux 6.18.1, static BusyBox, and no provisioning seed
+or O1 config. The guest reported O1 authority disabled, served the fail-closed
+O1 socket, and launched the signed catalog app; the expected observation
+timeout ended QEMU with status 124 after the success marker. Report
+`/tmp/ozmaos-app-catalog-membership-gate-4b15c29/runtime-app-catalog-report.json`
+SHA-256 `fd16f7c4a5f05cf86c769bfe71f6dc484f62fbea1fc4f7698219fb857dbf1a0e`;
+guest log SHA-256
+`5e82a67d569de5826a909e6e0cd680877cb745bf91d71320e64b724a63a3179f`.
+This is a startup/catalog regression smoke, not O1 authorization acceptance,
+production membership, hard containment qualification, or joined P2.
+
 The current environment has no `/etc/ozma` or `/var/lib/ozma`. Root-pinned key
 provenance and a live revocation delivery feed remain unestablished. Production
 O1 still lacks the boot-pinned resource graph, signed capacity ingestion,
