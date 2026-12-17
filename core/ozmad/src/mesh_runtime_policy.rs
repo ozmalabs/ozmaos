@@ -28,7 +28,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 pub const ROOT_PINNED_MESH_CONFIG_PATH: &str = "/etc/ozma/mesh-runtime.json";
@@ -110,7 +110,7 @@ pub struct RootPinnedMeshWorkloadPolicy {
     backend: BackendKind,
     lease_ttl_ms: u64,
     max_observation_age_ms: u64,
-    process_epoch: Instant,
+    clock: crate::broker_runtime::RuntimeMonotonicClock,
 }
 
 impl RootPinnedMeshRuntime {
@@ -240,7 +240,7 @@ impl RootPinnedMeshRuntime {
             backend: config.backend,
             lease_ttl_ms: config.lease_ttl_ms,
             max_observation_age_ms: config.max_observation_age_ms,
-            process_epoch: Instant::now(),
+            clock: crate::broker_runtime::RuntimeMonotonicClock::new(),
         };
         Ok(Self {
             membership_verifier,
@@ -306,7 +306,7 @@ impl MeshWorkloadBrokerPolicy<AppSessionContext> for RootPinnedMeshWorkloadPolic
             credential: self.credential.clone(),
             trusted,
             selected_node_id: self.selected_node_id.clone(),
-            time: self.time(),
+            time: self.time()?,
             backend: self.backend,
         })
     }
@@ -338,7 +338,7 @@ impl MeshWorkloadBrokerPolicy<AppSessionContext> for RootPinnedMeshWorkloadPolic
             credential: self.credential.clone(),
             trusted,
             selected_node_id: self.selected_node_id.clone(),
-            time: self.time(),
+            time: self.time()?,
             backend: self.backend,
         })
     }
@@ -374,16 +374,16 @@ impl RootPinnedMeshWorkloadPolicy {
         }
     }
 
-    fn time(&self) -> LocalAdmissionTime {
-        LocalAdmissionTime {
+    fn time(&self) -> Result<LocalAdmissionTime, BrokerFault> {
+        let now_ms = self
+            .clock
+            .try_now_ms()
+            .map_err(|_| BrokerFault::Unavailable)?;
+        Ok(LocalAdmissionTime {
             now: SystemTime::now(),
-            now_ms: self
-                .process_epoch
-                .elapsed()
-                .as_millis()
-                .min(u64::MAX as u128) as u64,
+            now_ms,
             max_observation_age_ms: self.max_observation_age_ms,
-        }
+        })
     }
 }
 
@@ -722,6 +722,31 @@ mod tests {
             loaded.policy.authorize_submit(&forged, "request-2", &body),
             Err(BrokerFault::Denied)
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn policy_clock_remains_in_boot_domain_across_runtime_reopen() {
+        let fixture = Fixture::new("boot-clock-reopen");
+        let path = fixture.write_config(
+            "mesh",
+            false,
+            1_800_000_100,
+            false,
+            false,
+            1_800_000_100,
+            false,
+        );
+
+        let first = fixture.load(&path).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let first_sample = first.policy.time().unwrap().now_ms;
+        drop(first);
+
+        std::thread::sleep(Duration::from_millis(5));
+        let reopened = fixture.load(&path).unwrap();
+        let reopened_sample = reopened.policy.time().unwrap().now_ms;
+        assert!(reopened_sample > first_sample);
     }
 
     #[test]
