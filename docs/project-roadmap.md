@@ -8969,3 +8969,79 @@ control and grant calls, invalid/replayed/expired/oversized input, queue
 exhaustion and disconnect, stale-feed failure, and recovery where the external
 anchor advances before the journal write. The existing queue remains optional
 and main passes `None`; no key or feed source was invented.
+
+### GE12 current-tree isolated replay (2026-12-18)
+
+Revalidated on local main HEAD `0c06e436a584db77ef413b134f3656c7391979ae`.
+The focused isolated tests passed: `resource_graph_lease::durable_tests`
+13/13, `local_lease_coordinator::tests` 5/5, and
+`native_process::tests::reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit`
+1/1. Coverage includes durable lease renewal and restart fencing, release
+separated from measured reclamation, restart-recovered retained-memory samples,
+denial before lease creation in a modeled burst, and protected-service
+authorization after reopen. No live pressure was triggered.
+
+Handoff: OzmaOS owns durable lease renewal, fencing and retained-memory
+accounting; SDK owns RL1 fixtures; Ozagia B3 consumes host authority while
+keeping `taskClaim.claimEpoch`, host `leaseEpoch`, and
+`ResourceLease.fencing_token` distinct. Graphic Equalisation: recipient outcome
+is protected-service availability in isolated replay; contribution is durable
+renewal, fencing and restart-recoverable retained-memory accounting; alternative
+cost is a competing 4 GiB request waiting for fence/drain plus replay and
+recovery overhead. Evidence is model/fixture level: reservation release does
+not prove physical reclamation, and protected-service authorization replay does
+not demonstrate real backend recovery. Production O1 composition, SDK RL1 and
+Ozagia B3 integration remain open. No hosted run, publication, merge, tag or pin
+change.
+
+### CI consolidation current-tree integrated candidate (2026-12-18)
+
+Current local `main` HEAD `0c06e436a584db77ef413b134f3656c7391979ae` passed
+`scripts/preflight.sh` and `CI=true scripts/check.sh`. The integrated check
+passed 826 library tests, 77 binary tests, 26 SQLite tests, Clippy,
+release/musl builds, and all feature-gated guest helper builds (build-only).
+No source changes were made by the validation.
+
+Windows GNU shared-vector conformance passed 11/11 under Wine, including
+file-entry row and change-feed capacity, receipt and logical-byte capacity,
+settings and sequenced-log reopen/replay. The Windows workload-capacity
+selectors passed 2/2, covering pending starts/stops and a reopened Lost
+desired-Running record after policy reduction. Wine emitted its missing
+`wine32`/display diagnostics; both selected suites executed and exited zero.
+This is local Windows GNU/Wine evidence, not native Windows evidence.
+
+The same source HEAD passed `scripts/qemu-cgroup-v2-smoke.sh --p2` under QEMU
+8.2.2 with the provisional Linux 6.18.1 input. The strict report validator
+passed. Report `/tmp/ozmaos-ci-consolidation-0c06e43-p2/boot-report.json`
+SHA-256 `08e1df17d046eacee5b4fc28e290802e706cfcd7db5bee37def4b4fcc1eaeea3`,
+guest log SHA-256
+`ef0f21e3183245c00855ef948f679469ccf0ea17db260ec82b7ce8c3836dbc76`, and
+compressed initramfs SHA-256
+`5ea496b494969dc0d8235fdc63cc680ea5ca068511ac10fb0c17159b9dc9aa19`. It
+records one owner/effect, authenticated readiness retry, exact receipt replay
+after reopen, revoke/fence/drain, late-readiness denial, and cleanup. It also
+records `production_endpoint=false`, restart readmission unsupported, synthetic
+peer/grant policy, A4 grant unwired, and qualification `none`; this remains
+fixture evidence and does not close joined P2.
+
+The admitted-workload fixture from the historical failed hosted step was also
+rerun on this HEAD:
+`scripts/qemu-runtime-admitted-workload-e2e-smoke.sh` passed its signed-app
+Submit/Get/Stop path, exclusive-storage conflict/stop/reclaim case, and negative
+Submit denial without backend and budget configuration. Report
+`/tmp/ozmaos-ci-consolidation-0c06e43-admitted-e2e/runtime-admitted-workload-e2e-report.json`
+SHA-256 `03d118f13c9765c45456bc142c2b5649507ad7fdf0eb5bc4ae32f4bbb61c0a45`;
+positive and negative guest logs SHA-256
+`0d122a4ec6ade132435c3f9d84fddcfd81b649004afa71f2cbe9bbdcd5b0fbb5` and
+`0fe9131e59646dc510afb7fbe51cedbc8ee28887c79fa3ffb764f8c310e258f4`.
+Storage claim enforcement remains `observe_only`; classification is
+development-only and qualification `none`.
+
+No workflow was active when checked. The latest hosted O1 and 2C successes
+remain on their recorded separate SHAs, so this local candidate is not
+hosted-green. The previously recorded shared-ledger/path and QEMU fixture
+defects remain fixed by their later code/ledger changes; earlier package-source
+HTTP 403 and canceled macOS attempts were runner/setup issues recovered by
+reruns. Native Windows shared-vector acceptance and broader 2C remain open.
+Production O1 trust/composition, provider grants, restart readmission and
+joined P2 remain open. No hosted run, publication, merge, tag or pin change.
