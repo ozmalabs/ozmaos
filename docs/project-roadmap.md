@@ -8021,3 +8021,26 @@ Keep 2C `in_progress` for broader editions, provider parity, concurrency,
 retention, physical power-loss coverage and qualification. Keep O1 open for
 production trust/owner composition, backend restart adoption and joined
 controller P2. Do not infer those gates from the bounded green runs.
+
+### Integrated candidate update (2026-12-18)
+
+Latest remote `main` remains `0090e2753f8263328bec5d56d12c07ec67ab8c3c`;
+local `main` is `6a91711fa4ecd8b0e57ab8e1bb1100f35b9c9eeb`. Read-only GitHub
+reconciliation found no active workflow. O1 run `49975609313` at `bb94e76`
+and 2C run `49968692472` at `8ef3f9f` remain green, but neither covers this
+local head. No hosted run was started.
+
+The integrated `CI=true scripts/check.sh` passed on source HEAD
+`90ede00a3398393d0935de3e22ab2b17a6236ac4`; `scripts/preflight.sh` passed
+after the documentation-only follow-up. The cgroup v2 QEMU smoke passed after
+fixing its initramfs `/run` directory and capability-map assertion. Its report
+is `/tmp/ozmaos-current-90ede-p2-fixed/boot-report.json`, SHA-256
+`49802eaad3dc5a1a827782a59511c5e38878c23929425149d6f358584224c6e3`;
+development-only, qualification `none`. Earlier shared-ledger/path, Windows
+capacity, and QEMU admission failures were ledger/code/fixture defects and have
+documented fixes; the Ubuntu package HTTP 403 and canceled macOS job were
+runner/setup issues recovered by reruns. Current main remains a locally green,
+unpublished integrated candidate. O1 production trust/owner composition,
+backend restart adoption and joined P2 remain open; broader 2C provider,
+edition, concurrency, retention, power-loss and qualification gates remain
+open. No push, publication, merge, tag or pin change.
