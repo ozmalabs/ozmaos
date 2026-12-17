@@ -9063,3 +9063,54 @@ passed in the same native suite and SCM report; broader concurrency and
 retention bounds remain open.
 Production O1 trust/composition, provider grants, restart readmission and
 joined P2 remain open. No hosted run, publication, merge, tag or pin change.
+
+### 2C narrow provider/vector reconciliation (2026-12-18)
+
+At code candidate `abb2b6532ab5a86c9a731c0dcd181858db569bee`,
+`python3 scripts/run-storage-conformance.py --report
+/tmp/ozmaos-2c-reconciliation-abb2b65-storage.json` passed 49 of 50 checks.
+Report SHA-256 is
+`dfb3d551a6738cb227cb3f1e62001fd0fca75b17874f64095cb17b65a0042cce`. Core
+LocalItemStore, Core SQLite, and the Python SQLite reference passed the
+selected shared storage, request-ID conflict, file-entry snapshot/feed/mutation,
+capacity, settings/log, receipt, and byte-quota checks. The one reported skip is
+the Windows memory/SQLite provider selectors, which run in the native Windows
+host suite rather than this Linux runner.
+
+The Windows cell is evidenced by hosted run `49968692472` on
+`8ef3f9f62d9ecfea5deeab449cf44978468f1f1d`: its Windows host suite passed
+229 tests with 5 child-fixture tests ignored, including the shared file-entry,
+settings, receipt/logical-byte capacity, and sequenced-log vectors. The Windows
+host/SDK, shared vectors, their dependencies, workflow and manifests are
+unchanged through the current candidate. This reconciles the selected shared
+provider/vector slice across Core, Python, and native Windows. It does not close
+the full provider matrix, other-edition, broader concurrency/retention,
+physical power-loss, production authority, or qualification gates. Reported
+limitations also retain different provider-specific conflict receipts and the
+lack of an end-to-end changed-body request ID over the signed Windows pipe.
+
+
+### GE12 ownership handoff and isolated replay (2026-12-18)
+
+GE12 coordination is recorded as: OzmaOS owns durable lease renewal and
+retained-memory accounting; SDK owns RL1 fixtures; Ozagia B3 consumes host
+authority while keeping `taskClaim.claimEpoch`, host `leaseEpoch`, and
+`ResourceLease.fencing_token` separate.
+
+On local main HEAD `abb2b6532ab5a86c9a731c0dcd181858db569bee`, isolated replay
+passed `resource_graph_lease::durable_tests` 13/13,
+`local_lease_coordinator::tests` 5/5, and retained-memory sample receipt
+recovery across backend restart 1/1. Coverage includes restart/fencing, release
+separately from measured reclamation, a durable reclamation receipt, modeled
+pressure rejection before lease admission, and protected-service recovery
+across reopen/burst. No live pressure was triggered.
+
+Graphic Equalisation: recipient outcome is protected-service availability in
+isolated replay; contribution is durable lease authority, fencing and
+restart-recoverable retained-memory evidence; alternative cost is one synthetic
+4 GiB request delayed until competing capacity is fenced and drained, plus
+replay/recovery overhead. This is model/fixture evidence: release does not
+prove physical reclamation, and replay does not prove real protected-service
+recovery. Production O1 composition, SDK RL1 and Ozagia B3 integration remain
+open. Existing pins and approval gates are unchanged; no hosted run,
+publication, merge, tag or pin change.
