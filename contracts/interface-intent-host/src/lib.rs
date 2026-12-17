@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
+pub mod handoff;
+
 pub const HOST_SNAPSHOT_SCHEMA: &str = "org.ozma.interface-host-snapshot/1";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

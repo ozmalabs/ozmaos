@@ -7126,15 +7126,23 @@ snapshot schema; null probes for `extensions`, `geometry`, `memory_bytes`, and
 follow the companion draft's `$defs/id` boundary (schema SHA-256
 `fe002dbf9c4422eed9541f9123bcf3738dca47e2364264107853f1e40b78342f`): C0
 controls and whitespace-only values are rejected while U+0080 remains allowed.
-Six focused tests pass. The default provider returns `NoNativeObservationSource`
+The default provider returns `NoNativeObservationSource`
 instead of fabricating topology or capabilities.
 
 This does not observe a display, input/feedback device, accessibility bridge,
-permission, audience, mode, or resource budget. It does not prove realization,
-create authority, resolve intent, invalidate an active binding, or stage/retire
-a single effect writer. No I2 resolver, controller interface-intent consumer
-pilot, or T3 translation evidence was found in the current source plans, so I4
-and T4 remain blocked. The controller A2 labels are disambiguated in the host
-checkpoint: callback-graph A2 and SDK portable-app-crosswalk A2 are not the
+permission, audience, mode, or resource budget. A pure state model in
+`contracts/interface-intent-host/src/handoff.rs` invalidates its modeled writer
+on snapshot or authority revision change, stages only against the current
+snapshot/revision, and blocks successor activation until old-writer retirement
+is acknowledged. Old confirmations/deltas fail after invalidation; remapped or
+held inputs require release before the model rearms them. Its fixture is
+`docs/test-vectors/interface-writer-handoff-v1.json`; focused Rust coverage is
+10 tests across the snapshot and handoff model. The model has no native host
+source or effect callback: it does not disable a real UI writer, prove
+realization, create authority, resolve intent, or qualify single-writer host
+behavior. No I2 resolver, controller interface-intent consumer pilot, or T3
+translation evidence was found in the current source plans, so I4 and T4 remain
+blocked. The controller A2 labels are disambiguated in the host checkpoint:
+callback-graph A2 and SDK portable-app-crosswalk A2 are not the
 interface-intent pilot; controller UI-3/A3 is the closest unfinished shared
 trace work.

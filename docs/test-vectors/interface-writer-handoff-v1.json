@@ -1,0 +1,111 @@
+{
+  "schema": "org.ozma.interface-writer-handoff-test/1",
+  "description": "Pure candidate trace for snapshot invalidation, single-writer retirement, stale-event refusal, and held-input rearm. No effects are called.",
+  "source_fixture": "SDK conformance/golden/interface-intent-i0.json",
+  "source_fixture_sha256": "f8fe548623351207c2d6899e4bf29f54418210d2251eefb77ec7fb9e48749fa3",
+  "initial_snapshot": {
+    "schema": "org.ozma.interface-host-snapshot/1",
+    "snapshot_id": "snapshot-b-1",
+    "instance": "instance-b",
+    "generation": 1,
+    "captured_at": "2026-12-17T09:00:00Z",
+    "audience": "operator",
+    "mode": "normal",
+    "state_revision": "app-r7",
+    "topology": [
+      {
+        "id": "surface-b",
+        "kind": "display",
+        "trust": "local",
+        "availability": "available"
+      }
+    ],
+    "capabilities": {
+      "input": [
+        "pointer",
+        "keyboard"
+      ],
+      "feedback": [
+        "owner-receipt"
+      ],
+      "accessibility": [
+        "keyboard",
+        "screen-reader"
+      ]
+    },
+    "policy_revision": "policy-r2",
+    "preference_revision": "prefs-r3",
+    "resources": {
+      "memory_bytes": 8589934592,
+      "latency_budget_ms": 100
+    }
+  },
+  "successor_snapshot": {
+    "schema": "org.ozma.interface-host-snapshot/1",
+    "snapshot_id": "snapshot-b-2",
+    "instance": "instance-b",
+    "generation": 2,
+    "captured_at": "2026-12-17T09:01:00Z",
+    "audience": "operator",
+    "mode": "normal",
+    "state_revision": "app-r8",
+    "topology": [
+      {
+        "id": "surface-b",
+        "kind": "display",
+        "trust": "local",
+        "availability": "available"
+      }
+    ],
+    "capabilities": {
+      "input": [
+        "pointer",
+        "keyboard"
+      ],
+      "feedback": [],
+      "accessibility": [
+        "keyboard",
+        "screen-reader"
+      ]
+    },
+    "policy_revision": "policy-r2",
+    "preference_revision": "prefs-r3",
+    "resources": {
+      "memory_bytes": 8589934592,
+      "latency_budget_ms": 100
+    }
+  },
+  "initial_authority_revision": 1,
+  "successor_authority_revision": 1,
+  "initial_input_targets": {
+    "pointer": "studio.select",
+    "keyboard": "studio.navigate"
+  },
+  "successor_input_targets": {
+    "pointer": "studio.seek",
+    "keyboard": "studio.navigate"
+  },
+  "steps": [
+    "activate-writer-a",
+    "capture-confirmation-and-delta",
+    "hold-pointer",
+    "observe-generation-and-feedback-capability-change",
+    "reject-stale-confirmation-and-delta",
+    "stage-writer-b",
+    "refuse-activation-before-retirement-ack",
+    "acknowledge-writer-a-retirement",
+    "activate-writer-b",
+    "require-pointer-release-before-rearm"
+  ],
+  "expected": {
+    "snapshot_change": "invalidated",
+    "active_writer_after_change": null,
+    "retiring_writer_after_change": "writer-a",
+    "old_confirmation": "stale-confirmation",
+    "old_delta": "stale-delta",
+    "activation_before_retirement_ack": "retirement-pending",
+    "active_writer_after_ack": "writer-b",
+    "held_pointer_before_release": "release-required",
+    "pointer_after_release": "accepted-by-model"
+  }
+}
