@@ -8088,3 +8088,49 @@ provider-grant authorization chain, enable lifecycle effects, create the
 production resource-graph/backend owner, or close worker restart adoption and
 joined P2. No live pressure or hosted run occurred; approval gates are
 unchanged.
+
+### GE12 ownership and isolated replay revalidation (2026-12-18)
+
+Handoff recorded: OzmaOS owns durable host-lease renewal, fencing and retained-
+memory accounting; SDK owns RL1 fixtures; Ozagia B3 consumes the host authority
+while keeping task `claimEpoch` distinct from the host lease epoch and
+`ResourceLease.fencing_token`. The handoff adds no SDK renewal or reclamation
+authority.
+
+On worktree HEAD `fd0e0512d29ec36b4505a8bf08bf4d7900ad8def` (with separate
+uncommitted O1 protocol edits), isolated replay passed
+`resource_graph_lease::durable_tests` 13/13,
+`local_lease_coordinator::tests` 5/5, and
+`native_process::tests::reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit` 1/1. The coverage exercises restart/fencing, reservation release separately from measured reclamation, recovery of a retained-memory sample receipt, pressure rejection before lease creation in the modeled burst, and protected-service authorization after reopen. No live pressure was triggered.
+
+Graphic Equalisation: recipient outcome is protected-service availability in
+isolated replay; contribution is durable lease renewal and hold, host fencing,
+and restart-recoverable retained-memory receipt; alternative cost is one 4 GiB
+request delayed until a competing claim is fenced and drained, plus replay and
+recovery overhead. This remains model evidence: it establishes neither physical
+reclamation nor real protected-service recovery. Production O1 composition, SDK
+RL1 fixtures/integration and Ozagia B3 integration remain open. Existing
+safeguards and approval gates remain; no hosted run, publication, merge, tag or
+pin change.
+
+### O1 grant-issue protocol scaffold (2026-12-18)
+
+On worktree HEAD `fd0e0512d29ec36b4505a8bf08bf4d7900ad8def`, the separate
+pre-token grant-issue request now carries request ID, operation, dispatch ID
+and bounded TTL. Controller policy authorizes the authenticated peer and
+current dispatch; the membership-gated issuer delegates to the existing O1
+registry. A bounded queue and Unix-stream forwarding helper keep minting on
+the serialized owner. Focused tests passed 3/3 for request bounds, full-queue
+rejection and expiry before issuer invocation. `scripts/preflight.sh` and
+`CI=true scripts/check.sh` passed on this exact source tree: 820 ozmad library
+tests, 77 binary tests, 26 SQLite tests, Clippy, release/musl builds and
+build-only guest helpers.
+
+The transport is not yet composed into `run_local_runtime_listener`: no issue
+socket is bound or polled, and no live listener test verifies credential
+redaction, exact lost-reply retry, or fail-closed membership denial over the
+wire. This is a protocol scaffold only and does not deliver a token. O1 stays
+open for owner-loop integration, production trust/provisioning, provider-grant
+effect checks, lifecycle/backend composition, restart adoption and joined P2.
+No hosted run was started; no live pressure, publication, merge, tag or pin
+change occurred.

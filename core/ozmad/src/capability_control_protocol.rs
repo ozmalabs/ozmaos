@@ -23,8 +23,10 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 pub const CAPABILITY_CONTROL_SCHEMA_VERSION: u16 = 3;
+pub const O1_GRANT_ISSUE_SCHEMA_VERSION: u16 = 1;
 pub const MAX_CAPABILITY_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_ID_BYTES: usize = 128;
+const MAX_O1_GRANT_TTL_MS: u64 = 30_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -256,6 +258,97 @@ impl CapabilityControlRequest {
         })
         .map_err(|_| BrokerFault::InvalidRequest)
     }
+}
+
+/// Separate issuance intent used before the controller has an O1 bearer
+/// token. It carries no identity or authority claims; the authenticated peer
+/// and current dispatch are resolved by the serialized Ozmad owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct O1ControlGrantIssueRequest {
+    pub schema_version: u16,
+    pub request_id: String,
+    pub operation: CapabilityControlOperation,
+    pub dispatch_id: String,
+    pub ttl_ms: u64,
+}
+
+impl O1ControlGrantIssueRequest {
+    pub fn validate(&self) -> Result<(), BrokerFault> {
+        if self.schema_version != O1_GRANT_ISSUE_SCHEMA_VERSION
+            || !valid_request_id(&self.request_id)
+            || !valid_request_id(&self.dispatch_id)
+            || self.ttl_ms == 0
+            || self.ttl_ms > MAX_O1_GRANT_TTL_MS
+        {
+            return Err(BrokerFault::InvalidRequest);
+        }
+        let encoded = serde_json::to_vec(self).map_err(|_| BrokerFault::InvalidRequest)?;
+        if encoded.len().saturating_add(4) > MAX_CAPABILITY_CONTROL_FRAME_BYTES {
+            return Err(BrokerFault::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
+/// Successful issue replies contain the O1 bearer credential. Its debug form
+/// is redacted and its allocation is cleared when the response is dropped.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct O1ControlGrantIssueResponse {
+    pub schema_version: u16,
+    pub request_id: String,
+    pub result: Result<String, BrokerFault>,
+}
+
+impl std::fmt::Debug for O1ControlGrantIssueResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("O1ControlGrantIssueResponse")
+            .field("schema_version", &self.schema_version)
+            .field("request_id", &self.request_id)
+            .field("result", &self.result.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl Drop for O1ControlGrantIssueResponse {
+    fn drop(&mut self) {
+        if let Ok(token) = &mut self.result {
+            token.zeroize();
+        }
+    }
+}
+
+impl O1ControlGrantIssueResponse {
+    pub(crate) fn take_result(&mut self) -> Result<String, BrokerFault> {
+        std::mem::replace(&mut self.result, Err(BrokerFault::Unavailable))
+    }
+
+    pub fn validate_for(&self, request: &O1ControlGrantIssueRequest) -> Result<(), BrokerFault> {
+        if self.schema_version != O1_GRANT_ISSUE_SCHEMA_VERSION
+            || self.request_id != request.request_id
+            || self
+                .result
+                .as_ref()
+                .is_ok_and(|token| !valid_ozmad_control_authorization(token))
+        {
+            return Err(BrokerFault::InvalidRequest);
+        }
+        let encoded = serde_json::to_vec(self).map_err(|_| BrokerFault::InvalidRequest)?;
+        if encoded.len().saturating_add(4) > MAX_CAPABILITY_CONTROL_FRAME_BYTES {
+            return Err(BrokerFault::InvalidRequest);
+        }
+        Ok(())
+    }
+}
+
+fn valid_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_REQUEST_ID_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
 fn valid_ozmad_control_authorization(value: &str) -> bool {

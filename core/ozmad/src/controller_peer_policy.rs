@@ -232,7 +232,26 @@ impl ControllerPeerPolicy {
         request: &CapabilityControlRequest,
         record: &CapabilityDispatchRecord,
     ) -> Result<VerifiedControllerPeerContext, BrokerFault> {
-        let context = self.authorize(peer, request)?;
+        request.validate()?;
+        self.authorize_intent(
+            peer,
+            request.operation,
+            &request.payload.dispatch_id,
+            record,
+        )
+    }
+
+    /// Authenticate an issuance intent before an O1 token exists. All
+    /// controller and dispatch identity still comes from the kernel peer,
+    /// policy row, and persisted record.
+    pub(crate) fn authorize_intent(
+        &mut self,
+        peer: AuthenticatedPeerCredentials,
+        operation: CapabilityControlOperation,
+        dispatch_id: &str,
+        record: &CapabilityDispatchRecord,
+    ) -> Result<VerifiedControllerPeerContext, BrokerFault> {
+        let context = self.authorize_fields(peer, operation, dispatch_id)?;
         record.validate().map_err(|_| BrokerFault::Denied)?;
         if context.controller_id != record.controller_id
             || context.dispatch_id != record.dispatch_id
@@ -258,17 +277,28 @@ impl CapabilityControlAuthorizer for ControllerPeerPolicy {
         request: &CapabilityControlRequest,
     ) -> Result<Self::Context, BrokerFault> {
         request.validate()?;
+        self.authorize_fields(peer, request.operation, &request.payload.dispatch_id)
+    }
+}
+
+impl ControllerPeerPolicy {
+    fn authorize_fields(
+        &self,
+        peer: AuthenticatedPeerCredentials,
+        operation: CapabilityControlOperation,
+        dispatch_id: &str,
+    ) -> Result<ControllerPeerContext, BrokerFault> {
         let peer = peer.credentials();
         let binding = self.binding(peer).ok_or(BrokerFault::Denied)?;
-        if !binding.operations.contains(&request.operation) {
+        if !binding.operations.contains(&operation) {
             return Err(BrokerFault::Denied);
         }
         Ok(ControllerPeerContext {
             controller_id: binding.controller_id.clone(),
             peer_uid: peer.uid,
             peer_gid: peer.gid,
-            operation: request.operation,
-            dispatch_id: request.payload.dispatch_id.clone(),
+            operation,
+            dispatch_id: dispatch_id.to_owned(),
         })
     }
 }

@@ -11,7 +11,9 @@ use crate::broker::BrokerFault;
 use crate::capability_control_authority::{
     CapabilityDispatchResolver, O1ControlGrantVerifier, ResolvedCapabilityDispatch,
 };
-use crate::capability_control_protocol::{CapabilityControlOperation, CapabilityControlRequest};
+use crate::capability_control_protocol::{
+    CapabilityControlOperation, CapabilityControlRequest, O1ControlGrantIssueRequest,
+};
 use crate::capability_dispatch::{QualifiedRef, SdkServiceDispatchLease};
 use crate::controller_peer_policy::{
     ControllerPeerContext, ControllerPeerPolicy, VerifiedControllerPeerContext,
@@ -497,12 +499,11 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
         peer_policy: &mut ControllerPeerPolicy,
         dispatches: &mut R,
         peer: crate::broker::AuthenticatedPeerCredentials,
-        request: &CapabilityControlRequest,
-        ttl_ms: u64,
+        request: &O1ControlGrantIssueRequest,
     ) -> Result<O1ControlGrantToken, BrokerFault> {
         request.validate()?;
-        let dispatch = dispatches.resolve(&request.payload.dispatch_id)?;
-        if dispatch.record.dispatch_id != request.payload.dispatch_id {
+        let dispatch = dispatches.resolve(&request.dispatch_id)?;
+        if dispatch.record.dispatch_id != request.dispatch_id {
             return Err(BrokerFault::Denied);
         }
         if dispatch.recovery_required
@@ -518,9 +519,19 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
         {
             return Err(BrokerFault::Unavailable);
         }
-        let verified_peer = peer_policy.authorize_dispatch(peer, request, &dispatch.record)?;
-        self.issue_for_control_intent(&verified_peer, &dispatch, &request.request_id, ttl_ms)
-            .map_err(map_store_error)
+        let verified_peer = peer_policy.authorize_intent(
+            peer,
+            request.operation,
+            &request.dispatch_id,
+            &dispatch.record,
+        )?;
+        self.issue_for_control_intent(
+            &verified_peer,
+            &dispatch,
+            &request.request_id,
+            request.ttl_ms,
+        )
+        .map_err(map_store_error)
     }
 
     #[allow(clippy::explicit_auto_deref)] // AEAD append-tag API requires Vec's Extend impl.
@@ -1386,17 +1397,19 @@ mod tests {
                 uid: 41001,
                 gid: 41001,
             });
-        let request = request(
-            CapabilityControlOperation::Start,
-            "request-authenticated",
-            &format!("{TOKEN_PREFIX}{}", "A".repeat(43)),
-        );
+        let request = O1ControlGrantIssueRequest {
+            schema_version: crate::capability_control_protocol::O1_GRANT_ISSUE_SCHEMA_VERSION,
+            request_id: "request-authenticated".into(),
+            operation: CapabilityControlOperation::Start,
+            dispatch_id: "dispatch-1".into(),
+            ttl_ms: 5000,
+        };
         let token = registry
-            .issue_for_authenticated_request(&mut policy, &mut dispatches, peer, &request, 5000)
+            .issue_for_authenticated_request(&mut policy, &mut dispatches, peer, &request)
             .unwrap();
 
         let verified_peer = policy
-            .authorize_dispatch(
+            .authorize_intent(
                 crate::broker::test_authenticated_peer_credentials(
                     crate::broker::PeerCredentials {
                         pid: 44,
@@ -1404,17 +1417,38 @@ mod tests {
                         gid: 41001,
                     },
                 ),
-                &request,
+                request.operation,
+                &request.dispatch_id,
                 &resolved().record,
             )
             .unwrap();
+        let control_request = CapabilityControlRequest {
+            schema_version: crate::capability_control_protocol::CAPABILITY_CONTROL_SCHEMA_VERSION,
+            request_id: request.request_id.clone(),
+            operation: request.operation,
+            context: crate::capability_control_protocol::CapabilityControlContext {
+                ozmad_control_authorization:
+                    crate::capability_control_protocol::OzmadControlAuthorizationContext {
+                        version: 1,
+                        grants: vec![
+                            crate::capability_control_protocol::OzmadControlAuthorizationEntry {
+                                provider: authorities().1,
+                                token: token.expose_for_delivery().to_owned(),
+                            },
+                        ],
+                    },
+            },
+            payload: crate::capability_control_protocol::CapabilityDispatchTarget {
+                dispatch_id: request.dispatch_id.clone(),
+            },
+        };
         registry
             .verify(
                 &authorities().1,
                 token.expose_for_delivery(),
                 verified_peer.controller(),
                 &resolved(),
-                &request,
+                &control_request,
             )
             .unwrap();
 
@@ -1430,13 +1464,12 @@ mod tests {
                 &mut FixedDispatchResolver(resolved()),
                 denied_peer,
                 &request,
-                5000,
             ),
             Err(BrokerFault::Denied)
         ));
 
         let mut wrong_dispatch = request.clone();
-        wrong_dispatch.payload.dispatch_id = "dispatch-other".into();
+        wrong_dispatch.dispatch_id = "dispatch-other".into();
         assert!(matches!(
             registry.issue_for_authenticated_request(
                 &mut policy,
@@ -1449,7 +1482,6 @@ mod tests {
                     },
                 ),
                 &wrong_dispatch,
-                5000,
             ),
             Err(BrokerFault::Denied)
         ));

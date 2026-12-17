@@ -92,6 +92,8 @@ pub mod native_process;
 pub mod node_identity;
 pub mod o1_capacity_link;
 pub mod o1_control_grants;
+#[cfg(unix)]
+pub mod o1_grant_issue_protocol;
 pub mod o1_runtime_authority;
 pub mod o1_token_keyring;
 pub mod ozma_log;
