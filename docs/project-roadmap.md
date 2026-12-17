@@ -7540,3 +7540,38 @@ result does not create hosted evidence for `2333d55` or the worktree changes.
 No workflow was active when inspected. The 2C and O1 qualifications remain
 bounded to their recorded candidates; O1 production lifecycle trust,
 restart-domain reconciliation, and joined controller P2 remain open.
+
+### 2C/O1 local integrated checkpoint after CI reconciliation (2026-12-17)
+
+The reviewed Windows capacity regression from 2C candidate
+`8ef3f9f62d9ecfea5deeab449cf44978468f1f1d` was carried into the current local
+main as commit `d900dd5ce7a954418f6adb8ece8e7a1fad91c898`; this is a focused
+test carry-forward, not a branch merge. The test covers service reopen after
+the host active-workload limit is reduced: a desired-Running record recovered
+as Lost still consumes a slot, a denied Submit does not mutate journal/replay
+state or launch work, and an authorized Stop releases the slot for a later
+reservation. Windows GNU execution under Wine passed 1/1 with
+`CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine`; SHA-256 of
+`platform/windows-host/src/workload_process.rs` is
+`14f0c5680a1506a15ec639b4a57533a9e74e300c022c4b63e848dc56af23eabc`.
+Invoking the Windows binary without Cargo's Wine runner returned Exec format
+error before test execution; that invocation issue was corrected by specifying
+the runner. Wine emitted its environment warnings, but the selected test passed.
+
+On the exact source tree including that test, `scripts/preflight.sh` and
+`CI=true scripts/check.sh` passed: workspace tests, 26 SQLite tests, Clippy,
+release and musl builds, and feature-gated helper builds. Helpers were
+build-only. Hosted run `49968692472` remains native evidence for the separate
+2C candidate at `8ef3f9f`; O1 run `49975609313` remains evidence for
+`bb94e76`. Both are terminal green with 17 successful jobs. They do not form a
+hosted result for this local combined tree, and no hosted run was started.
+Earlier failures remain classified by their evidence: the Ubuntu package-feed
+HTTP 403 was a runner/setup failure recovered by retrying the failed O1 job;
+the QEMU denied-admission fixture was a code failure corrected at `d5c6030`;
+the shared-ledger/path defect was fixed at `c93d7c8` and its follow-up passed.
+
+The remaining 2C gates are broader editions, provider/concurrency/retention
+coverage, physical power-loss evidence, and qualification. O1 still needs
+production trust and single-owner composition, backend restart adoption, and
+joined controller P2. The local combined candidate is not published or merged;
+the SDK worker retains lease-contract ownership and SDK pins remain fixed.
