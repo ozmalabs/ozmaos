@@ -7950,3 +7950,51 @@ reclaimed. Real cgroup measurement, physical reclamation, protected-service
 backend recovery, staged-fence receipt support, production O1 composition, SDK
 RL1 and Ozagia B3 integration remain open. Keep this ledger gate blocked and
 preserve all pins and approval gates; no hosted run, publication, merge or tag.
+
+### Consolidated CI candidate reconciliation (2026-12-17)
+
+After fetching `origin/main` at `0090e2753f8263328bec5d56d12c07ec67ab8c3c`,
+local `main` is `84ed6014343c455375926eb2cabdfef83c847e6c`, 28 commits ahead.
+No hosted run was active. O1 run `49975609313` at
+`bb94e76d5c9741b9c657db1d1e4a5ef651064f12` and 2C run `49968692472` at
+`8ef3f9f62d9ecfea5deeab449cf44978468f1f1d` are terminal green, 17/17 jobs
+each, but neither run validates current `main`. The 2C Windows report passed
+`file_entry_capacity_boundary` and `workload_active_admission_capacity` in 41
+cases / 61 stages (report SHA-256
+`f961f2da97c0fa1d08cc13c6d8debb1632fba6c11c8dbcbbb825a87cbad2244b`). The
+bounded Windows result does not close the remaining 2C scope.
+
+The recent shared-ledger and QEMU failures were code, ledger or fixture defects:
+run `49954842479` rejected an unknown I4 host-snapshot prerequisite;
+`49961586884` used a stale resource-graph evidence path, corrected by `c93d7c`
+and followed by successful `49965177625`; StatusRead runs `49949405395` and
+`49953288846` rejected workload artifact/fixture state and missed app completion
+reports, corrected by `e544e33` and `3a08a43`; and admitted-workload run
+`49968268988` denied Submit because its fixture omitted O1 trust, corrected by
+`d5c6030` and the hard-admission fixture change `7fd55dd`. The Ubuntu package
+repository HTTP 403 and canceled macOS attempt were runner/setup issues recovered
+by successful reruns. No hosted run was started for the current local head.
+
+On the current source candidate, `scripts/preflight.sh` and
+`CI=true scripts/check.sh` passed, including workspace tests, 26 SQLite tests,
+Clippy, release/musl builds and build-only helpers. The first local check exposed
+one Clippy `unnecessary_map_or`, fixed before the green rerun. A current-head
+QEMU 8.2.2 smoke then passed positive Submit/Get/Stop and exclusive-storage
+conflict/reclaim, plus negative Submit denial without backend/budget config.
+Report `/tmp/ozmaos-current-84ed-qemu/runtime-admitted-workload-e2e-report.json`
+SHA-256 `e2cf37d74df18b09a7b9a715b2e4e1a1f8053de43c10a1e111e0381d2c63a82b`;
+positive and negative guest-log SHA-256 values are
+`ad9ba94e60505e8abced271bb8fcea4453875bd12dbca2525af46736bd4ffabb` and
+`3af9735934d656ab05c4d894890ec47e1464df71dd3b2694996e96ae9f7f759c`. Input,
+runner, initramfs and log digests were independently rechecked. The evidence is
+development-only, storage enforcement `observe_only`, qualification `none`; no
+live pressure was triggered. An initial invocation stopped before boot because
+the host kernel symlink was root-readable only; a readable copy of that same
+kernel was used, so this was local input permissions rather than a QEMU fixture
+or runner failure.
+
+The integrated local candidate is green, but no hosted run attests its SHA.
+Keep 2C `in_progress` for broader editions, provider parity, concurrency,
+retention, physical power-loss coverage and qualification. Keep O1 open for
+production trust/owner composition, backend restart adoption and joined
+controller P2. Do not infer those gates from the bounded green runs.
