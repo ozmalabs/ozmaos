@@ -8864,8 +8864,8 @@ main merge, SDK work or pin change.
 
 Current integrated local candidate is source base
 `fab3ca8dcbc8020ee7828add9e0054894b8da7ef` plus implementation diff
-SHA-256 `ee6b119fb4e4fb7b0a163cb5f6c04703b4df3d6a9ff43745a805a58a4f62aaf4`,
-committed locally as `0b9a9a0e10acaad218627796fe9864de4cdca640`.
+SHA-256 `a2d2b48ae43bbc7395cc4a7965534366cf021ca4812bbd63273a6bca9848071c`,
+implementation committed locally as `8d6db6906921c3b850016145a60dff8dfb308103`.
 `scripts/preflight.sh`, `CI=true scripts/check.sh` (825 workspace library
 tests, 77 binary tests, 26 SQLite tests, Clippy, release/musl builds and
 build-only guest helpers), and `cargo check -j1 -p ozmad --bin ozmad` passed.
