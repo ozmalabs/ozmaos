@@ -7611,3 +7611,27 @@ seconds warm, with Cargo build falling from 41 seconds to below one second;
 the positive and negative fresh guest boots remained 7 seconds each. This is
 one cold/warm pair, not a stable RTT budget. Storage accounting remains
 `observe_only`, and the guest replay did not trigger live host pressure.
+
+### GE12 current-tree isolated replay (2026-12-17)
+
+At local `main` HEAD `74c3a0c72c20f9c7f14712b31bdaa7ef05e3abee`,
+`cargo test -p ozmad resource_graph_lease::durable_tests --lib -- --test-threads=1` passed 12/12. This includes durable lease renewal and restart
+fencing with separate lease and OS fencing epochs, changed-boot invalidation
+and fresh-observation requirement, fence/drain reservation release without a
+physical reclamation claim, and protected-service authorization across journal
+reopen and a synthetic burst. The burst denies the fifth claim before creating
+a lease. This is isolated model replay; no live pressure was triggered.
+
+Handoff remains: OzmaOS owns durable renewal, fencing and host retained-memory
+accounting; SDK owns RL1 fixtures; Ozagia B3 consumes host authority while
+keeping `taskClaim.claimEpoch` distinct from `leaseEpoch` and
+`ResourceLease.fencing_token`. Recipient outcome: protected-service reservation
+remains authorizable in replay. Contribution: reserve, durable lease hold,
+boot-scoped time, and explicit fencing/drain before reservation reuse.
+Alternative cost: one 4 GiB request waits for a competing claim to be fenced and
+drained, plus replay and recovery overhead. Admission requires fresh capacity
+observations after boot change. Reservation release is not measured memory
+reclamation; no retained-byte measurement source or reclamation receipt exists.
+Real backend protected-service recovery, production O1 composition, SDK RL1
+integration and Ozagia B3 integration remain open. SDK pins are unchanged; no
+publication, merge, tag or approval gate was altered.
