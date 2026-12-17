@@ -9837,3 +9837,14 @@ success on `8ef3f9f62d9ecfea5deeab449cf44978468f1f1d`. Neither includes this
 candidate. Read-only `gh run list --status in_progress` returned no active runs.
 The exact candidate has not had hosted validation; exposing it to CI requires a
 CI-visible ref and publication, which is outside the current authorization.
+
+### Exact local integrated candidate revalidation (2026-12-18)
+
+At source HEAD `d452203858fc7e94ee9bafc5f19fbab1d074805b`,
+`CI=true CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=/applications/data/projects/ozmadev/ozmaos/target scripts/check.sh`
+exited 0 with `result=passed local Rust and profile checks`. This covered
+preflight and ledger checks, all workspace tests, full SQLite provider tests,
+Clippy, release/musl builds, and build-only guest helpers. O1 capacity changed-
+boot replay and the GE12 lease renewal/fencing/reclamation-receipt selectors
+passed within the workspace. This is local development evidence; it does not
+replace hosted Windows, QEMU, or whole-candidate hosted CI evidence.
