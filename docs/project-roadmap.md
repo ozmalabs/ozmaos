@@ -8156,3 +8156,9 @@ guest helpers; `scripts/preflight.sh` passed.
 This does not complete O1. Production trust provisioning, A4 provider-grant
 effect checks, lifecycle/backend composition, restart adoption and joined P2
 remain open. No hosted run, publication, merge, tag or pin change.
+
+### O1 grant-issue lost-reply transport replay (2026-12-18)
+
+`broker_listener::tests::forwarded_grant_issue_retry_after_lost_reply_reuses_owner_token` passed 1/1. It drops the first framed reply, retries the exact issue request on a new socket, and receives the same token from the same serialized owner. The test issuer keeps an in-memory idempotency record; durable exact-retry behavior is separately covered by O1 registry reopen tests. On this source tree, preflight and the full local check passed: 823 library tests, 77 binary tests, 26 SQLite tests, Clippy, release/musl builds and build-only helpers.
+
+The socket’s production-membership success path and journal-backed lost-reply round trip remain unverified. O1 trust provisioning, provider-effect gate, lifecycle/backend composition and joined P2 remain open. No hosted workflow or publication action occurred.

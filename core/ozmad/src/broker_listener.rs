@@ -1627,6 +1627,156 @@ mod tests {
     }
 
     #[test]
+    fn forwarded_grant_issue_retry_after_lost_reply_reuses_owner_token() {
+        use crate::capability_control_protocol::{
+            bounded_runtime_forwarder, CapabilityControlAuthorizer, O1ControlGrantIssueRequest,
+            O1ControlGrantIssueResponse,
+        };
+        use crate::o1_control_grants::O1ControlGrantToken;
+        use crate::o1_grant_issue_protocol::{
+            bounded_o1_grant_issue_forwarder, O1ControlGrantIssuer,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        const TOKEN: &str = "ozc1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        struct RetryIssuer {
+            shutdown: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+            issued: Option<(O1ControlGrantIssueRequest, String)>,
+        }
+
+        impl O1ControlGrantIssuer for RetryIssuer {
+            fn issue(
+                &mut self,
+                _: crate::broker::AuthenticatedPeerCredentials,
+                request: &O1ControlGrantIssueRequest,
+            ) -> Result<O1ControlGrantToken, BrokerFault> {
+                let token = match &self.issued {
+                    Some((prior, token)) if prior == request => token.clone(),
+                    Some(_) => return Err(BrokerFault::Denied),
+                    None => {
+                        self.issued = Some((request.clone(), TOKEN.to_owned()));
+                        TOKEN.to_owned()
+                    }
+                };
+                if self.calls.fetch_add(1, Ordering::AcqRel) + 1 == 2 {
+                    self.shutdown.store(true, Ordering::Release);
+                }
+                Ok(O1ControlGrantToken::test_token(token))
+            }
+        }
+
+        impl CapabilityControlAuthorizer for RetryIssuer {
+            type Context = ();
+
+            fn preflight(
+                &mut self,
+                _: crate::broker::AuthenticatedPeerCredentials,
+            ) -> Result<(), BrokerFault> {
+                Err(BrokerFault::Denied)
+            }
+
+            fn authorize(
+                &mut self,
+                _: crate::broker::AuthenticatedPeerCredentials,
+                _: &crate::capability_control_protocol::CapabilityControlRequest,
+            ) -> Result<Self::Context, BrokerFault> {
+                Err(BrokerFault::Denied)
+            }
+        }
+
+        let dir = private_dir("forwarded-o1-grant-issue-retry");
+        let broker = BrokerListener::bind(dir.join("broker.sock"), Duration::from_secs(1)).unwrap();
+        let control =
+            BrokerListener::bind(dir.join("control.sock"), Duration::from_secs(1)).unwrap();
+        let issue = BrokerListener::bind(dir.join("issue.sock"), Duration::from_secs(1)).unwrap();
+        let issue_path = dir.join("issue.sock");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (control_forwarder, control_owner) = bounded_runtime_forwarder(2).unwrap();
+        let (issue_forwarder, issue_owner) = bounded_o1_grant_issue_forwarder(2).unwrap();
+        let run_shutdown = Arc::clone(&shutdown);
+        let issuer_shutdown = Arc::clone(&shutdown);
+        let issuer_calls = Arc::clone(&calls);
+        let server = thread::spawn(move || {
+            let mut broker_authorizer = Deny;
+            let mut broker_handler = MustNotRun;
+            broker
+                .run_with_forwarded_capability_control_and_runtime_and_grant_issue(
+                    &run_shutdown,
+                    &mut broker_authorizer,
+                    &mut broker_handler,
+                    || {
+                        ready_tx.send(()).map_err(|_| {
+                            io::Error::new(io::ErrorKind::BrokenPipe, "ready receiver closed")
+                        })
+                    },
+                    ForwardedRuntimeO1Owner {
+                        control: ForwardedCapabilityControlOwner {
+                            listener: control,
+                            forwarder: control_forwarder,
+                            request_owner: control_owner,
+                            authorizer: RetryIssuer {
+                                shutdown: issuer_shutdown,
+                                calls: issuer_calls,
+                                issued: None,
+                            },
+                            handler:
+                                crate::capability_control_authority::DenyAllCapabilityControlHandler,
+                        },
+                        grant_issue: ForwardedO1GrantIssueOwner {
+                            listener: issue,
+                            forwarder: issue_forwarder,
+                            request_owner: issue_owner,
+                        },
+                    },
+                    |_authorizer, o1_handler, _runtime_handler, context, request| {
+                        crate::capability_control_protocol::CapabilityControlHandler::handle(
+                            o1_handler, context, request,
+                        )
+                    },
+                )
+                .unwrap();
+        });
+        ready_rx.recv().unwrap();
+
+        let request = O1ControlGrantIssueRequest {
+            schema_version: crate::capability_control_protocol::O1_GRANT_ISSUE_SCHEMA_VERSION,
+            request_id: "grant-lost-reply-exact-retry".into(),
+            operation: crate::capability_control_protocol::CapabilityControlOperation::Start,
+            dispatch_id: "dispatch-1".into(),
+            ttl_ms: 5000,
+        };
+        let body = serde_json::to_vec(&request).unwrap();
+        let mut first = UnixStream::connect(&issue_path).unwrap();
+        first
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        first.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+        first.write_all(&body).unwrap();
+        drop(first);
+
+        let mut retry = UnixStream::connect(&issue_path).unwrap();
+        retry
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        retry.write_all(&(body.len() as u32).to_be_bytes()).unwrap();
+        retry.write_all(&body).unwrap();
+        let mut prefix = [0; 4];
+        retry.read_exact(&mut prefix).unwrap();
+        let mut response_body = vec![0; u32::from_be_bytes(prefix) as usize];
+        retry.read_exact(&mut response_body).unwrap();
+        let response: O1ControlGrantIssueResponse = serde_json::from_slice(&response_body).unwrap();
+        assert_eq!(response.request_id, request.request_id);
+        assert_eq!(response.result, Ok(TOKEN.to_owned()));
+        server.join().unwrap();
+        assert_eq!(calls.load(Ordering::Acquire), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn forwarded_o1_authorized_fixture_uses_one_owner_for_peer_dispatch_grant_receipt_and_effect() {
         use crate::capability_control_authority::{
             O1ControlGrantVerifier, ResolvedCapabilityDispatch, TrustedCapabilityControlAuthorizer,
