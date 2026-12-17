@@ -7138,3 +7138,7 @@ later trial begins. The begin, commit, and rollback crash matrices now run the
 transaction methods through an injected persistence seam, so descriptor and
 explicit approval/fallback checks execute before each cut instead of mutating
 journal fields directly.
+
+### 3A hosted candidate verification (2026-12-17)
+
+Rust Core run `49939857531` on candidate `50ef0d9` passed all 17 workflow jobs, including Core local conformance, Core/QEMU, provisional 3A ML-DSA trial recovery, native Windows SCM lifecycle, Windows/macOS SDK tests, and the complete signed-app StatusRead matrix. The retained Windows SCM report SHA-256 is `05819273d776639b5249cd35aedd728974d2956c36dbbdb451f2194752f5355f`; local validation passed and records 41 cases, 61 stages, `failure=null`, `cleanup=passed`, and `qualification=none`. The QEMU 3A trial-recovery artifact has workflow artifact digest `sha256:c0fdf2d4445107197546f0635223456d2e173d9228105e00643d814bc553e115`. This is hosted development verification only: provisional kernel and test-signer inputs remain, and physical power-loss durability and production boot/health authority are still open.
