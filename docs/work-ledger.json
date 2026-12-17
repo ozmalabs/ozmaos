@@ -3481,10 +3481,11 @@
         "docs/test-vectors/interface-host-snapshot-v1.json",
         "docs/project-roadmap.md",
         "/applications/data/projects/ozmadev/ozma-sdk-coherence/spec/schemas/display/interface-host-snapshot-v1.schema.json",
+        "/applications/data/projects/ozmadev/ozma-sdk-coherence/spec/schemas/display/interface-intent-draft-1.schema.json",
         "/applications/data/projects/ozmadev/ozma-sdk-coherence/conformance/golden/interface-intent-i0.json"
       ],
       "limitations": [
-        "Typed value types strictly deserialize the draft host snapshot's closed objects and validate required values and timestamp syntax. The copied shared I0 host snapshot vector round-trips and schema-permitted resource extensions are retained. The fixture provider labels its result simulated; the default provider fails with NoNativeObservationSource. This is only contract/provider scaffolding, not I0/I2 consumer evidence or host qualification.",
+        "Typed value types strictly deserialize the draft host snapshot's closed objects and validate required values and timestamp syntax. Optional typed fields may be absent but explicit null is rejected for extensions, geometry, memory_bytes, and latency_budget_ms. The copied shared I0 host snapshot vector round-trips and was validated against the registered host snapshot JSON Schema with format checking; four optional-null probes fail that schema. ID-like fields match companion interface-intent-draft-1 $defs/id boundaries (whitespace-only and C0 rejected, U+0080 allowed). Six focused Rust tests pass. The fixture provider labels its result simulated; the default provider fails with NoNativeObservationSource. This is only contract/provider scaffolding, not I0/I2 consumer evidence or host qualification.",
         "No native topology, device, permission, accessibility, audience/mode, or resource observer is implemented. Snapshot fields do not establish authority or realized UI. Binding invalidation, fresh-generation successor staging, old-writer retirement, and single-writer effects remain unimplemented pending the resolver/consumer contract. I4 and dependent T4 remain blocked; no approval or SDK pin changes are made."
       ]
     }

@@ -27,7 +27,11 @@ pub struct HostSnapshot {
     pub policy_revision: String,
     pub preference_revision: String,
     pub resources: HostResources,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub extensions: Option<Map<String, Value>>,
 }
 
@@ -38,7 +42,11 @@ pub struct TopologySurface {
     pub kind: String,
     pub trust: String,
     pub availability: SurfaceAvailability,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub geometry: Option<Map<String, Value>>,
 }
 
@@ -66,9 +74,17 @@ pub struct HostCapabilities {
 /// additional resource measurements, which are preserved as opaque JSON.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostResources {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub memory_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_non_null",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub latency_budget_ms: Option<u64>,
     #[serde(flatten)]
     pub additional: BTreeMap<String, Value>,
@@ -77,7 +93,7 @@ pub struct HostResources {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotValidationError {
     WrongSchema,
-    EmptyField(&'static str),
+    InvalidIdentifier(&'static str),
     InvalidTimestamp,
     InvalidResourceName,
 }
@@ -99,7 +115,7 @@ impl HostSnapshot {
             ("preference_revision", self.preference_revision.as_str()),
         ] {
             if !valid_identifier(value) {
-                return Err(SnapshotValidationError::EmptyField(field));
+                return Err(SnapshotValidationError::InvalidIdentifier(field));
             }
         }
         if !valid_rfc3339(&self.captured_at) {
@@ -112,7 +128,7 @@ impl HostSnapshot {
                 ("topology.trust", surface.trust.as_str()),
             ] {
                 if !valid_identifier(value) {
-                    return Err(SnapshotValidationError::EmptyField(field));
+                    return Err(SnapshotValidationError::InvalidIdentifier(field));
                 }
             }
         }
@@ -126,7 +142,7 @@ impl HostSnapshot {
             .chain(&self.capabilities.device_evidence)
         {
             if !valid_identifier(value) {
-                return Err(SnapshotValidationError::EmptyField("capability"));
+                return Err(SnapshotValidationError::InvalidIdentifier("capability"));
             }
         }
         for name in self.resources.additional.keys() {
@@ -141,7 +157,20 @@ impl HostSnapshot {
 fn valid_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.chars().any(|c| !c.is_whitespace())
-        && !value.chars().any(char::is_control)
+        && !value
+            .chars()
+            .any(|c| ('\u{0000}'..='\u{001f}').contains(&c))
+}
+
+/// `Option<T>` normally accepts an explicit JSON null as `None`. The draft
+/// schema permits these fields to be omitted, but if present requires their
+/// concrete type, so invoke `T`'s deserializer directly and reject null.
+fn deserialize_present_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 fn valid_rfc3339(value: &str) -> bool {
@@ -343,6 +372,41 @@ mod tests {
     }
 
     #[test]
+    fn optional_schema_fields_may_be_absent_but_not_explicitly_null() {
+        let mut missing_fields = serde_json::to_value(fixture()).unwrap();
+        missing_fields.as_object_mut().unwrap().remove("extensions");
+        missing_fields["topology"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("geometry");
+        missing_fields["resources"]
+            .as_object_mut()
+            .unwrap()
+            .remove("memory_bytes");
+        missing_fields["resources"]
+            .as_object_mut()
+            .unwrap()
+            .remove("latency_budget_ms");
+        assert!(serde_json::from_value::<HostSnapshot>(missing_fields).is_ok());
+
+        let mut null_extensions = serde_json::to_value(fixture()).unwrap();
+        null_extensions["extensions"] = Value::Null;
+        assert!(serde_json::from_value::<HostSnapshot>(null_extensions).is_err());
+
+        let mut null_geometry = serde_json::to_value(fixture()).unwrap();
+        null_geometry["topology"][0]["geometry"] = Value::Null;
+        assert!(serde_json::from_value::<HostSnapshot>(null_geometry).is_err());
+
+        let mut null_memory = serde_json::to_value(fixture()).unwrap();
+        null_memory["resources"]["memory_bytes"] = Value::Null;
+        assert!(serde_json::from_value::<HostSnapshot>(null_memory).is_err());
+
+        let mut null_latency = serde_json::to_value(fixture()).unwrap();
+        null_latency["resources"]["latency_budget_ms"] = Value::Null;
+        assert!(serde_json::from_value::<HostSnapshot>(null_latency).is_err());
+    }
+
+    #[test]
     fn invalid_required_fields_and_timestamps_are_rejected() {
         let mut snapshot = fixture();
         snapshot.captured_at = "2026-02-30T09:00:00Z".into();
@@ -354,13 +418,22 @@ mod tests {
         snapshot.mode = "\n".into();
         assert_eq!(
             snapshot.validate(),
-            Err(SnapshotValidationError::EmptyField("mode"))
+            Err(SnapshotValidationError::InvalidIdentifier("mode"))
         );
         let mut snapshot = fixture();
         snapshot.schema = "org.ozma.interface-host-snapshot/2".into();
         assert_eq!(
             snapshot.validate(),
             Err(SnapshotValidationError::WrongSchema)
+        );
+        let mut snapshot = fixture();
+        snapshot.mode = "\u{0080}".into();
+        assert_eq!(snapshot.validate(), Ok(()));
+        let mut snapshot = fixture();
+        snapshot.mode = "\u{001f}".into();
+        assert_eq!(
+            snapshot.validate(),
+            Err(SnapshotValidationError::InvalidIdentifier("mode"))
         );
     }
 

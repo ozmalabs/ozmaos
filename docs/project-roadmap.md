@@ -7118,9 +7118,16 @@ scaffold. Its typed snapshot follows the registered SDK draft
 copied host snapshot is taken from the shared I0 fixture (fixture SHA-256
 `f8fe548623351207c2d6899e4bf29f54418210d2251eefb77ec7fb9e48749fa3`) and is
 returned only with `simulated-fixture` provenance. Strict closed-object fields,
-required values, and timestamp shape are validated; schema-permitted resource
-extensions are preserved. The default provider returns
-`NoNativeObservationSource` instead of fabricating topology or capabilities.
+required values, and timestamp shape are validated; optional typed fields may
+be absent but reject explicit `null`, and schema-permitted resource extensions
+are preserved. The I0 host snapshot validates against the registered host
+snapshot schema; null probes for `extensions`, `geometry`, `memory_bytes`, and
+`latency_budget_ms` fail schema validation and deserialization. ID-like fields
+follow the companion draft's `$defs/id` boundary (schema SHA-256
+`fe002dbf9c4422eed9541f9123bcf3738dca47e2364264107853f1e40b78342f`): C0
+controls and whitespace-only values are rejected while U+0080 remains allowed.
+Six focused tests pass. The default provider returns `NoNativeObservationSource`
+instead of fabricating topology or capabilities.
 
 This does not observe a display, input/feedback device, accessibility bridge,
 permission, audience, mode, or resource budget. It does not prove realization,
