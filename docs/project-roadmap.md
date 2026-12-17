@@ -9213,3 +9213,73 @@ qualification `none`. No live pressure was triggered.
 Production lifecycle effects, trusted authority/feed provenance, provider-grant
 issuance and enforcement across the worker boundary, and joined production P2
 remain open. No hosted run, publication, merge, tag or pin change.
+
+
+### GE12 current-head isolated replay and handoff (2026-12-18)
+
+At source HEAD `b7a87becf5b693d8070d78f6434b6982a1be1799`, the focused durable
+resource-graph replay passed 13/13, including lease renewal across restart,
+epoch separation and fencing, reservation release without a reclamation claim,
+the fenced durable measured-reclamation receipt path, refusal before lease
+creation when burst demand exceeds the model budget, and protected-service
+reservation and authorization after reopen. The retained-memory sample test
+passed 1/1: before/after observations survive backend restart until the graph
+receipt commits. An initial `--exact` selector matched zero tests; the corrected
+non-exact selector passed 1/1. These are isolated model/backend tests; no live
+pressure was triggered.
+
+Handoff remains: OzmaOS owns durable lease renewal, OS fencing, and retained-
+memory accounting; SDK owns RL1 fixtures; Ozagia B3 consumes host authority.
+Keep Ozagia `taskClaim.claimEpoch`, SDK lease epoch and
+`ResourceLease.fencing_token` distinct. Graphic Equalisation: recipient outcome
+is protected-service authorization through restart and modeled burst;
+contribution is durable renewal/fencing and retained-memory evidence bound to a
+fenced lease; alternative cost is delaying a competing 4 GiB request through
+fence/drain plus replay and recovery overhead. Reservation release only returns
+modeled capacity; reclamation is counted only with a persisted, lease-bound
+measurement receipt. This does not establish physical memory reclamation or a
+real protected-service backend restart/recovery path. Production integration,
+SDK RL1 consumption, and Ozagia B3 integration remain open. Current CI
+consolidation priority and approval gates are unchanged; no hosted run,
+publication, merge, tag or pin change.
+
+
+### CI consolidation current-head reconciliation (2026-12-18)
+
+Local `main` is at `b7a87becf5b693d8070d78f6434b6982a1be1799`, 85 commits
+ahead of `origin/main` `0090e2753f8263328bec5d56d12c07ec67ab8c3c`. A read-only
+fetch confirmed the remote head is unchanged. No hosted workflow is active.
+Latest hosted O1 run `49975609313` passed on
+`bb94e76d5c9741b9c657db1d1e4a5ef651064f12`; latest hosted 2C run `49968692472`
+passed on `8ef3f9f62d9ecfea5deeab449cf44978468f1f1d`. Neither SHA is an ancestor
+of this candidate, so neither is whole-candidate hosted evidence. The Windows
+host execution inputs tested by `49968692472` are unchanged through this HEAD
+(`git diff --quiet 8ef3f9f..HEAD` over the Windows host/SDK, broker contracts,
+settings/runtime services, workflow, test vectors and manifests returned 0);
+this preserves the bounded native Windows evidence, not full 2C completion.
+
+The current source candidate passed `scripts/preflight.sh` and
+`CI=true scripts/check.sh` locally; after the documentation-only GE12 update,
+preflight and ledger evidence-policy checks passed again. Current QEMU P2
+evidence remains development-only: report
+`docs/evidence/capability-p2-o1-capabilities-2026-12-18/boot-report.json`
+SHA-256 `05d1a8d0f1bb2ad1aa33fe572594e77d88eb359474629e854b3b66ea2c66239e`,
+guest log SHA-256
+`61e6a3a229622a4a35739d6c32ebd3b96350f92116d6aa9d3fc27127f9651a6a`.
+It demonstrates one owner/effect, authenticated readiness retry, exact outer
+receipt replay, revoke/fence/drain and cleanup. It explicitly reports
+`production_endpoint=false`, `readmit_after_restart=unsupported`, synthetic
+peer/controller authority, A4 grant unwired and qualification `none`.
+
+Failure classification remains: hosted run `49968268988` failed because its
+admitted-workload fixture omitted O1 trust inputs and Submit was correctly
+denied; fixture defects in the shared-ledger paths, Windows capacity and QEMU
+inputs were code/ledger/fixture failures repaired by later changes. The
+packages.microsoft.com HTTP 403 and canceled macOS attempt were runner/setup
+issues recovered by reruns. Remaining 2C gates include broader native Windows
+shared-vector acceptance, editions/provider parity, concurrency/retention,
+physical power-loss and qualification. Remaining O1 gates include production
+trust and owner composition, provider-grant enforcement, restart adoption and
+joined P2. Local integrated checks are green, but no hosted run was started
+because this candidate is unpublished; no push, publication, merge, tag or pin
+change was made.

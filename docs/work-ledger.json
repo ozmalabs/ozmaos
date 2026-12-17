@@ -3773,6 +3773,52 @@
         "Follow-up removes caller-supplied fence time: begin_fence now reads LocalAdmissionController::monotonic_now_ms and passes that checked clock to the graph. `cargo test -p ozmad o1_capacity_link::tests --lib` passed 15/15, including regression denial before graph effect and on exact fence retry, exact persisted-command replay after clock recovery, and graph rejection of a time earlier than the fencing epoch. Fence retries consult the checked admission clock and verify the graph command against the persisted intent. `scripts/preflight.sh` passed. Restart monotonic-epoch reconciliation remains unresolved; this does not enable lifecycle effects or resolve the blocked production membership, fresh capacity, shared cgroup accounting, and backend cleanup prerequisites. After this change, `CI=true scripts/check.sh` passed locally on the same worktree: workspace tests, 26 SQLite tests, Clippy, release/musl builds, and feature-gated helper builds. Helpers were build-only.",
         "Clock-domain correction: signed observations are still verified and freshness-checked in Unix time, then their measured age is projected into the paired process-monotonic graph epoch. `cargo test -p ozmad resource_observation::tests --lib` passed 3/3, including a realistic Unix timestamp mapped to a 1000 ms monotonic sample, plus stale/future/underflow denial. `cargo test -p ozmad signed_resource_observation_drives_same_graph_workload_admission_after_reopen --lib` passed 1/1 with wall observation time and a distinct 100 ms monotonic epoch. Reboot/reopen epoch invalidation is still absent; persisted observations can block fresh admission after monotonic reset, and no production O1 effect path is enabled. After this clock-domain correction, `CI=true scripts/check.sh` passed on the same worktree: workspace tests, 26 SQLite tests, Clippy, release/musl builds, and feature-gated helper builds; helpers were build-only."
       ]
+    },
+    {
+      "id": "ge12-current-head-replay-2026-12-18",
+      "stage": 2,
+      "owner": "ozmad-runtime",
+      "status": "in_progress",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "resource-graph-lease",
+        "retained-memory-accounting"
+      ],
+      "evidence_paths": [
+        "core/ozmad/src/model/resource_graph_lease.rs",
+        "core/ozmad/src/native_process.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "At source HEAD b7a87becf5b693d8070d78f6434b6982a1be1799, cargo test -p ozmad resource_graph_lease::durable_tests --lib -- --test-threads=1 passed 13/13. Coverage includes durable renewal/restart fencing, separate lease and OS fencing domains, release without reclamation, durable fenced measurement receipt, burst refusal before lease creation, and protected-service reservation/authorization across reopen.",
+        "cargo test -p ozmad reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit --lib -- --test-threads=1 passed 1/1. Retained-memory before/after samples survive backend restart until the graph receipt commits. An initial --exact selector matched zero tests; the corrected selector passed.",
+        "All pressure was isolated and modeled; no live resource pressure was triggered. Reservation release returns modeled capacity and is not physical reclamation. Physical reclamation, production accounting composition and real protected-service backend restart/recovery remain unproven.",
+        "Handoff: OzmaOS owns durable lease renewal, OS fencing and retained-memory accounting; SDK owns RL1 fixtures; Ozagia B3 consumes host authority. Keep taskClaim.claimEpoch, SDK lease epoch and ResourceLease.fencing_token distinct. Graphic Equalisation: recipient outcome is protected-service availability through restart and modeled burst; contribution is durable renewal/fencing with receipt-bound retained-memory evidence; alternative cost is a competing 4 GiB request waiting through fence/drain plus replay/recovery overhead.",
+        "CI consolidation remains the active priority. No hosted run, publication, merge, tag, pin change or approval-gate change."
+      ]
+    },
+    {
+      "id": "ci-consolidation-current-head-reconciliation-2026-12-18",
+      "stage": 2,
+      "owner": "integration-validation",
+      "status": "in_progress",
+      "evidence": "locally-validated",
+      "prerequisites": [
+        "local-integrated-candidate",
+        "hosted-windows-evidence"
+      ],
+      "evidence_paths": [
+        "docs/project-roadmap.md",
+        "docs/evidence/capability-p2-o1-capabilities-2026-12-18/boot-report.json",
+        "docs/evidence/capability-p2-o1-capabilities-2026-12-18/qemu.log"
+      ],
+      "limitations": [
+        "At source HEAD b7a87becf5b693d8070d78f6434b6982a1be1799, local main is 85 commits ahead of origin/main 0090e2753f8263328bec5d56d12c07ec67ab8c3c. Read-only fetch confirmed origin/main unchanged. No hosted workflow is active. Latest hosted O1 run 49975609313 passed at bb94e76d5c9741b9c657db1d1e4a5ef651064f12 and 2C run 49968692472 passed at 8ef3f9f62d9ecfea5deeab449cf44978468f1f1d; neither SHA is an ancestor of current HEAD.",
+        "Windows host/SDK, contracts, runtime services, workflow, test vectors and manifests compared unchanged from hosted 2C SHA 8ef3f9f through current HEAD. This retains bounded native Windows evidence only; it is not whole-tree hosted evidence or full 2C completion.",
+        "Current source passed scripts/preflight.sh and CI=true scripts/check.sh locally. After the GE12 documentation update, scripts/preflight.sh and PYTHONPATH=. python3 scripts/test_ledger_evidence_policy.py passed (5/5). QEMU P2 report SHA-256 05d1a8d0f1bb2ad1aa33fe572594e77d88eb359474629e854b3b66ea2c66239e and log SHA-256 61e6a3a229622a4a35739d6c32ebd3b96350f92116d6aa9d3fc27127f9651a6a are development-only; report states production_endpoint=false, readmit_after_restart=unsupported, synthetic authority, A4 grant unwired and qualification none.",
+        "Hosted run 49968268988 failed because the admitted-workload fixture omitted O1 trust inputs and Submit was correctly denied; shared-ledger/path, Windows capacity and QEMU fixture errors were code/ledger/fixture defects repaired by later changes. packages.microsoft.com HTTP 403 and canceled macOS were runner/setup issues recovered by reruns.",
+        "Remaining 2C gates: broader native Windows shared-vector acceptance, editions/provider parity, concurrency/retention, physical power-loss and qualification. Remaining O1 gates: production trust and owner composition, provider-grant enforcement, restart adoption and joined P2. No hosted run, push, publication, merge, tag or pin change."
+      ]
     }
   ]
 }
