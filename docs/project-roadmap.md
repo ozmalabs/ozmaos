@@ -9867,3 +9867,32 @@ reported `result=passed local Rust and profile checks`, covering preflight,
 workspace and SQLite provider tests, Clippy, release/musl builds, and
 build-only guest helpers. This local result does not replace hosted CI or
 close B3, production O1, or joined P2.
+
+### Read-only O1 host-lease observation increment (2026-12-18)
+
+The authenticated Reconcile path now opens the boot-aware ResourceLease graph
+and O1 capacity-link journal once in its runtime owner and retains both
+single-writer locks. It observes the request link phase and compares the
+dispatch lease ID/fencing token with the linked graph lease, its immutable
+grant fields, active phase, expiry and current boot domain. The response
+includes the host renewal `lease_epoch` while keeping it distinct from the OS
+`fencing_token` and SDK lease epochs. No fence, release, readmission, process
+start or other lifecycle effect occurs.
+
+`o1_runtime_authority::tests::host_lease_observation_joins_link_graph_and_dispatch_without_readmission`
+and `o1_capacity_link::tests::read_only_observation_exposes_only_phase_and_binding_check`
+passed 1/1 each. The full `ozmad` library suite passed 835/835 with one test
+thread; the integrated single-job `scripts/check.sh` also passed from source
+based on HEAD `569e5b7af4e271658df548aa4923f6e8ecca9d4b`. An unconstrained
+parallel direct library-test invocation hit nine single-writer fixture
+collisions; this was an invocation concurrency issue, and the repository check
+uses serial test threads and passed.
+
+This is partial host identity observation only. The test builds an isolated
+graph/link fixture; no production writer currently populates these new
+runtime-owned journals, and no lifecycle owner consumes the observation. The
+dispatch does not bind the host lease owner/workload identity, so the response
+marks that binding unsupported and keeps Reconcile recovery-required. Host
+lease readmission, provider-grant enforcement, production lifecycle effects,
+Ozagia B3 consumption, measured physical reclamation and joined P2 remain
+open. No live pressure or service change occurred.

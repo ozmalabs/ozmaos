@@ -125,6 +125,25 @@ pub struct O1CapacityLinkJournal {
     _lock: File,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum O1CapacityLinkPhase {
+    Intent,
+    AdmissionHeld,
+    GraphLinked,
+    FencePending,
+    GraphFenced,
+    Released,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct O1CapacityLinkObservation {
+    pub request_id: String,
+    pub phase: O1CapacityLinkPhase,
+    pub lease_id: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum O1CapacityLinkError {
     Io(io::Error),
@@ -217,6 +236,68 @@ impl O1CapacityLinkJournal {
             .filter(|record| !matches!(record.phase, LinkPhase::Released { .. }))
             .map(|record| record.request.clone())
             .collect()
+    }
+
+    /// Return the sanitized state of one exact request without exposing its
+    /// admission payload or allowing reconciliation to advance the saga.
+    pub fn observe(&self, request_id: &str) -> Option<O1CapacityLinkObservation> {
+        let record = self.body.records.get(request_id)?;
+        if record.request.request_id != request_id {
+            return None;
+        }
+        let (phase, lease_id) = match &record.phase {
+            LinkPhase::Intent => (O1CapacityLinkPhase::Intent, None),
+            LinkPhase::AdmissionHeld { .. } => (O1CapacityLinkPhase::AdmissionHeld, None),
+            LinkPhase::GraphLinked { lease_id, .. } => {
+                (O1CapacityLinkPhase::GraphLinked, Some(lease_id.clone()))
+            }
+            LinkPhase::FencePending { lease_id, .. } => {
+                (O1CapacityLinkPhase::FencePending, Some(lease_id.clone()))
+            }
+            LinkPhase::GraphFenced { lease_id, .. } => {
+                (O1CapacityLinkPhase::GraphFenced, Some(lease_id.clone()))
+            }
+            LinkPhase::Released { lease_id, .. } => {
+                (O1CapacityLinkPhase::Released, Some(lease_id.clone()))
+            }
+        };
+        Some(O1CapacityLinkObservation {
+            request_id: request_id.to_owned(),
+            phase,
+            lease_id,
+        })
+    }
+
+    /// Confirm that the durable link ties this request to the exact Resource
+    /// Lease identity and immutable grant fields. This is observation only;
+    /// it never makes a lease active or releases a reservation.
+    pub fn lease_binding_matches(
+        &self,
+        request_id: &str,
+        lease_id: &str,
+        lease: &ResourceLease,
+    ) -> bool {
+        let Some(record) = self.body.records.get(request_id) else {
+            return false;
+        };
+        let linked_lease_id = match &record.phase {
+            LinkPhase::GraphLinked { lease_id, .. }
+            | LinkPhase::FencePending { lease_id, .. }
+            | LinkPhase::GraphFenced { lease_id, .. }
+            | LinkPhase::Released { lease_id, .. } => lease_id,
+            LinkPhase::Intent | LinkPhase::AdmissionHeld { .. } => return false,
+        };
+        let request = &record.request;
+        record.request.request_id == request_id
+            && linked_lease_id == lease_id
+            && lease.lease_id == lease_id
+            && lease.request_id == request_id
+            && lease.owner == request.owner
+            && lease.workload_digest == request.workload_digest
+            && lease.policy_digest == request.policy_digest
+            && lease.issuer == request.issuer
+            && lease.claim == request.claim
+            && lease.permitted_operations == request.permitted_operations
     }
 
     /// Admit into the existing controller, then grant the matching ResourceLease.
@@ -1020,6 +1101,31 @@ mod tests {
             "both journals must use the same lease expiry"
         );
         assert_eq!(graph.lease(&lease.lease_id), Some(&lease));
+    }
+
+    #[test]
+    fn read_only_observation_exposes_only_phase_and_binding_check() {
+        let f = Fixture::new();
+        let mut admission = f.admission();
+        let mut graph = f.graph();
+        let mut journal = f.journal();
+        let (_, lease) = reserve_fixture(&mut admission, &mut graph, &mut journal);
+
+        let observation = journal.observe("dispatch-1").unwrap();
+        assert_eq!(observation.request_id, "dispatch-1");
+        assert_eq!(observation.phase, O1CapacityLinkPhase::GraphLinked);
+        assert_eq!(
+            observation.lease_id.as_deref(),
+            Some(lease.lease_id.as_str())
+        );
+        assert!(journal.lease_binding_matches("dispatch-1", &lease.lease_id, &lease));
+        assert!(!journal.lease_binding_matches("dispatch-1", "different-lease", &lease));
+        assert!(journal.observe("missing-dispatch").is_none());
+
+        let wire = serde_json::to_value(observation).unwrap();
+        assert_eq!(wire.as_object().unwrap().len(), 3);
+        assert!(wire.get("admission_request").is_none());
+        assert!(wire.get("workload_digest").is_none());
     }
 
     #[test]

@@ -4070,6 +4070,26 @@
       "limitations": [
         "Focused o1_runtime_authority selector passed. Authenticated Reconcile reports only serialized dispatch/workload snapshot and replays its exact response receipt; it does not validate the host lease, readmit a workload, perform lifecycle effects, or start a replacement. `CI=true CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=/applications/data/projects/ozmadev/ozmaos/target scripts/check.sh` exited 0 (`result=passed local Rust and profile checks`) on source based on local main HEAD b42a8e6ea142f858813662309165bf154aab1329 plus this working-tree change. This covered workspace and SQLite provider tests, Clippy, release/musl builds, and build-only guest helpers. Production provider grants, host lease reconciliation, and joined P2 remain open."
       ]
+    },
+    {
+      "id": "o1-read-only-host-lease-observation-2026-12-18",
+      "stage": 2,
+      "owner": "ozmad-runtime",
+      "status": "in_progress",
+      "evidence": "locally-validated",
+      "prerequisites": [
+        "o1-read-only-reconcile-observation-2026-12-18",
+        "ge12-current-head-replay-2026-12-18"
+      ],
+      "evidence_paths": [
+        "core/ozmad/src/o1_runtime_authority.rs",
+        "core/ozmad/src/o1_capacity_link.rs",
+        "core/ozmad/src/model/resource_graph_lease.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "Read-only Reconcile now loads the boot-aware ResourceLease graph and O1 capacity-link journal under single-writer locks and reports the linked lease ID, renewal epoch, fencing token, boot match, expiry and immutable-link comparison. Focused observer/link tests passed 1/1 each; `cargo test -p ozmad --lib -- --test-threads=1` passed 835/835; single-job `scripts/check.sh` passed on source based on HEAD 569e5b7af4e271658df548aa4923f6e8ecca9d4b plus this change. A direct parallel `cargo test -p ozmad --lib` invocation had 9 single-writer fixture collisions; the repository check specifies serial threads and passed, so this was test invocation concurrency, not a runner failure. The observer test populates an isolated graph/link fixture; a production writer/lifecycle owner is not installed and does not populate these journals. Dispatch-to-host owner/workload binding remains unsupported, and the response remains partial and recovery-required. No readmission, lifecycle effect, B3 consumption, physical reclamation, live pressure, or service change is established."
+      ]
     }
   ]
 }

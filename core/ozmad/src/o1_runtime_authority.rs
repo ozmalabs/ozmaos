@@ -269,17 +269,32 @@ impl RuntimeO1Authorizer {
 /// denied terminal responses are journaled for exact retries.
 pub struct RuntimeO1Handler {
     receipts: Option<O1EndpointReceiptJournal>,
+    host_leases: Option<O1HostLeaseOwner>,
+}
+
+struct O1HostLeaseOwner {
+    graph: crate::resource_graph_lease::DurableResourceGraphLeaseModel,
+    links: crate::o1_capacity_link::O1CapacityLinkJournal,
 }
 
 impl RuntimeO1Handler {
     pub fn fail_closed() -> Self {
-        Self { receipts: None }
+        Self {
+            receipts: None,
+            host_leases: None,
+        }
     }
 
     pub fn authorized(receipts: O1EndpointReceiptJournal) -> Self {
         Self {
             receipts: Some(receipts),
+            host_leases: None,
         }
+    }
+
+    fn with_host_lease_owner(mut self, host_leases: O1HostLeaseOwner) -> Self {
+        self.host_leases = Some(host_leases);
+        self
     }
 
     /// Run the O1 endpoint on the broker's serialized runtime owner. Observe
@@ -354,12 +369,29 @@ impl RuntimeO1Handler {
                 })
                 .flatten()
                 .ok_or(BrokerFault::Denied)?;
-            let recovery_required = observation.recovery_required;
+            let host_lease = self
+                .host_leases
+                .as_ref()
+                .map(|owner| owner.observe(&context.dispatch.record));
+            let host_lease_current = host_lease
+                .as_ref()
+                .is_some_and(|value| value["status"] == "observed_current");
+            let host_lease_authority_complete = host_lease.as_ref().is_some_and(|value| {
+                value["bindings"]["dispatch_workload_owner_binding"] == "verified"
+            });
+            let recovery_required = observation.recovery_required
+                || !host_lease_current
+                || !host_lease_authority_complete;
             let response = StrictJson(serde_json::json!({
                 "recovery": {
                     "required": recovery_required,
                     "readmission": "unsupported",
-                    "host_lease_validation": "unsupported",
+                    "host_lease_validation": if host_lease_current {
+                        "partial"
+                    } else {
+                        "unavailable_or_mismatched"
+                    },
+                    "host_lease_owner_binding": "unsupported",
                     "next_action": if recovery_required {
                         "signed_revocation_or_operator_recovery"
                     } else {
@@ -368,6 +400,7 @@ impl RuntimeO1Handler {
                     "replacement_started": false,
                 },
                 "observation": observation,
+                "host_lease": host_lease,
             }));
             let mut read_only = ReadOnlyReconcile(response);
             return O1EndpointReceiptHandler::new(&mut read_only, receipts)
@@ -375,6 +408,98 @@ impl RuntimeO1Handler {
         }
         let mut no_effect = NoLifecycleEffects;
         O1EndpointReceiptHandler::new(&mut no_effect, receipts).handle(context, request)
+    }
+}
+
+impl O1HostLeaseOwner {
+    fn open(state_dir: &Path, owner_uid: u32) -> io::Result<Self> {
+        use crate::o1_control_grants::O1ControlClock;
+        let graph =
+            crate::resource_graph_lease::DurableResourceGraphLeaseModel::open_on_kernel_boot(
+                state_dir.join("resource-graph-v1.json"),
+                owner_uid,
+                4096,
+            )
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "O1 lease graph unavailable")
+            })?;
+        let links = crate::o1_capacity_link::O1CapacityLinkJournal::open(
+            state_dir.join("o1-capacity-link-v1.json"),
+            owner_uid,
+        )
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "O1 capacity link unavailable"))?;
+        let _ = crate::o1_control_grants::KernelO1ControlClock.boot_epoch()?;
+        Ok(Self { graph, links })
+    }
+
+    fn observe(
+        &self,
+        dispatch: &crate::capability_dispatch::CapabilityDispatchRecord,
+    ) -> serde_json::Value {
+        use crate::o1_capacity_link::O1CapacityLinkPhase;
+        use crate::o1_control_grants::O1ControlClock;
+        use crate::resource_graph_lease::LeasePhase;
+
+        let clock = crate::o1_control_grants::KernelO1ControlClock;
+        let now_ms = match clock.now_ms() {
+            Ok(now_ms) => now_ms,
+            Err(_) => return serde_json::json!({"status":"time_unavailable"}),
+        };
+        let Some(link) = self.links.observe(&dispatch.dispatch_id) else {
+            return serde_json::json!({"status":"link_missing"});
+        };
+        let Some(lease) = self.graph.lease(&dispatch.ozma_resource_lease_id) else {
+            return serde_json::json!({
+                "status":"lease_missing",
+                "link":link,
+            });
+        };
+        let binding_matches = self.links.lease_binding_matches(
+            &dispatch.dispatch_id,
+            &dispatch.ozma_resource_lease_id,
+            lease,
+        );
+        let boot_epoch_matches = self
+            .graph
+            .lease_boot_epoch_matches(&dispatch.ozma_resource_lease_id);
+        let dispatch_fence_matches = lease.fencing_token == dispatch.ozma_resource_fencing_epoch;
+        let active = matches!(lease.phase, LeasePhase::Active);
+        let unexpired = lease.expires_at_ms > now_ms;
+        let link_is_current = link.phase == O1CapacityLinkPhase::GraphLinked
+            && link.lease_id.as_deref() == Some(dispatch.ozma_resource_lease_id.as_str());
+        let status = if binding_matches
+            && dispatch_fence_matches
+            && boot_epoch_matches
+            && active
+            && unexpired
+            && link_is_current
+        {
+            "observed_current"
+        } else {
+            "recovery_required"
+        };
+        serde_json::json!({
+            "status": status,
+            "request_id": dispatch.dispatch_id,
+            "lease_id": lease.lease_id,
+            "owner": lease.owner,
+            "workload_digest": lease.workload_digest,
+            "policy_digest": lease.policy_digest,
+            "issuer": lease.issuer,
+            "node_id": lease.node_id,
+            "lease_epoch": lease.lease_epoch,
+            "fencing_token": lease.fencing_token,
+            "boot_epoch_matches": boot_epoch_matches,
+            "expires_at_ms": lease.expires_at_ms,
+            "active": active,
+            "unexpired": unexpired,
+            "link": link,
+            "bindings": {
+                "capacity_link_matches_graph_lease": binding_matches,
+                "dispatch_fencing_epoch_matches": dispatch_fence_matches,
+                "dispatch_workload_owner_binding": "unsupported",
+            },
+        })
     }
 }
 
@@ -466,9 +591,10 @@ fn load_runtime_owner_from(
     let authorizer = load_root_owned(config_path, state_dir)?;
     let receipts = O1EndpointReceiptJournal::open(state_dir.join("o1-endpoint-receipts.json"))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "O1 receipts unavailable"))?;
+    let host_leases = O1HostLeaseOwner::open(state_dir, unsafe { libc::geteuid() })?;
     Ok((
         RuntimeO1Authorizer::Trusted(Box::new(authorizer)),
-        RuntimeO1Handler::authorized(receipts),
+        RuntimeO1Handler::authorized(receipts).with_host_lease_owner(host_leases),
     ))
 }
 
@@ -1095,8 +1221,13 @@ mod tests {
         assert_eq!(reconciled.0["recovery"]["readmission"], "unsupported");
         assert_eq!(
             reconciled.0["recovery"]["host_lease_validation"],
+            "unavailable_or_mismatched"
+        );
+        assert_eq!(
+            reconciled.0["recovery"]["host_lease_owner_binding"],
             "unsupported"
         );
+        assert!(reconciled.0["host_lease"].is_null());
         assert_eq!(reconciled.0["recovery"]["replacement_started"], false);
         assert_eq!(reconciled.0["observation"]["recovery_required"], true);
         assert_eq!(handler.receipts.as_ref().unwrap().record_count(), 2);
@@ -1250,5 +1381,184 @@ mod tests {
 
         let with_unknown_field = br#"{"format":1,"issuer":{"mesh":"ozma","id":"controller"},"authorization_provider":{"mesh":"ozma","id":"ozmad"},"controller_peer_policy":"/etc/ozma/controller-peers.json","legacy_path":"/tmp/old.json"}"#;
         assert!(serde_json::from_slice::<O1RuntimeConfig>(with_unknown_field).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_lease_observation_joins_link_graph_and_dispatch_without_readmission() {
+        use crate::admission::{
+            CapacityObservation, EnforcementStrength, LocalAdmissionController, ResourceDimension,
+        };
+        use crate::capability_dispatch::{
+            CapabilityDispatchRecord, QualifiedRef, SdkLeaseScope, SdkLeaseScopeKind,
+            SdkServiceDispatchLease,
+        };
+        use crate::o1_control_grants::O1ControlClock;
+        use crate::resource_graph_lease::{
+            DurableResourceGraphLeaseModel, ResourceBudgetObservation,
+        };
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-o1-host-lease-observe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let clock = crate::o1_control_grants::KernelO1ControlClock;
+        let boot_epoch = clock.boot_epoch().unwrap();
+        let now_ms = clock.now_ms().unwrap();
+        let mut graph = DurableResourceGraphLeaseModel::open_for_boot(
+            directory.join("resource-graph-v1.json"),
+            uid,
+            4096,
+            boot_epoch,
+            now_ms,
+        )
+        .unwrap();
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-a".into(),
+                budget: crate::placement_model::ResourceVector {
+                    cpu_millis: 1000,
+                    memory_bytes: 1_000_000,
+                    process_count: 16,
+                },
+                observed_at_ms: now_ms,
+                age_ms_at_receipt: None,
+            })
+            .unwrap();
+        let mut graph = crate::local_lease_coordinator::LocalLeaseCoordinator::new(graph);
+        let dimensions = [
+            ResourceDimension::CpuMillis,
+            ResourceDimension::MemoryBytes,
+            ResourceDimension::ProcessCount,
+            ResourceDimension::StorageBytes,
+        ];
+        let enforcement = dimensions
+            .iter()
+            .map(|dimension| (*dimension, EnforcementStrength::Hard))
+            .collect();
+        let mut admission = LocalAdmissionController::open_persistent(
+            directory.join("admission-v1.json"),
+            crate::broker_runtime::RuntimeMonotonicClock::new(),
+            enforcement,
+        )
+        .unwrap();
+        admission
+            .update_observations(
+                admission.revision(),
+                BTreeMap::from([
+                    (
+                        ResourceDimension::CpuMillis,
+                        CapacityObservation::Known(900),
+                    ),
+                    (
+                        ResourceDimension::MemoryBytes,
+                        CapacityObservation::Known(900_000),
+                    ),
+                    (
+                        ResourceDimension::ProcessCount,
+                        CapacityObservation::Known(12),
+                    ),
+                    (
+                        ResourceDimension::StorageBytes,
+                        CapacityObservation::Known(1_000_000),
+                    ),
+                ]),
+            )
+            .unwrap();
+        let mut links = crate::o1_capacity_link::O1CapacityLinkJournal::open(
+            directory.join("o1-capacity-link-v1.json"),
+            uid,
+        )
+        .unwrap();
+        let request = crate::resource_graph_lease::ResourceLeaseRequest {
+            request_id: "dispatch-lease-observe".into(),
+            owner: "tenant.app".into(),
+            workload_digest: "a".repeat(64),
+            policy_digest: "b".repeat(64),
+            issuer: "controller.test".into(),
+            claim: crate::placement_model::ResourceVector {
+                cpu_millis: 100,
+                memory_bytes: 4096,
+                process_count: 2,
+            },
+            permitted_operations: ["start".into(), "stop".into()].into(),
+            ttl_ms: 30_000,
+        };
+        let (_, lease) = links
+            .reserve(&mut admission, &mut graph, request, 60_000)
+            .unwrap();
+        drop(links);
+        drop(graph);
+        drop(admission);
+
+        let owner = O1HostLeaseOwner::open(&directory, uid).unwrap();
+        let dispatch = CapabilityDispatchRecord {
+            schema_version: 6,
+            controller_id: "controller-east".into(),
+            dispatch_id: "dispatch-lease-observe".into(),
+            manifest_digest: "c".repeat(64),
+            template_id: "grid.read".into(),
+            principal: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "principal-1".into(),
+            },
+            instance: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "instance-1".into(),
+            },
+            session: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "session-1".into(),
+            },
+            sdk_leases: vec![SdkServiceDispatchLease {
+                resource_id: "grid".into(),
+                lease_id: "sdk-grid-lease".into(),
+                use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                epoch: Some(1),
+                scope_kind: SdkLeaseScopeKind::Session,
+                scope: SdkLeaseScope::Qualified(QualifiedRef {
+                    mesh: "mesh-a".into(),
+                    id: "session-1".into(),
+                }),
+            }],
+            ozma_workload_id: "workload-1".into(),
+            ozma_resource_lease_id: lease.lease_id.clone(),
+            ozma_resource_fencing_epoch: lease.fencing_token,
+        };
+        let observed = owner.observe(&dispatch);
+        assert_eq!(observed["status"], "observed_current");
+        assert_eq!(observed["lease_id"], lease.lease_id);
+        assert_eq!(observed["lease_epoch"], lease.lease_epoch);
+        assert_eq!(observed["fencing_token"], lease.fencing_token);
+        assert_eq!(
+            observed["bindings"]["capacity_link_matches_graph_lease"],
+            true
+        );
+        assert_eq!(observed["bindings"]["dispatch_fencing_epoch_matches"], true);
+        assert_eq!(
+            observed["bindings"]["dispatch_workload_owner_binding"],
+            "unsupported"
+        );
+        let mut stale_fence = dispatch.clone();
+        stale_fence.ozma_resource_fencing_epoch += 1;
+        assert_eq!(owner.observe(&stale_fence)["status"], "recovery_required");
+        let mut missing_lease = dispatch.clone();
+        missing_lease.ozma_resource_lease_id = "resource-lease-missing".into();
+        assert_eq!(owner.observe(&missing_lease)["status"], "lease_missing");
+        let mut missing_link = dispatch.clone();
+        missing_link.dispatch_id = "dispatch-link-missing".into();
+        assert_eq!(owner.observe(&missing_link)["status"], "link_missing");
+        assert!(O1HostLeaseOwner::open(&directory, uid).is_err());
+        drop(owner);
+        fs::remove_dir_all(directory).unwrap();
     }
 }
