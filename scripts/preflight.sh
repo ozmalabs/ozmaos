@@ -19,6 +19,7 @@ python3 scripts/validate-threat-contracts.py
 python3 scripts/validate-mesh-phase0-contract-map.py
 python3 scripts/validate-build-family-matrix.py
 python3 scripts/check_dashboard_manifest_source.py >/dev/null
+python3 scripts/test_qemu_app_admission_fixture.py
 
 if [[ "${OZMA_PREFLIGHT_SKIP_SELECTORS:-0}" != "1" ]]; then
   echo '== preflight: selector suites (zero-match is a failure) =='

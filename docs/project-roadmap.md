@@ -7311,6 +7311,31 @@ contract/reference validators, nine threat-contract selectors, nine mesh
 contract selectors, and whitespace checks. No full `scripts/check.sh` or QEMU
 boot was run for this focused fix.
 
+### Signed-app StatusRead QEMU hard-admission fixture repair (2026-12-17)
+
+Hosted run `49944960588` on `f9256e2` had three StatusRead cases time out
+because the guest app host refused catalog autostart when durable hard
+admission was unavailable. The QEMU StatusRead initramfs supplied signed
+catalog data but omitted both `/etc/ozma/workload-backend.json` and
+`/etc/ozma/resource-budget.json`. Without the backend config, the native
+backend was not selected and admission loading was skipped; with it selected,
+the finite budget is required by `load_runtime_admission`. The production
+denial was correct. The fixture now registers the existing `/bin/busybox`
+artifact by SHA-256 with a bounded `sleep 3600` command, and supplies a private
+finite cgroup budget sized for its two-vCPU, 1 GiB guest. It reduces each of
+five possible autostarts to 250m CPU, 64 MiB and eight PIDs.
+The aggregate (1.25 CPU, 320 MiB, 40 PIDs) fits the fixture budget (2 CPU,
+512 MiB, 64 PIDs). A preboot validator and unit tests reject missing/private
+backend artifact/config drift, budget drift, aggregate overcommit, and
+accidental O1 trust inputs. O1 config, grants and token keys remain absent; no
+O1 trust or effect is synthesized.
+
+The focused fixture tests verify the backend's artifact digest, private config
+modes, bounded budget and absence of O1 trust inputs; `scripts/preflight.sh`
+passes locally. No hosted QEMU rerun has yet shown that the signed-app matrix
+completes with this fixture, so guest behavior remains unverified and
+production app admission remains fail-closed without operator budget input.
+
 The first hosted push, run `49944960588` on `f9256e2`, passed focused tests and
 other completed jobs but Core local conformance stopped in workspace Clippy on
 a redundant closure in `broker_runtime.rs`, outside the expired-retry change.

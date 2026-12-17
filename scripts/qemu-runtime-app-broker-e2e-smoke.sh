@@ -296,6 +296,7 @@ PEERINIT
 fi
 chmod 0755 "$ROOTFS"
 mkdir -p "$ROOTFS/etc/ozma" "$ROOTFS/var/lib/ozma"
+[[ -x "$ROOTFS/bin/busybox" ]] || { echo 'base initramfs is missing /bin/busybox required by the native workload fixture' >&2; exit 1; }
 chmod 0755 "$ROOTFS/etc" "$ROOTFS/etc/ozma"
 chmod 0700 "$ROOTFS/var/lib/ozma"
 cat > "$ROOTFS/etc/ozma/settings-continuity-policy.json" <<'CONFIG'
@@ -306,6 +307,17 @@ cat > "$ROOTFS/etc/ozma/log-store.json" <<'CONFIG'
 {"format":1,"enabled":true,"retention_per_stream":256}
 CONFIG
 chmod 0600 "$ROOTFS/etc/ozma/log-store.json"
+python3 - "$ROOTFS" "$ROOT" <<'PY'
+import pathlib
+import sys
+
+sys.path.insert(0, sys.argv[2])
+from scripts.qemu_app_admission_fixture import write_native_workload_backend, write_resource_budget
+
+rootfs = pathlib.Path(sys.argv[1])
+write_resource_budget(rootfs / "etc/ozma/resource-budget.json")
+write_native_workload_backend(rootfs)
+PY
 python3 - "$ROOTFS/etc/ozma/status-profile.json" <<'PY'
 import json
 import pathlib
@@ -456,6 +468,7 @@ dashboard_envelope = json.loads(pathlib.Path(sys.argv[7]).read_text(encoding="ut
 negative_case = sys.argv[8]
 root = pathlib.Path(sys.argv[9])
 sys.path.insert(0, str(root))
+from scripts.qemu_app_admission_fixture import QEMU_APP_LIMITS
 from scripts.dashboard_portable_manifest import DASHBOARD_QEMU_ALLOWED_OPERATIONS
 status_operation = [] if negative_case == "unauthorized-subscription" else ["status_read"]
 mapping_operation = ["mapping_bootstrap"] if negative_case in {"mapping-no-common-profile", "mapping-ready"} else []
@@ -465,12 +478,7 @@ catalog = {
     "signer_public_key_hex": public_key,
     "uid_range_start": 61000,
     "uid_range_end": 61100,
-    "limits": {
-        "cpu_quota_us": 50000,
-        "cpu_period_us": 100000,
-        "memory_max_bytes": 67108864,
-        "pids_max": 8,
-    },
+    "limits": QEMU_APP_LIMITS,
     "replay_capacity": 32,
     "apps": [{
         "app_id": "org.ozmaos.qemu-broker-e2e",
@@ -552,6 +560,7 @@ catalog = {
 catalog_path.write_text(json.dumps(catalog, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
 catalog_path.chmod(0o600)
 PY
+python3 "$ROOT/scripts/qemu_app_admission_fixture.py" "$ROOTFS"
 
 # Retain the C ABI source, signed envelopes, and policy inputs needed to audit
 # the settings result. Never include the temporary signer private key.

@@ -3626,6 +3626,29 @@
         "The helper is not called by the forwarded O1 endpoint, which remains NoLifecycleEffects. Main does not install this graph/link composition or run startup reconciliation; pending request material is enumerable, but orphaned holds can remain until an explicit retry/recovery caller handles them. On process restart, RuntimeMonotonicClock epochs and persisted graph time may diverge; RecoveryHold, expired graph lease, or graph clock regression blocks successful retry and requires a future explicit clock/reconciliation owner. Signed wall-clock observations still do not align with this runtime monotonic time. Current trustworthy capacity freshness, shared accounting for app/system cgroup occupants, production grant/membership authority, and backend-bound cleanup proof remain absent. This is not a capacity guarantee or O1 lifecycle/P2 acceptance; production effects remain deny-by-default.",
         "Focused regression `cargo test -j1 -p ozmad --lib o1_capacity_link::tests::expired_pre_link_replay_is_not_successful_and_preserves_fence_recovery -- --nocapture` passes 1/1. Full focused selector `cargo test -j1 -p ozmad --lib o1_capacity_link -- --nocapture` passes 15/15. The new expired-pre-link regression confirms the stale graph lease is persisted as GraphLinked, reserve returns RecoveryRequired, the admission hold remains committed, and begin_fence can continue recovery. `scripts/preflight.sh` passes formatting, pinned digests, contract/reference validators, 9 threat-contract and 9 mesh-contract selector tests, and whitespace checks. Reopen tests use one same-boot clock source and model journal reopen; they are not process/power-loss evidence. No full scripts/check.sh or QEMU boot was run for this focused fix."
       ]
+    },
+    {
+      "id": "qemu-signed-app-hard-admission-fixture",
+      "stage": 3,
+      "owner": "ozmad-runtime",
+      "status": "in_progress",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "catalog-app-shared-admission-holds"
+      ],
+      "evidence_paths": [
+        "scripts/qemu-runtime-app-broker-e2e-smoke.sh",
+        "scripts/qemu_app_admission_fixture.py",
+        "scripts/test_qemu_app_admission_fixture.py",
+        "scripts/preflight.sh",
+        "docs/failure-log.md",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "Run 49944960588 on f9256e2 had three signed-app StatusRead cases time out because the QEMU initramfs omitted both /etc/ozma/workload-backend.json and /etc/ozma/resource-budget.json. Without the backend config, the native backend was not selected and admission loading was skipped; once selected, admission also requires a finite hard cgroup observation from the budget. The app host correctly denied catalog autostart. O1 trust inputs were absent and O1 remained fail-closed; this was a development fixture omission.",
+        "The QEMU fixture now registers the existing /bin/busybox artifact by SHA-256 with bounded sleep arguments, and supplies a private explicit budget for two vCPUs, 512 MiB and 64 PIDs; five autostarts at 250m CPU, 64 MiB and eight PIDs each fit within it. A validator runs before boot and preflight tests backend identity, aggregate bounds, private modes, and absence of O1 issuer/grant/key files. No O1 trust is created.",
+        "Local fixture tests and preflight pass. No hosted QEMU rerun has established the signed-app matrix after this change. This evidence does not qualify production host capacity, admission, O1 trust, or lifecycle effects."
+      ]
     }
   ]
 }
