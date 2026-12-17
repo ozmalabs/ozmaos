@@ -9848,3 +9848,22 @@ Clippy, release/musl builds, and build-only guest helpers. O1 capacity changed-
 boot replay and the GE12 lease renewal/fencing/reclamation-receipt selectors
 passed within the workspace. This is local development evidence; it does not
 replace hosted Windows, QEMU, or whole-candidate hosted CI evidence.
+
+### Read-only O1 Reconcile checkpoint (2026-12-18)
+
+`RuntimeO1Handler` routes the authenticated `Reconcile` operation through the
+serialized dispatch owner. It reports the durable dispatch/workload
+observation, recovery-required state, and explicit unsupported status for
+readmission and host lease validation. It starts no replacement. The exact
+request response is receipt-backed and replayed on retry; the focused
+`o1_runtime_authority` selector passed. This reports the current dispatch
+snapshot only; it is not joined lifecycle or lease reconciliation. Controller
+adapter integration, host lease validation/readmission, lifecycle effects,
+production provider grants, and joined P2 remain open. With one build job and
+`CARGO_TARGET_DIR=/applications/data/projects/ozmadev/ozmaos/target`, the
+integrated `scripts/check.sh` passed on source based on local `main` HEAD
+`b42a8e6ea142f858813662309165bf154aab1329` plus this working-tree change. It
+reported `result=passed local Rust and profile checks`, covering preflight,
+workspace and SQLite provider tests, Clippy, release/musl builds, and
+build-only guest helpers. This local result does not replace hosted CI or
+close B3, production O1, or joined P2.

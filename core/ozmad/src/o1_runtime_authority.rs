@@ -344,6 +344,35 @@ impl RuntimeO1Handler {
             return O1EndpointReceiptHandler::new(&mut read_only, receipts)
                 .handle(context, request);
         }
+        if request.operation == CapabilityControlOperation::Reconcile {
+            let observation = runtime
+                .with_workload_store(|store| {
+                    dispatch_owner.observe_from_snapshot(
+                        store.snapshot(),
+                        &context.dispatch.record.dispatch_id,
+                    )
+                })
+                .flatten()
+                .ok_or(BrokerFault::Denied)?;
+            let recovery_required = observation.recovery_required;
+            let response = StrictJson(serde_json::json!({
+                "recovery": {
+                    "required": recovery_required,
+                    "readmission": "unsupported",
+                    "host_lease_validation": "unsupported",
+                    "next_action": if recovery_required {
+                        "signed_revocation_or_operator_recovery"
+                    } else {
+                        "none"
+                    },
+                    "replacement_started": false,
+                },
+                "observation": observation,
+            }));
+            let mut read_only = ReadOnlyReconcile(response);
+            return O1EndpointReceiptHandler::new(&mut read_only, receipts)
+                .handle(context, request);
+        }
         let mut no_effect = NoLifecycleEffects;
         O1EndpointReceiptHandler::new(&mut no_effect, receipts).handle(context, request)
     }
@@ -368,6 +397,8 @@ struct NoLifecycleEffects;
 struct ReadOnlyObservation(crate::capability_worker_control::CapabilityWorkloadObservation);
 
 struct ReadOnlyCapabilities(StrictJson);
+
+struct ReadOnlyReconcile(StrictJson);
 
 impl CapabilityControlHandler<AuthorizedCapabilityControl> for ReadOnlyCapabilities {
     fn handle(
@@ -394,6 +425,19 @@ impl CapabilityControlHandler<AuthorizedCapabilityControl> for ReadOnlyObservati
         serde_json::to_value(&self.0)
             .map(StrictJson)
             .map_err(|_| BrokerFault::BackendUnavailable)
+    }
+}
+
+impl CapabilityControlHandler<AuthorizedCapabilityControl> for ReadOnlyReconcile {
+    fn handle(
+        &mut self,
+        _context: &AuthorizedCapabilityControl,
+        request: &CapabilityControlRequest,
+    ) -> Result<StrictJson, BrokerFault> {
+        if request.operation != CapabilityControlOperation::Reconcile {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(self.0.clone())
     }
 }
 
@@ -872,10 +916,20 @@ mod tests {
         };
         let mut dispatch_store = CapabilityDispatchStore::open(&dispatch_path).unwrap();
         dispatch_store.prepare("prepare-1", record).unwrap();
+        dispatch_store
+            .record_launch_issued("launch-issued-1", "dispatch-1", 1)
+            .unwrap();
+        dispatch_store
+            .record_start_intent("start-intent-1", "dispatch-1", 1, "resource-lease-1", 1)
+            .unwrap();
+        dispatch_store
+            .record_uncertain("start-uncertain-1", "dispatch-1")
+            .unwrap();
         drop(dispatch_store);
 
         let mut dispatch_owner = CapabilityWorkerControl::open(&dispatch_path).unwrap();
         let dispatch = dispatch_owner.resolve_for_control("dispatch-1").unwrap();
+        assert!(dispatch.recovery_required);
         let mut context = AuthorizedCapabilityControl {
             controller: ControllerPeerContext {
                 controller_id: "controller-east".into(),
@@ -1017,6 +1071,56 @@ mod tests {
             before
         );
 
+        context.controller.operation = CapabilityControlOperation::Reconcile;
+        let reconcile_request = CapabilityControlRequest {
+            schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+            request_id: "reconcile-current-workload".into(),
+            operation: CapabilityControlOperation::Reconcile,
+            context: CapabilityControlContext {
+                ozmad_control_authorization: OzmadControlAuthorizationContext::test_context(),
+            },
+            payload: CapabilityDispatchTarget {
+                dispatch_id: "dispatch-1".into(),
+            },
+        };
+        let reconciled = handler
+            .handle_with_dispatch_owner(
+                &mut dispatch_owner,
+                &mut runtime,
+                &context,
+                &reconcile_request,
+            )
+            .unwrap();
+        assert_eq!(reconciled.0["recovery"]["required"], true);
+        assert_eq!(reconciled.0["recovery"]["readmission"], "unsupported");
+        assert_eq!(
+            reconciled.0["recovery"]["host_lease_validation"],
+            "unsupported"
+        );
+        assert_eq!(reconciled.0["recovery"]["replacement_started"], false);
+        assert_eq!(reconciled.0["observation"]["recovery_required"], true);
+        assert_eq!(handler.receipts.as_ref().unwrap().record_count(), 2);
+        assert_eq!(
+            handler
+                .handle_with_dispatch_owner(
+                    &mut dispatch_owner,
+                    &mut runtime,
+                    &context,
+                    &reconcile_request,
+                )
+                .unwrap(),
+            reconciled,
+            "exact Reconcile retry must replay the original recovery report"
+        );
+        assert_eq!(handler.receipts.as_ref().unwrap().record_count(), 2);
+        assert_eq!(
+            runtime
+                .with_workload_store(|store| store.snapshot().clone())
+                .unwrap(),
+            before,
+            "read-only recovery reporting must not mutate workload state"
+        );
+
         context.controller.operation = CapabilityControlOperation::Capabilities;
         let capabilities_request = CapabilityControlRequest {
             schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
@@ -1039,7 +1143,7 @@ mod tests {
             .unwrap();
         assert_eq!(capabilities.0["trusted_artifact_verification"], "hard");
         assert_eq!(capabilities.0["process_tree_containment"], "unsupported");
-        assert_eq!(handler.receipts.as_ref().unwrap().record_count(), 2);
+        assert_eq!(handler.receipts.as_ref().unwrap().record_count(), 3);
         assert_eq!(
             handler
                 .handle_with_dispatch_owner(
@@ -1052,7 +1156,7 @@ mod tests {
             capabilities,
             "exact Capabilities retry replays the original backend report"
         );
-        assert_eq!(handler.receipts.as_ref().unwrap().record_count(), 2);
+        assert_eq!(handler.receipts.as_ref().unwrap().record_count(), 3);
 
         context.controller.operation = CapabilityControlOperation::Start;
         let request = CapabilityControlRequest {
