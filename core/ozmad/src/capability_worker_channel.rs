@@ -329,13 +329,13 @@ impl CapabilityWorkerPeerPolicy for NativeProcessWorkerPeerPolicy {
 }
 
 /// Closes the registry session on every worker-task exit, including unwind.
-#[cfg(any(test, feature = "qemu-smoke"))]
+#[cfg(any(test, feature = "qemu-smoke", target_os = "linux", target_os = "macos"))]
 pub(crate) struct WorkerSessionGuard {
     registry: Arc<Mutex<CapabilityLaunchRegistry>>,
     session: CapabilityWorkerSession,
 }
 
-#[cfg(any(test, feature = "qemu-smoke"))]
+#[cfg(any(test, feature = "qemu-smoke", target_os = "linux", target_os = "macos"))]
 impl WorkerSessionGuard {
     pub(crate) fn new(
         registry: Arc<Mutex<CapabilityLaunchRegistry>>,
@@ -349,7 +349,7 @@ impl WorkerSessionGuard {
     }
 }
 
-#[cfg(any(test, feature = "qemu-smoke"))]
+#[cfg(any(test, feature = "qemu-smoke", target_os = "linux", target_os = "macos"))]
 impl Drop for WorkerSessionGuard {
     fn drop(&mut self) {
         let mut registry = self

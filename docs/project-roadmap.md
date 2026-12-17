@@ -8705,3 +8705,35 @@ and qualification. O1 remains open for production trust/owner composition,
 provider-grant enforcement, restart readmission and joined controller P2.
 No hosted run was started for this local-only SHA; no publication, merge, tag
 or pin change.
+
+### O1 reconnect listener production-build API seam (2026-12-18)
+
+The worker listener's `run_capability_workers` and explicit
+`run_capability_workers_with_reconnect` entry points, plus the RAII
+`WorkerSessionGuard`, now compile in normal Linux/macOS builds. The ordinary
+entry point continues to pass no reconnect owner, and the reconnect handler
+denies reconnect frames without a supplied trusted adoption owner. The owner
+is still not instantiated or installed by `run_local_runtime_listener` or the
+production O1 runtime composition.
+
+On modified source based on local HEAD
+`7ddd88268baaf5b26c3a6c46ce1ae048610d6c46`, `cargo check -p ozmad` passed,
+broker-listener tests passed 14/14, and `scripts/preflight.sh` plus
+`CI=true scripts/check.sh` passed. The integrated check covered 823 library
+tests, 77 binary tests, 26 SQLite tests, Clippy, release/musl builds and
+build-only guest helpers. The first preflight caught rustfmt-only attribute
+layout; formatting was applied before the passing run. An initial ad hoc exact
+test filter omitted its module path and selected zero cases; the corrected
+`capability_worker_channel::tests::reconnect_socket_message_without_trusted_adoption_owner_is_denied`
+selector passed 1/1.
+
+The exact modified source also passed the P2 cgroup-v2 QEMU replay on QEMU
+8.2.2 with provisional Linux 6.18.1. Report
+`/tmp/ozmaos-p2-worker-listener-current/boot-report.json` SHA-256
+`47f6190eb26fcff1cff692642d5fa6d865b7345af1174d3d86e7b549416da074`; guest
+log SHA-256 `3436a2e5e4cf505b53c51c701f104d5af018145e98c9de4455c40ce7d86565c5`.
+The report records one launch effect/owner, one fence, late-readiness denial
+and cleanup. It still records `production_endpoint=false`, restart readmission
+unsupported, synthetic peer/grant policy, A4 grant unwired and
+`qualification=none`. This exposes a normal-build API for future composition;
+it does not install production reconnect ownership or close joined P2.

@@ -14,7 +14,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(test, feature = "qemu-smoke"))]
+#[cfg(any(test, feature = "qemu-smoke", target_os = "linux", target_os = "macos"))]
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -316,7 +316,7 @@ impl BrokerListener {
     /// listener. The caller supplies the launch registry shared with revoke,
     /// a fresh peer policy per connection, and a handler that checks session
     /// liveness before each request and serializes effects against revoke.
-    #[cfg(any(test, feature = "qemu-smoke"))]
+    #[cfg(any(test, feature = "qemu-smoke", target_os = "linux", target_os = "macos"))]
     pub fn run_capability_workers<P, F, H>(
         &self,
         shutdown: Arc<AtomicBool>,
@@ -344,8 +344,8 @@ impl BrokerListener {
 
     /// Worker listener variant with an explicit trusted adoption owner.
     /// Reconnect frames are denied when `reconnect_owner` is absent; the
-    /// ordinary development listener therefore remains fail-closed.
-    #[cfg(any(test, feature = "qemu-smoke"))]
+    /// ordinary listener therefore remains fail-closed.
+    #[cfg(any(test, feature = "qemu-smoke", target_os = "linux", target_os = "macos"))]
     #[allow(clippy::too_many_arguments)]
     pub fn run_capability_workers_with_reconnect<P, F, H>(
         &self,
