@@ -79,6 +79,20 @@ impl MembershipGatedO1Authorizer<RuntimeO1Authorizer> {
     ) -> Option<R> {
         self.inner.with_dispatch_owner(operation)
     }
+
+    /// Revalidate mesh membership and authenticate the controller against the
+    /// current dispatch before the registry creates an O1 token. A framed
+    /// delivery endpoint remains a separate composition step.
+    #[allow(dead_code)] // Called only by the future authenticated grant transport.
+    pub(crate) fn issue_control_grant(
+        &mut self,
+        peer: AuthenticatedPeerCredentials,
+        request: &CapabilityControlRequest,
+        ttl_ms: u64,
+    ) -> Result<crate::o1_control_grants::O1ControlGrantToken, BrokerFault> {
+        self.verify_membership()?;
+        self.inner.issue_control_grant(peer, request, ttl_ms)
+    }
 }
 
 #[cfg(unix)]
@@ -136,6 +150,25 @@ impl RuntimeO1Authorizer {
             Self::DenyAll(_) => None,
             Self::Trusted(authorizer) => Some(operation(&mut authorizer.dispatches)),
         }
+    }
+
+    #[allow(dead_code)] // Called only by the future authenticated grant transport.
+    fn issue_control_grant(
+        &mut self,
+        peer: AuthenticatedPeerCredentials,
+        request: &CapabilityControlRequest,
+        ttl_ms: u64,
+    ) -> Result<crate::o1_control_grants::O1ControlGrantToken, BrokerFault> {
+        let Self::Trusted(authorizer) = self else {
+            return Err(BrokerFault::Denied);
+        };
+        authorizer.grant_verifier.issue_for_authenticated_request(
+            &mut authorizer.peer_policy,
+            &mut authorizer.dispatches,
+            peer,
+            request,
+            ttl_ms,
+        )
     }
 }
 
@@ -433,6 +466,33 @@ mod tests {
 
         assert!(matches!(gated.preflight(peer), Err(BrokerFault::Denied)));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+        let mut issuer = MembershipGatedO1Authorizer::new(
+            RuntimeO1Authorizer::DenyAll(DenyAllCapabilityControlAuthorizer),
+            None,
+        );
+        let request = CapabilityControlRequest {
+            schema_version: crate::capability_control_protocol::CAPABILITY_CONTROL_SCHEMA_VERSION,
+            request_id: "issue-without-membership".into(),
+            operation: CapabilityControlOperation::Start,
+            context: crate::capability_control_protocol::CapabilityControlContext {
+                ozmad_control_authorization:
+                    crate::capability_control_protocol::OzmadControlAuthorizationContext::test_context(),
+            },
+            payload: crate::capability_control_protocol::CapabilityDispatchTarget {
+                dispatch_id: "dispatch-1".into(),
+            },
+        };
+        let peer =
+            crate::broker::test_authenticated_peer_credentials(crate::broker::PeerCredentials {
+                pid: 77,
+                uid: 41001,
+                gid: 41001,
+            });
+        assert!(matches!(
+            issuer.issue_control_grant(peer, &request, 5000),
+            Err(BrokerFault::Denied)
+        ));
     }
 
     #[cfg(unix)]

@@ -8,10 +8,14 @@
 //! loop still need to be composed.
 
 use crate::broker::BrokerFault;
-use crate::capability_control_authority::{O1ControlGrantVerifier, ResolvedCapabilityDispatch};
+use crate::capability_control_authority::{
+    CapabilityDispatchResolver, O1ControlGrantVerifier, ResolvedCapabilityDispatch,
+};
 use crate::capability_control_protocol::{CapabilityControlOperation, CapabilityControlRequest};
 use crate::capability_dispatch::{QualifiedRef, SdkServiceDispatchLease};
-use crate::controller_peer_policy::{ControllerPeerContext, VerifiedControllerPeerContext};
+use crate::controller_peer_policy::{
+    ControllerPeerContext, ControllerPeerPolicy, VerifiedControllerPeerContext,
+};
 use crate::o1_token_keyring::{KeyringError, O1TokenKeyring};
 use aws_lc_rs::aead;
 use serde::{Deserialize, Serialize};
@@ -480,6 +484,43 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
             return Err(error);
         }
         Ok(O1ControlGrantToken(encoded))
+    }
+
+    /// Authenticate one local controller against the current dispatch before
+    /// minting an O1 token. The caller must already have revalidated mesh
+    /// membership in the serialized owner. This is the issuance boundary for
+    /// the future framed transport; it deliberately does not verify or consume
+    /// A4 provider grants, which remain a separate effect authority.
+    #[allow(dead_code)]
+    pub(crate) fn issue_for_authenticated_request<R: CapabilityDispatchResolver>(
+        &mut self,
+        peer_policy: &mut ControllerPeerPolicy,
+        dispatches: &mut R,
+        peer: crate::broker::AuthenticatedPeerCredentials,
+        request: &CapabilityControlRequest,
+        ttl_ms: u64,
+    ) -> Result<O1ControlGrantToken, BrokerFault> {
+        request.validate()?;
+        let dispatch = dispatches.resolve(&request.payload.dispatch_id)?;
+        if dispatch.record.dispatch_id != request.payload.dispatch_id {
+            return Err(BrokerFault::Denied);
+        }
+        if dispatch.recovery_required
+            && !matches!(
+                request.operation,
+                CapabilityControlOperation::Capabilities
+                    | CapabilityControlOperation::Observe
+                    | CapabilityControlOperation::Reconcile
+                    | CapabilityControlOperation::Stop
+                    | CapabilityControlOperation::Cancel
+                    | CapabilityControlOperation::Revoke
+            )
+        {
+            return Err(BrokerFault::Unavailable);
+        }
+        let verified_peer = peer_policy.authorize_dispatch(peer, request, &dispatch.record)?;
+        self.issue_for_control_intent(&verified_peer, &dispatch, &request.request_id, ttl_ms)
+            .map_err(map_store_error)
     }
 
     #[allow(clippy::explicit_auto_deref)] // AEAD append-tag API requires Vec's Extend impl.
@@ -1193,6 +1234,21 @@ mod tests {
             .unwrap()
     }
 
+    struct FixedDispatchResolver(ResolvedCapabilityDispatch);
+
+    impl CapabilityDispatchResolver for FixedDispatchResolver {
+        fn resolve(
+            &mut self,
+            dispatch_id: &str,
+        ) -> Result<ResolvedCapabilityDispatch, BrokerFault> {
+            if self.0.record.dispatch_id == dispatch_id {
+                Ok(self.0.clone())
+            } else {
+                Err(BrokerFault::Denied)
+            }
+        }
+    }
+
     fn directory() -> (PathBuf, PathBuf) {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1314,6 +1370,90 @@ mod tests {
         );
         drop(reopened);
         std::mem::drop(token);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn authenticated_issue_binds_peer_policy_and_current_dispatch() {
+        let (directory, path) = directory();
+        let (issuer, provider) = authorities();
+        let mut registry = open(path.clone(), issuer, provider, FakeClock::new());
+        let mut policy = ControllerPeerPolicy::test_policy();
+        let mut dispatches = FixedDispatchResolver(resolved());
+        let peer =
+            crate::broker::test_authenticated_peer_credentials(crate::broker::PeerCredentials {
+                pid: 44,
+                uid: 41001,
+                gid: 41001,
+            });
+        let request = request(
+            CapabilityControlOperation::Start,
+            "request-authenticated",
+            &format!("{TOKEN_PREFIX}{}", "A".repeat(43)),
+        );
+        let token = registry
+            .issue_for_authenticated_request(&mut policy, &mut dispatches, peer, &request, 5000)
+            .unwrap();
+
+        let verified_peer = policy
+            .authorize_dispatch(
+                crate::broker::test_authenticated_peer_credentials(
+                    crate::broker::PeerCredentials {
+                        pid: 44,
+                        uid: 41001,
+                        gid: 41001,
+                    },
+                ),
+                &request,
+                &resolved().record,
+            )
+            .unwrap();
+        registry
+            .verify(
+                &authorities().1,
+                token.expose_for_delivery(),
+                verified_peer.controller(),
+                &resolved(),
+                &request,
+            )
+            .unwrap();
+
+        let denied_peer =
+            crate::broker::test_authenticated_peer_credentials(crate::broker::PeerCredentials {
+                pid: 45,
+                uid: 41002,
+                gid: 41001,
+            });
+        assert!(matches!(
+            registry.issue_for_authenticated_request(
+                &mut policy,
+                &mut FixedDispatchResolver(resolved()),
+                denied_peer,
+                &request,
+                5000,
+            ),
+            Err(BrokerFault::Denied)
+        ));
+
+        let mut wrong_dispatch = request.clone();
+        wrong_dispatch.payload.dispatch_id = "dispatch-other".into();
+        assert!(matches!(
+            registry.issue_for_authenticated_request(
+                &mut policy,
+                &mut FixedDispatchResolver(resolved()),
+                crate::broker::test_authenticated_peer_credentials(
+                    crate::broker::PeerCredentials {
+                        pid: 44,
+                        uid: 41001,
+                        gid: 41001,
+                    },
+                ),
+                &wrong_dispatch,
+                5000,
+            ),
+            Err(BrokerFault::Denied)
+        ));
+        drop(registry);
         fs::remove_dir_all(directory).unwrap();
     }
 
