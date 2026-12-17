@@ -8384,6 +8384,13 @@ open. The controller change is local to its existing branch and was not
 published or merged; its pre-existing modified evidence file was left
 untouched.
 
+For the A4 dispatch-to-workload pilot, this fixture exercises the qualified
+principal, instance and session references plus the exact exclusive SDK lease
+identity/epoch echoed by worker readiness. It does not verify the pending
+provider grant in request context or prove cross-implementation
+`service-dispatch/1` conformance. SDK lease-contract ownership and pins remain
+with the existing SDK work; no parallel lease contract was introduced here.
+
 ### GE12 isolated replay checkpoint (2026-12-18)
 
 At local `main` HEAD `8d328c1ad2a60fe4a453fbf4aa41a1f2fbd22d0e`, the durable
