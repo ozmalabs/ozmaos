@@ -1,45 +1,28 @@
-//! Development composition of controller route authorization with the A4
-//! provider-local bearer grant check. This is an in-process reference gate;
-//! it is not installed in a production effect adapter.
+//! Owner-side composition of controller route authorization with the A4
+//! provider-local bearer grant check. These APIs are available to production
+//! owners, but no production effect adapter installs them yet.
 
 use crate::capability_dispatch::CapabilityDispatchRecord;
 use crate::provider_grant::{EffectTarget, GrantError, ProviderGrantContext, QualifiedId};
 use std::collections::BTreeSet;
 
-#[cfg(any(test, feature = "qemu-smoke"))]
 use crate::provider_grant::{
     EffectAdmission, EffectAdmissionOutcome, EffectValidationContext, ProviderGrantClaims,
     ProviderGrantRegistry,
 };
-#[cfg(any(test, feature = "qemu-smoke"))]
 use sha2::{Digest, Sha256};
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(test, feature = "qemu-smoke")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::capability_control_authority::CapabilityDispatchResolver;
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(test, feature = "qemu-smoke")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::capability_dispatch::{CapabilityDispatchStore, DispatchPhase, ReadinessOutcome};
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(test, feature = "qemu-smoke")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::capability_launch::{
     CapabilityLaunchBinding, CapabilityLaunchRegistry, CapabilityWorkerSession,
 };
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(test, feature = "qemu-smoke")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io;
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(test, feature = "qemu-smoke")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::net::UnixStream;
 
 /// Trusted manifest projection supplied by the manifest resolver.
@@ -184,10 +167,7 @@ pub struct OzmaFsPutInvocation<'a> {
 /// dispatch, manifest, route, time and A4 grant owner gate. The provider ID is
 /// supplied by owner configuration. This is a candidate owner API and is not
 /// wired into `BrokerServices`' separate app-session mutations.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(test, feature = "qemu-smoke")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 pub fn execute_authenticated_ozmafs_put<A, M, T>(
     stream: &UnixStream,
@@ -253,7 +233,6 @@ where
     Ok(response.and_then(|bytes| serde_json::from_slice(&bytes).map_err(|_| GrantError::Storage)))
 }
 
-#[cfg(any(test, feature = "qemu-smoke"))]
 fn capability_item_owner(dispatch: &CapabilityDispatchRecord) -> String {
     let mut digest = Sha256::new();
     for value in [
@@ -268,7 +247,6 @@ fn capability_item_owner(dispatch: &CapabilityDispatchRecord) -> String {
     format!("cap-{:x}", digest.finalize())
 }
 
-#[cfg(any(test, feature = "qemu-smoke"))]
 fn map_store_error(error: crate::ozmafs::StoreError) -> GrantError {
     match error {
         crate::ozmafs::StoreError::Invalid(_) => GrantError::Invalid,
@@ -296,10 +274,7 @@ fn map_store_error(error: crate::ozmafs::StoreError) -> GrantError {
 /// `ozc1_` lifecycle verifier. Production currently has no manifest catalog,
 /// provider current-time/policy source, or route grant resolver, so callers
 /// must compose those explicitly (the deny-all defaults remain safe).
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(test, feature = "qemu-smoke")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 pub fn execute_authenticated_provider_effect<A, M, T, F>(
     stream: &UnixStream,
@@ -340,10 +315,7 @@ where
     )
 }
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(test, feature = "qemu-smoke")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
 fn execute_from_trusted_owner_state<A, M, T, F>(
     binding: &CapabilityLaunchBinding,
@@ -426,7 +398,6 @@ where
 /// the dispatch and exact effect, durably admits once, then records the result.
 /// An already pending receipt is returned as `GrantError::Pending` for explicit
 /// reconciliation; it is never re-executed automatically.
-#[cfg(any(test, feature = "qemu-smoke"))]
 #[allow(clippy::too_many_arguments)]
 pub fn execute_provider_effect<A, F>(
     routes: &mut A,
@@ -512,7 +483,6 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(any(test, feature = "qemu-smoke"))]
 fn check_dispatch_claims(
     claims: &ProviderGrantClaims,
     dispatch: &CapabilityDispatchRecord,

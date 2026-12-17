@@ -8506,3 +8506,44 @@ is 56 commits ahead. No workflow was active. Hosted O1 run `49975609313` at
 SHAs. No hosted run was started because this candidate remains local and
 unpublished. 2C native Windows capacity passed; shared-vector parity remains
 open. O1 production composition, joined P2 and qualification gates remain open.
+
+### GE12 current-tree isolated replay and CI revalidation (2026-12-18)
+
+On local HEAD `8044c3ef9142d5bdaf6005128f806255298ff640` (with the separately
+modified, uncommitted A4 provider-effect API source present), the isolated
+GE12 replay passed: durable resource-graph lease tests 13/13, local lease
+coordinator tests 5/5, and retained-memory sample recovery across backend
+restart 1/1. This covers durable renewal and restart fencing, reservation
+release separately from measured reclamation, sample receipt recovery,
+denial before burst admission creates a lease, and protected-service recovery
+authorization across reopen. No live pressure was triggered.
+
+Graphic Equalisation: recipient outcome is protected-service availability in
+the isolated restart and burst replay; host contribution is durable lease
+renewal, fencing and restart-recoverable retained-memory accounting; alternative
+cost is a competing 4 GiB request waiting for fence and drain, plus replay and
+recovery overhead. This is model and fixture evidence: physical reclamation
+and real protected-service backend restart/recovery remain untested. Handoff
+remains OzmaOS durable lease renewal/fencing/retained-memory accounting, SDK
+RL1 fixtures, and Ozagia B3 consuming host authority while keeping
+`taskClaim.claimEpoch` separate from `leaseEpoch` and
+`ResourceLease.fencing_token`.
+
+The same worktree passed `scripts/preflight.sh` and `CI=true scripts/check.sh`:
+823 workspace tests, 26 SQLite tests, Clippy, release/musl builds and all
+build-only guest helpers. Production O1 composition, SDK RL1 and Ozagia B3
+integration remain open. Existing pins and approval gates are unchanged; no
+hosted run, live pressure, publication, merge, tag or pin change.
+
+### O1 grant transport review follow-up (2026-12-18)
+
+Current-tree review confirmed the grant response path uses the bounded sensitive
+JSON frame writer, and control and grant-issue sockets are serviced on separate
+transport threads. The O1 socket lost-reply/same-owner tests passed 2/2 and
+`o1_grant_issue_protocol::tests` passed 4/4. This resolves the previously
+reported unwiped serialized-frame and cross-socket blocking concerns in the
+current implementation. It does not close production trust: a provisioned
+membership success-path with journal-backed lost-reply round trip remains
+unverified. The grant socket tests use the current test issuer; production
+manifest, membership and lifecycle authorities remain unwired. No approval
+gates or pins changed; no hosted run or publication action occurred.
