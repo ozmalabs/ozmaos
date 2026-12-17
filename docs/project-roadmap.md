@@ -9653,6 +9653,20 @@ while lifecycle effects, provider-grant issuance/delivery, production grant
 resolution, same-owner restart adoption and joined P2 remain open. No service
 configuration or live service was changed.
 
+Current-source correction to the earlier membership-owner audit: at local HEAD
+`88b97b16fdf53070f5364ca552bc2ed0daa2016e`, `main.rs` does call
+`RootPinnedMeshRuntime::load_root_owned` when provisioning supplies a node ID
+and passes the resulting optional runtime into `MembershipGatedO1Authorizer`.
+That membership/revocation check is installed. `main.rs` does not call
+`RootPinnedMeshRuntime::into_mesh_service`, create `MeshLocalAdmission` or
+`LocalLeaseCoordinator`, ingest signed capacity observations, or install
+`CapabilityLifecycleHandler`; it still supplies `mesh_workloads: None` and
+`o1_revocation_updates: None`. Missing trust still produces no membership
+authority and denies the O1 path. The accurate gap is absent production
+admission/lifecycle-owner composition, not absent construction of the optional
+membership verifier. This distinction does not enable effects or change the
+remaining O1/P2 gates.
+
 ### Current integrated CI checkpoint after B3 handoff (2026-12-18)
 
 At source HEAD `1dc4f34e07f3a58ca9374a8979e49c6a0826ea8e`, with only the
