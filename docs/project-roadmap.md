@@ -7129,6 +7129,12 @@ controls and whitespace-only values are rejected while U+0080 remains allowed.
 The default provider returns `NoNativeObservationSource`
 instead of fabricating topology or capabilities.
 
+The SDK schema and golden fixture are external baseline provenance, not retained
+workspace evidence or an assertion that the SDK candidate is independently
+current. Their candidate revision and source digests are recorded in the I4
+ledger entry; the host contract and fixtures needed to build and run this
+scaffold are present in this repository.
+
 This does not observe a display, input/feedback device, accessibility bridge,
 permission, audience, mode, or resource budget. A pure state model in
 `contracts/interface-intent-host/src/handoff.rs` invalidates its modeled writer
