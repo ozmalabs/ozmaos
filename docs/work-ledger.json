@@ -3450,7 +3450,7 @@
         "core/ozmad/src/capability_control_lifecycle.rs",
         "core/ozmad/src/capability_worker_control.rs",
         "core/ozmad/src/local_lease_coordinator.rs",
-        "core/ozmad/src/resource_graph_lease.rs",
+        "core/ozmad/src/model/resource_graph_lease.rs",
         "core/ozmad/src/capability_lease_handoff.rs",
         "docs/project-roadmap.md",
         "core/ozmad/src/resource_observation.rs",
@@ -3464,6 +3464,135 @@
         "Source audit of main at 582f636 found no production construction of NodeIdentityStore, RootPinnedMeshRuntime, signed membership/revocation state, DurableResourceGraphLeaseModel, LocalLeaseCoordinator, CapabilityWorkerControl, CapabilityLifecycleHandler, or capability worker listener. The seed path logs only transient unenrolled state. Runtime LocalAdmissionController is the distinct app quota path and cannot authorize O1 lifecycle effects. No /etc/ozma config tree exists in the inspected host environment.",
         "RootPinnedMeshRuntime::load can verify a root-configured signed membership credential, current revocation snapshot and rollback anchor against a NodeIdentityStore, then into_mesh_service moves them into MeshLocalAdmission; main selects no identity/config/journal paths and does not call these entry points. ResourceObservationIngestor is also unused, so no current ResourceBudgetObservation populates the lease graph. O1 authorization opens o1-dispatches.json independently from CapabilityWorkerControl, while the receipt handler is no-effect. Main supplies only a boxed WorkloadBackend for the app route, not the LocalLeaseBackend/LocalLeaseCoordinator lifecycle path. Grant issuance is crate-private and has no authenticated production issuer/resolver owner.",
         "No effect-enabling code or synthetic trust was added. O1 lifecycle effects and joined controller P2 remain deny-by-default until a production membership/revocation and capacity source plus one serialized owner over existing dispatch, workload, lease, backend, receipt and worker authorities are composed. A4.4 SDK epoch/handoff records are present, but route withdrawal, successor reservation/grant and effect-bound SDK epoch checks remain open; worker reconnect ownership remains QEMU-gated."
+      ]
+    },
+    {
+      "id": "interface-intent-i2-resolver-evidence",
+      "stage": 4,
+      "owner": "sdk-controller",
+      "status": "blocked",
+      "evidence": "none",
+      "prerequisites": [],
+      "evidence_paths": [
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "External SDK/controller prerequisite from the interface-intent plan: portable Rust resolver and verifier in native and WASM, with zero-step reachability, split versus indivisible groups, single writer with mirrored views, continuous feedback, held input on remap, preference stability, and conflict/unknown/budget-exhaustion cases. No consumer I2 evidence or independent review is recorded here; keep I4 blocked until it is supplied."
+      ]
+    },
+    {
+      "id": "interface-intent-a2-consumer-pilot",
+      "stage": 4,
+      "owner": "sdk-ozmaos-consumer",
+      "status": "blocked",
+      "evidence": "none",
+      "prerequisites": [],
+      "evidence_paths": [
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "External controller A2 prerequisite from the interface-intent plan: require the named shared consumer pilot and owner/effect trace. Controller migration A2 callback-graph inventory and SDK delivery-DAG A2 portable-app crosswalk are different work and do not satisfy this gate. No qualifying consumer trace is recorded here."
+      ]
+    },
+    {
+      "id": "interface-intent-t3-consumer-evidence",
+      "stage": 4,
+      "owner": "sdk-consumer-leads",
+      "status": "blocked",
+      "evidence": "none",
+      "prerequisites": [],
+      "evidence_paths": [
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "External SDK/consumer prerequisite from the interface-intent plan: require import to Ozma to a different target and back in both translation directions, including a typed CLI, explicit test handlers, edited output and trace comparison, and refusals for unsupported static-only or visual-only activation claims. No T3 consumer evidence is recorded here."
+      ]
+    },
+    {
+      "id": "interface-intent-i4-host-evidence",
+      "stage": 3,
+      "owner": "ozmaos-host",
+      "status": "blocked",
+      "evidence": "none",
+      "prerequisites": [
+        "interface-intent-i2-resolver-evidence",
+        "interface-intent-a2-consumer-pilot"
+      ],
+      "evidence_paths": [
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "I4 remains unqualified pending SDK I2 and the controller interface-intent A2 shared consumer pilot. Match snapshot scope to the registered schema: host generation, audience, mode, state revision, capabilities, policy/preference revisions and resource limits are host-wide; topology entries carry surface identity, kind, trust, availability and optional geometry. Do not claim per-surface generations or capabilities without a separately versioned record. Exercise topology/input/feedback/audience/mode changes, display disconnect during single-writer handoff, capability loss/recovery and immediate binding invalidation. Re-evaluate on state, mode, authority, audience, device and profile changes; commit only while bound generations still match; recheck authority, guards and binding generation at dispatch. Refuse stale confirmations, discard stale deltas, cancel remapped gestures, require release before rearming held inputs, and never transfer confirmation to a new target. Prevent reflow/reconnect/resnapshot from dispatching or replaying effects; demonstrate fresh-snapshot successor staging and old-writer retirement before successor enablement; show no dual writer, stale activation or redaction leak. Record both translation directions, normalized interaction, rule outcomes, owner receipt/effect count, source and adapter revisions, command, environment, fixture digest, expected/actual traces, residuals, rollback path, host memory, latency, fallback and simulations on an 8 GB class host. The A4.4 resource-lease handoff barrier does not establish UI binding writer ownership."
+      ]
+    },
+    {
+      "id": "interface-intent-t4-native-accessibility-evidence",
+      "stage": 3,
+      "owner": "ozmaos-platform-owners",
+      "status": "blocked",
+      "evidence": "none",
+      "prerequisites": [
+        "interface-intent-t3-consumer-evidence",
+        "interface-intent-i4-host-evidence"
+      ],
+      "evidence_paths": [
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "T4 remains unqualified pending SDK T3 and I4 evidence plus separate native Linux AT-SPI, Windows UI Automation and macOS AX evidence for exported accessibility semantics, live source actions, capability loss/revocation and opaque regions, all bound to the resolved interaction and single effect owner. Screenshots, role names and parse success are insufficient. Untested platforms remain unassessed, simulated bridges stay labeled, and machine traces do not replace human usability/accessibility trials. No platform accessibility qualification is claimed."
+      ]
+    },
+    {
+      "id": "interface-intent-i4-t4-host-evidence",
+      "stage": 3,
+      "owner": "ozmaos-host",
+      "status": "blocked",
+      "evidence": "none",
+      "prerequisites": [
+        "interface-intent-i4-host-evidence",
+        "interface-intent-t4-native-accessibility-evidence"
+      ],
+      "evidence_paths": [
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "Roll-up only: I4 and T4 remain independently blocked at their named evidence rows. This record provides navigation and does not substitute for either gate. Existing A2/A3/A4/A5, publication, merge, release and pin approval gates remain unchanged."
+      ]
+    },
+    {
+      "id": "ge12-host-lease-retained-memory",
+      "stage": 3,
+      "owner": "ozmaos-host",
+      "status": "blocked",
+      "evidence": "model-tested",
+      "prerequisites": [],
+      "evidence_paths": [
+        "docs/project-roadmap.md",
+        "core/ozmad/src/model/resource_graph_lease.rs",
+        "core/ozmad/src/local_lease_coordinator.rs",
+        "core/ozmad/src/membership_lease_authorizer.rs"
+      ],
+      "limitations": [
+        "Handoff: OzmaOS owns durable host-lease renewal, OS fencing and retained-memory accounting; SDK owns RL1 fixtures; Ozagia B3 consumes host authority while keeping taskClaim.claimEpoch separate from host leaseEpoch and ResourceLease.fencing_token. Local candidate commit 90e3844aecd2614b20b5a3db31e130457dbf7f28 in /applications/data/projects/ozma-wt/o1-statusread-fixture, based on HEAD befe7bc495dd1721772fb142bad62e364bc4fc97 and merge-base origin/main 0090e2753f8263328bec5d56d12c07ec67ab8c3, passed the resource-graph tests and CI=true scripts/check.sh: 807 workspace tests, 26 SQLite tests, Clippy, release/musl builds and feature-gated helper builds. The source patch SHA-256 is c46800db1904796d4cdc21bb9ce56626ef922df22d86cd9288ec08c4848c0117. Follow-up candidate commit 043782c1d5b39cd856edc72b59dc130f4f7d6f88 passed the durable renewal/fencing test, protected-service burst/reopen test, and fenced_release_returns_reservation_without_claiming_memory_reclamation regression (each 1/1); regression source patch SHA-256 43bf06c71eb551c882e22121a7ccf777675c99799b6d22fa2b81fc4c7498258e. The SDK-owned isolated RL1 fixture passed with python3 -m unittest conformance.suites.core.test_resource_lease -v (10 tests). After the regression, CI=true scripts/check.sh passed on the exact source tree committed as 043782c, including workspace tests, 26 SQLite tests, Clippy, release/musl builds and feature-gated helper builds. Helpers were build-only during the full check. Subsequent local QEMU 8.2.2 runs on source tree f088772cc11d2ec382fb744d3ba592f88f7db3a7 passed positive storage-exclusive conflict/stop/reclaim and negative submit-without-grant denial in fresh guests. Cold report /tmp/ozmaos-admitted-workload-ge12-043782c/runtime-admitted-workload-e2e-report.json SHA-256 28c981820ab7d96c396c119ab614c5cc4326e841efb3a7c7a9c082eeeae1eeb0; warm report /tmp/ozmaos-admitted-workload-ge12-043782c-warm/runtime-admitted-workload-e2e-report.json SHA-256 7e82dc3555a4f5313a930eb0983a0252462fa6a6443dd745226029bbe4c5edb1. Both reports' source inputs, compressed initramfs and guest-log digests/markers were independently verified. Reusing target/ozmaos-qemu-cargo-target reduced Cargo build 45s to 1s and measured total phases 69s to 17s in one pair, with fresh 5-6s guest boots. These development-only smokes report storage enforcement observe_only and qualification none. The candidate remains local and unpublished. Durable renewal survives journal reopen, exact retry is idempotent, changed/stale CAS requests fail, old lease epochs are denied, renewal leaves the OS fencing token unchanged, and expired leases fence after restart. Isolated burst replay preserves protected-service authorization across reopen, admits four 4-GiB claims after a 2-GiB reserve in an 18-GiB model, denies the fifth before creating a lease, and admits the exact request only after another claim is fenced and drained. Recipient outcome: protected lease remains available in the model; contribution: reserve, durable hold and fencing/drain; alternative cost: one 4-GiB request displaced until reservation release plus replay/recovery overhead. The release-only regression confirms that fence plus drain returns the reservation in the model; it does not measure or prove retained-memory reclamation. No host measurement source or exact allocation-reclamation receipt is implemented or exercised. The equal reserve/no-reserve SDK burst replay admits three of five clients and defers 12 GiB synthetic demand in both cases; recipient recovery benefit remains unknown. This is not kernel pressure or a real backend restart. No live pressure was triggered. SDK RL1 and Ozagia B3 integration, measured reclamation, and real protected-service recovery remain open; do not claim RL1/R3/B3 complete. Revalidated on isolated OzmaOS worktree HEAD 8a4dc23df811117c261a9c0333505a3453e7d127: focused durable renewal/restart fencing, fenced reservation release without reclamation, and protected-service reopen/burst tests each passed 1/1; SDK RL1 fixture rerun passed 10/10 at checkout c967938f1411538ad11dfec1be20250a7d81c1a2; supplemental current-checkout evidence does not replace or move SDK pins 549db9b and cb78be1, whose lease identity difference remains material. These remain model and fixture evidence only, with no live pressure or physical reclamation claim."
+      ]
+    },
+    {
+      "id": "ci-consolidation-o1-2c-2026-12-17",
+      "stage": 6,
+      "owner": "core-platform",
+      "status": "in_progress",
+      "evidence": "host-tested",
+      "prerequisites": [],
+      "evidence_paths": [
+        "docs/failure-log.md",
+        "docs/project-roadmap.md",
+        "scripts/check.sh",
+        "/tmp/ozmaos-499686-rerun-scm/ozmaos-windows-service-scm.json",
+        "/tmp/ozmaos-499686-rerun-scm/ozmaos-windows-scm-events.json"
+      ],
+      "limitations": [
+        "O1 candidate bb94e76d5c9741b9c657db1d1e4a5ef651064f12 / run 49975609313 is green after rerunning only the failed job: original job 154044162920 hit a transient Ubuntu 26.04.1 packages.microsoft.com HTTP 403 before local checks; retry job 154132150367 passed. Final run conclusion is success with all 17 jobs green, including Core/QEMU, Windows Named Pipe build, native SDK tests on Windows/macOS, nine signed-app StatusRead cases, strict matrix aggregation, and Core local conformance. CI=true scripts/check.sh also passed locally on this candidate, including workspace tests, Linux C/C++ ABI smoke, 26 SQLite tests, Clippy, release/musl builds and feature-gated helper builds. An initial local external CARGO_TARGET_DIR invocation failed because the C ABI script expects checkout-relative target/debug; the corrected local invocation passed. No workflow change was needed and no publication occurred.",
+        "The shared-ledger path defect at af1b581f28dc14bb4166d95b81b3218515299dc2 was corrected by c93d7c8a982c559d5936eec251b0e97437232497; follow-up run 49965177625 at 4aa3f6f94b1f49f8f13bd0ece04d666d7741a53c passed. The QEMU admission fixture defect on 4a741d614de9ddfa17e7e3569d65be5ea0ab1a79 / run 49968268988 was corrected by d5c6030f73066eec5aa64531cb77ee4916578aba and the green integrated O1 Core/QEMU job passed. 2C run 49968692472 on 8ef3f9f62d9ecfea5deeab449cf44978468f1f1d is green after rerunning all 17 jobs, including macOS SDK job 154138084963. Native Windows recovery passed 229 tests (5 ignored); rerun SCM report locally validates at 41 cases / 61 stages, failure=null, cleanup passed, qualification none, SHA-256 f961f2da97c0fa1d08cc13c6d8debb1632fba6c11c8dbcbbb825a87cbad2244b. The report explicitly passes workload_active_admission_capacity, covering trusted cap enforcement, unchanged receipt/state on denial, concurrent start behavior, and release after committed stop. Events artifact has 110 events and SHA-256 524d69466ad4192db5a8a6f226b4bae4d50cab5f6c805efa566e59649c6832a8. Wider 2C edition/provider/concurrency/retention and physical power-loss gates remain open, as do production qualification, O1 production trust and single-owner composition, backend restart adoption, and joined controller P2."
       ]
     }
   ]
