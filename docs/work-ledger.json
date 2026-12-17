@@ -3450,7 +3450,7 @@
         "core/ozmad/src/capability_control_lifecycle.rs",
         "core/ozmad/src/capability_worker_control.rs",
         "core/ozmad/src/local_lease_coordinator.rs",
-        "core/ozmad/src/resource_graph_lease.rs",
+        "core/ozmad/src/model/resource_graph_lease.rs",
         "core/ozmad/src/capability_lease_handoff.rs",
         "docs/project-roadmap.md",
         "core/ozmad/src/resource_observation.rs",
