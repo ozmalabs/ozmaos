@@ -8950,3 +8950,22 @@ reports readmission unsupported because production O1 has not composed this
 adoption owner with its serialized controller effects and A4 provider grant.
 The fixture uses synthetic authority and does not prove production containment
 or close joined P2.
+
+### O1 revocation-feed production boundary review (2026-12-18)
+
+Read-only review of `RootPinnedMeshRuntime` and the mesh plan confirms that
+`/etc/ozma/mesh-runtime.json` supplies a local revocation verifier pin and an
+optional initial signed snapshot, but does not establish signer provenance,
+key rotation or a live feed source. The current snapshot's canonical signed
+bytes bind sequence, validity times and revoked `(node_id, public_key_fingerprint)`
+pairs; they contain no explicit mesh/audience field. A root-only Unix socket
+could be a manual local-ingest adapter when local root is explicitly trusted,
+but would not itself establish production feed trust.
+
+Before production feed wiring, define the authenticated source identity,
+signer provenance and rotation, and whether each mesh has a distinct pinned key
+or the signed format needs audience binding. Verify update ordering against
+control and grant calls, invalid/replayed/expired/oversized input, queue
+exhaustion and disconnect, stale-feed failure, and recovery where the external
+anchor advances before the journal write. The existing queue remains optional
+and main passes `None`; no key or feed source was invented.
