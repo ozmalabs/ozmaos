@@ -8391,6 +8391,20 @@ provider grant in request context or prove cross-implementation
 `service-dispatch/1` conformance. SDK lease-contract ownership and pins remain
 with the existing SDK work; no parallel lease contract was introduced here.
 
+The separate retained-worker primitive was rerun on current OzmaOS HEAD
+`fe3588cdd9222461c45f759379cd0ddb6d504a30` with
+`cargo test -p ozmad --lib --features qemu-smoke
+native_process::tests::supervisor_process_restart_adopts_retained_worker --
+--nocapture`; it passed 1/1 in 20.15 seconds. Two fresh Supervisor processes
+reopened dispatch and resource-lease journals, authenticated/adopted the same
+worker PID `1218937`, replayed the durable adoption receipt, and kept launch
+count at one. Receipt digest:
+`80c5d71a60e39be53a99f56069fbeb9f959be2193f61de56a4f699222f147518`.
+Containment is synthetic-cgroup evidence, qualification remains none. This
+validates the Ozmad adoption primitive only; the controller adapter's native
+endpoint run remains on one live endpoint and does not exercise adoption or
+production composition.
+
 ### GE12 isolated replay checkpoint (2026-12-18)
 
 At local `main` HEAD `8d328c1ad2a60fe4a453fbf4aa41a1f2fbd22d0e`, the durable
