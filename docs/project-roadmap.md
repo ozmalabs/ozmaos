@@ -8322,3 +8322,19 @@ reconnect API remains test/QEMU-gated, and the current P2 guest reports
 readmission unsupported. Production composition must serialize reconnect with
 controller effects and verify the final A4 provider-grant and lease/fencing
 bindings before enabling it. No production authority or effect was enabled.
+
+### O1 control/grant transport isolation (2026-12-18)
+
+On source base HEAD `1367ec98a67e5b8ad431615e0c7fcbe1fefbe87b`,
+`broker_listener.rs` now polls the O1 control and grant-issue sockets on
+independent transport threads. Framing and peer capture remain transport-only;
+both request queues continue through the same serialized runtime owner. A
+regression holds an incomplete control frame open with a two-second deadline
+and verifies grant issuance still responds within 750 ms. The focused test and
+all 14 broker-listener tests passed. `scripts/preflight.sh` and
+`CI=true scripts/check.sh` passed on the implementation tree, including the
+workspace, 26 SQLite tests, Clippy, release/musl builds and build-only guest
+helpers. This removes cross-socket head-of-line blocking; it is not an overall
+RTT benchmark and does not remove sequential handling within each socket.
+Production trust, provider-grant verification, lifecycle/backend composition,
+restart adoption and joined P2 remain open. No hosted workflow was started.

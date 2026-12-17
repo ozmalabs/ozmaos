@@ -243,9 +243,11 @@ impl BrokerListener {
         Ok(())
     }
 
-    /// Serve the O1 request and token-issuance sockets on one transport thread.
-    /// Both handlers only frame requests and capture peer credentials; the
-    /// single runtime-owner thread performs authorization and grant issuance.
+    /// Serve the O1 request and token-issuance sockets on independent
+    /// transport threads. Both only frame requests and capture peer
+    /// credentials; the single runtime-owner thread performs authorization
+    /// and grant issuance. A slow client on either socket must not delay the
+    /// other socket's forwarding path.
     pub fn run_o1_control_and_grant_issue_forwarded(
         &self,
         shutdown: &AtomicBool,
@@ -253,36 +255,57 @@ impl BrokerListener {
         issue_listener: &BrokerListener,
         issue_forwarder: &crate::o1_grant_issue_protocol::O1ControlGrantIssueSender,
     ) -> io::Result<()> {
+        thread::scope(|scope| {
+            let control_thread = scope.spawn(|| {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.run_capability_control_forwarded(shutdown, control_forwarder)
+                }))
+                .unwrap_or_else(|_| Err(io::Error::other("O1 control transport panicked")));
+                if result.is_err() {
+                    shutdown.store(true, Ordering::Release);
+                }
+                result
+            });
+            let issue_thread = scope.spawn(|| {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    issue_listener.run_grant_issue_forwarded(shutdown, issue_forwarder)
+                }))
+                .unwrap_or_else(|_| Err(io::Error::other("O1 grant transport panicked")));
+                if result.is_err() {
+                    shutdown.store(true, Ordering::Release);
+                }
+                result
+            });
+
+            let control_result = control_thread
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("O1 control transport panicked")));
+            let issue_result = issue_thread
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("O1 grant transport panicked")));
+            control_result.and(issue_result)
+        })
+    }
+
+    fn run_grant_issue_forwarded(
+        &self,
+        shutdown: &AtomicBool,
+        forwarder: &crate::o1_grant_issue_protocol::O1ControlGrantIssueSender,
+    ) -> io::Result<()> {
         while !shutdown.load(Ordering::Acquire) {
-            let mut accepted = false;
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
-                    accepted = true;
-                    let _ = crate::capability_control_protocol::serve_one_forwarded_with_timeout(
-                        &mut stream,
-                        self.client_timeout,
-                        control_forwarder,
-                    );
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-            match issue_listener.listener.accept() {
-                Ok((mut stream, _)) => {
-                    accepted = true;
                     let _ = crate::o1_grant_issue_protocol::serve_one_forwarded_with_timeout(
                         &mut stream,
-                        issue_listener.client_timeout,
-                        issue_forwarder,
+                        self.client_timeout,
+                        forwarder,
                     );
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) => return Err(error),
-            }
-            if !accepted {
-                thread::sleep(ACCEPT_POLL_INTERVAL);
             }
         }
         Ok(())
@@ -1553,8 +1576,8 @@ mod tests {
         let dir = private_dir("forwarded-o1-grant-issue-deny-all");
         let broker = BrokerListener::bind(dir.join("broker.sock"), Duration::from_secs(1)).unwrap();
         let control =
-            BrokerListener::bind(dir.join("control.sock"), Duration::from_secs(1)).unwrap();
-        let issue = BrokerListener::bind(dir.join("issue.sock"), Duration::from_secs(1)).unwrap();
+            BrokerListener::bind(dir.join("control.sock"), Duration::from_secs(2)).unwrap();
+        let issue = BrokerListener::bind(dir.join("issue.sock"), Duration::from_secs(2)).unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let (control_forwarder, control_owner) = bounded_runtime_forwarder(2).unwrap();
@@ -1597,6 +1620,13 @@ mod tests {
         });
         ready_rx.recv().unwrap();
 
+        // Leave an incomplete control frame open. Its transport must wait for
+        // the control deadline without blocking grant issuance on the other
+        // socket.
+        let mut stalled_control = UnixStream::connect(dir.join("control.sock")).unwrap();
+        stalled_control.write_all(&64_u32.to_be_bytes()).unwrap();
+        thread::sleep(Duration::from_millis(50));
+
         let request = O1ControlGrantIssueRequest {
             schema_version: crate::capability_control_protocol::O1_GRANT_ISSUE_SCHEMA_VERSION,
             request_id: "grant-deny-default".into(),
@@ -1607,7 +1637,7 @@ mod tests {
         let body = serde_json::to_vec(&request).unwrap();
         let mut client = UnixStream::connect(dir.join("issue.sock")).unwrap();
         client
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_millis(750)))
             .unwrap();
         client
             .write_all(&(body.len() as u32).to_be_bytes())
@@ -1621,6 +1651,7 @@ mod tests {
         assert_eq!(response.request_id, request.request_id);
         assert_eq!(response.result, Err(BrokerFault::Denied));
 
+        drop(stalled_control);
         shutdown.store(true, Ordering::Release);
         server.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
