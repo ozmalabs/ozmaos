@@ -7912,3 +7912,41 @@ commit helper. Production O1 does not yet construct this
 `LocalLeaseCoordinator`/`NativeProcessLeaseBackend` owner, and QEMU/other
 backends expose no host cgroup memory measurement. No physical shared-page
 reclamation or protected-service backend recovery is established.
+
+### GE12 native sample crash recovery follow-up (2026-12-17)
+
+The native process journal now retains a validated pair of cgroup
+`memory.current` samples across backend-process restart, bound to the exact
+stopped workload revision and fence revision. The backend restores samples only
+for that matching stopped record. It clears and persists the pair only after
+the lease graph durably accepts the bound reclamation receipt; a graph receipt
+commit failure leaves the sample available for retry. Journal format is v3,
+and inconsistent sample records fail closed. This closes the previously
+recorded fixture-level supervisor-crash gap between sampling and graph receipt
+commit.
+
+`native_process::tests::reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit`
+passed in the integrated workspace suite. The first integrated run found a
+Clippy `unnecessary_map_or` warning in journal validation; the code was fixed,
+then `scripts/preflight.sh` and `CI=true scripts/check.sh` both passed. The
+integrated check included workspace tests, 26 SQLite tests, Clippy,
+release/musl builds and feature-gated helper builds. Helpers were build-only.
+
+The handoff remains: OzmaOS owns durable lease renewal, OS fencing and retained-
+memory accounting; SDK owns RL1 fixtures; Ozagia B3 consumes host authority
+while keeping `taskClaim.claimEpoch`, host `leaseEpoch`, and
+`ResourceLease.fencing_token` separate. Existing isolated replay covers restart
+and fencing, reservation release separately from measured reclamation, denial
+before lease creation under a synthetic burst, and protected-service
+authorization across reopen/burst. Graphic Equalisation: recipient outcome is
+protected-service model availability; contribution is protected reserve,
+durable hold, fence/drain and restart-recoverable sample receipt; alternative
+cost is one 4 GiB request delayed until a competing lease is fenced and drained,
+plus replay/recovery overhead.
+
+These are fixture and isolated-model results. No live pressure or QEMU boot was
+run. A persisted cgroup charge does not prove all shared allocations were
+reclaimed. Real cgroup measurement, physical reclamation, protected-service
+backend recovery, staged-fence receipt support, production O1 composition, SDK
+RL1 and Ozagia B3 integration remain open. Keep this ledger gate blocked and
+preserve all pins and approval gates; no hosted run, publication, merge or tag.

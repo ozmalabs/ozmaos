@@ -95,7 +95,9 @@ pub trait LocalLeaseBackend {
         None
     }
 
-    fn clear_reclamation_samples(&mut self, _lease: &ResourceLease) {}
+    fn clear_reclamation_samples(&mut self, _lease: &ResourceLease) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Adapter for the local native process backend. Starts are accepted only
@@ -258,13 +260,20 @@ impl LocalLeaseBackend for NativeProcessLeaseBackend<'_> {
         crate::cgroup_v2::MemorySample,
     )> {
         let id = WorkloadId::parse(lease.lease_id.clone()).ok()?;
-        self.backend.reclamation_samples(&id)
+        let crate::resource_graph_lease::LeasePhase::Released { fenced_at_token } = &lease.phase
+        else {
+            return None;
+        };
+        self.backend.reclamation_samples(&id, *fenced_at_token)
     }
 
-    fn clear_reclamation_samples(&mut self, lease: &ResourceLease) {
+    fn clear_reclamation_samples(&mut self, lease: &ResourceLease) -> Result<(), String> {
         if let Ok(id) = WorkloadId::parse(lease.lease_id.clone()) {
-            self.backend.clear_reclamation_samples(&id);
+            self.backend
+                .clear_reclamation_samples(&id)
+                .map_err(|error| error.to_string())?;
         }
+        Ok(())
     }
 }
 
@@ -425,7 +434,9 @@ impl LocalLeaseCoordinator {
                 ) {
                     self.leases.record_reclamation_receipt(receipt)?;
                 }
-                backend.clear_reclamation_samples(&released);
+                backend
+                    .clear_reclamation_samples(&released)
+                    .map_err(LocalLeaseCoordinatorError::Backend)?;
             }
             Ok(StopDisposition::Released)
         } else {
@@ -599,8 +610,9 @@ mod tests {
             self.reclamation_samples.clone()
         }
 
-        fn clear_reclamation_samples(&mut self, _lease: &ResourceLease) {
+        fn clear_reclamation_samples(&mut self, _lease: &ResourceLease) -> Result<(), String> {
             self.reclamation_samples = None;
+            Ok(())
         }
     }
 

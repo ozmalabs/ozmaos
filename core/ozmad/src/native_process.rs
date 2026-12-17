@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 // Unpublished development journal. Format 2 adds process identity and trusted
 // dispatch/fencing binding; no v1 compatibility path is required.
-const JOURNAL_FORMAT: u32 = 2;
+const JOURNAL_FORMAT: u32 = 3;
 const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
 const MAX_REGISTERED_ARGS: usize = 256;
 const MAX_ARGUMENT_BYTES: usize = 4096;
@@ -215,6 +215,15 @@ struct AdoptionReceipt {
 struct PersistedJournal {
     format: u32,
     records: Vec<JournalRecord>,
+    reclamation_samples: BTreeMap<String, PersistedReclamationSamples>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedReclamationSamples {
+    fence_revision: u64,
+    before: crate::cgroup_v2::MemorySample,
+    after: crate::cgroup_v2::MemorySample,
 }
 
 struct ActiveChild {
@@ -258,13 +267,7 @@ pub struct NativeProcessBackend {
     pending_launches: BTreeMap<WorkloadId, LaunchSecret>,
     pending_adoption_bindings: BTreeMap<WorkloadId, AdoptionBinding>,
     recovered_uncertain: BTreeSet<WorkloadId>,
-    reclamation_samples: BTreeMap<
-        WorkloadId,
-        (
-            crate::cgroup_v2::MemorySample,
-            crate::cgroup_v2::MemorySample,
-        ),
-    >,
+    reclamation_samples: BTreeMap<WorkloadId, PersistedReclamationSamples>,
     // A fully identity-checked process can be held by pidfd while recovery
     // waits for the separate worker reconnect/adoption proof. Holding it does
     // not grant a worker session or permit effects.
@@ -557,6 +560,7 @@ impl NativeProcessBackend {
     ) -> Result<Self, WorkloadError> {
         let journal_path = journal_path.into();
         let owner_lock = open_owner_lock(&journal_path)?;
+        let mut reclamation_samples = BTreeMap::new();
         let mut records = match open_journal(&journal_path) {
             Ok(file) => {
                 let metadata = file.metadata()?;
@@ -577,6 +581,16 @@ impl NativeProcessBackend {
                 if persisted.format != JOURNAL_FORMAT {
                     return Err(WorkloadError::CorruptState);
                 }
+                for (workload_id, samples) in persisted.reclamation_samples {
+                    let id = WorkloadId::parse(workload_id.clone())
+                        .map_err(|_| WorkloadError::CorruptState)?;
+                    if id.as_str() != workload_id
+                        || validate_reclamation_samples(&samples.before, &samples.after).is_err()
+                        || reclamation_samples.insert(id, samples).is_some()
+                    {
+                        return Err(WorkloadError::CorruptState);
+                    }
+                }
                 let mut records = BTreeMap::new();
                 for record in persisted.records {
                     validate_record(&record)?;
@@ -585,6 +599,14 @@ impl NativeProcessBackend {
                     if records.insert(id, record).is_some() {
                         return Err(WorkloadError::CorruptState);
                     }
+                }
+                if reclamation_samples.iter().any(|(id, samples)| {
+                    records.get(id).is_none_or(|record| {
+                        record.state != JournalState::Stopped
+                            || record.revision != samples.fence_revision
+                    })
+                }) {
+                    return Err(WorkloadError::CorruptState);
                 }
                 records
             }
@@ -613,7 +635,7 @@ impl NativeProcessBackend {
             pending_launches: BTreeMap::new(),
             pending_adoption_bindings: BTreeMap::new(),
             recovered_uncertain,
-            reclamation_samples: BTreeMap::new(),
+            reclamation_samples,
             held_recovery: BTreeMap::new(),
             stop_grace,
             cgroup: None,
@@ -875,6 +897,11 @@ impl NativeProcessBackend {
         let persisted = PersistedJournal {
             format: JOURNAL_FORMAT,
             records: self.records.values().cloned().collect(),
+            reclamation_samples: self
+                .reclamation_samples
+                .iter()
+                .map(|(id, samples)| (id.as_str().to_owned(), samples.clone()))
+                .collect(),
         };
         let bytes = serde_json::to_vec(&persisted).map_err(|_| WorkloadError::CorruptState)?;
         if bytes.len() as u64 > MAX_JOURNAL_BYTES {
@@ -1072,7 +1099,9 @@ impl NativeProcessBackend {
             // We still own this Child handle, so terminate only its group while
             // its leader remains unreaped. If confirmation fails, leave an
             // uncertain journal entry and never retry automatically.
-            let stopped = self.stop_owned_child(&desired.id).unwrap_or(false);
+            let stopped = self
+                .stop_owned_child(&desired.id, desired.revision)
+                .unwrap_or(false);
             if stopped {
                 let _ = self.write_record(
                     &desired.id,
@@ -1098,21 +1127,38 @@ impl NativeProcessBackend {
     pub(crate) fn reclamation_samples(
         &self,
         id: &WorkloadId,
+        fence_revision: u64,
     ) -> Option<(
         crate::cgroup_v2::MemorySample,
         crate::cgroup_v2::MemorySample,
     )> {
-        self.reclamation_samples.get(id).cloned()
+        let samples = self.reclamation_samples.get(id)?;
+        (samples.fence_revision == fence_revision)
+            .then(|| (samples.before.clone(), samples.after.clone()))
     }
 
-    pub(crate) fn clear_reclamation_samples(&mut self, id: &WorkloadId) {
-        self.reclamation_samples.remove(id);
+    pub(crate) fn clear_reclamation_samples(
+        &mut self,
+        id: &WorkloadId,
+    ) -> Result<(), WorkloadError> {
+        let Some(samples) = self.reclamation_samples.remove(id) else {
+            return Ok(());
+        };
+        if let Err(error) = self.persist() {
+            self.reclamation_samples.insert(id.clone(), samples);
+            return Err(error);
+        }
+        Ok(())
     }
 
-    fn stop_owned_child(&mut self, id: &WorkloadId) -> Result<bool, WorkloadError> {
+    fn stop_owned_child(
+        &mut self,
+        id: &WorkloadId,
+        stopped_revision: u64,
+    ) -> Result<bool, WorkloadError> {
         self.reclamation_samples.remove(id);
         if self.adopted.contains_key(id) {
-            let (revision, alive, populated) = {
+            let (alive, populated) = {
                 let adopted = self.adopted.get(id).ok_or(WorkloadError::CorruptState)?;
                 let alive = pidfd_is_live(&adopted.pidfd)?;
                 let populated = if alive {
@@ -1120,22 +1166,22 @@ impl NativeProcessBackend {
                 } else {
                     adopted.cgroup.is_populated()?
                 };
-                (adopted.revision, alive, populated)
+                (alive, populated)
             };
             if !alive {
                 if !populated {
                     let adopted = self.adopted.get(id).ok_or(WorkloadError::CorruptState)?;
                     adopted.cgroup.remove_if_empty_in_place()?;
-                    self.mark_stopped(id, revision)?;
+                    self.mark_stopped(id, stopped_revision)?;
                     return Ok(true);
                 }
-                self.mark_uncertain(id, revision)?;
+                self.mark_uncertain(id, stopped_revision)?;
                 return Ok(false);
             }
             let adopted = self.adopted.remove(id).ok_or(WorkloadError::Lost)?;
             let transition = JournalRecord {
                 workload_id: id.as_str().to_owned(),
-                revision,
+                revision: stopped_revision,
                 artifact_digest: self
                     .records
                     .get(id)
@@ -1155,37 +1201,73 @@ impl NativeProcessBackend {
             let before_sample = adopted.cgroup.sample_memory().ok();
             if let Err(error) = adopted.cgroup.kill_members_and_wait(Duration::from_secs(5)) {
                 self.adopted.insert(id.clone(), adopted);
-                self.mark_uncertain(id, revision)?;
+                self.mark_uncertain(id, stopped_revision)?;
                 return Err(WorkloadError::Backend(format!(
                     "adopted cgroup stop failed: {error}"
                 )));
             }
             let after_sample = adopted.cgroup.sample_memory().ok();
             if let (Some(before), Some(after)) = (before_sample, after_sample) {
-                self.reclamation_samples.insert(id.clone(), (before, after));
+                let samples = (before, after);
+                if validate_reclamation_samples(&samples.0, &samples.1).is_ok() {
+                    self.reclamation_samples.insert(
+                        id.clone(),
+                        PersistedReclamationSamples {
+                            fence_revision: stopped_revision,
+                            before: samples.0,
+                            after: samples.1,
+                        },
+                    );
+                }
             }
+            self.mark_stopped(id, stopped_revision)?;
             if let Err(error) = adopted.cgroup.remove_if_empty_in_place() {
-                self.adopted.insert(id.clone(), adopted);
-                self.mark_uncertain(id, revision)?;
                 return Err(error.into());
             }
-            self.mark_stopped(id, revision)?;
             return Ok(true);
         }
         let Some(mut active) = self.active.remove(id) else {
             return Ok(false);
         };
         if let Some(cgroup) = active.cgroup.take() {
+            let transition = JournalRecord {
+                workload_id: id.as_str().to_owned(),
+                revision: stopped_revision,
+                artifact_digest: self
+                    .records
+                    .get(id)
+                    .map(|record| record.artifact_digest.clone())
+                    .ok_or(WorkloadError::CorruptState)?,
+                state: JournalState::Stopping,
+                pid: Some(active.child.id()),
+                identity: self
+                    .records
+                    .get(id)
+                    .and_then(|record| record.identity.clone()),
+            };
+            let journal_transition_error = self.write_record(id, transition).err();
             let before_sample = cgroup.sample_memory().ok();
             let result = cgroup.kill_and_reap_timeout(&mut active.child, Duration::from_secs(5));
             match result {
                 Ok(_) => {
                     let after_sample = cgroup.sample_memory().ok();
                     if let (Some(before), Some(after)) = (before_sample, after_sample) {
-                        self.reclamation_samples.insert(id.clone(), (before, after));
+                        if validate_reclamation_samples(&before, &after).is_ok() {
+                            self.reclamation_samples.insert(
+                                id.clone(),
+                                PersistedReclamationSamples {
+                                    fence_revision: stopped_revision,
+                                    before,
+                                    after,
+                                },
+                            );
+                        }
                     }
+                    self.mark_stopped(id, stopped_revision)?;
                     cgroup.remove_if_empty()?;
-                    self.mark_stopped(id, active.revision)?;
+                    if let Some(error) = journal_transition_error {
+                        return Err(error);
+                    }
                     return Ok(true);
                 }
                 Err(error) => {
@@ -1631,7 +1713,7 @@ impl WorkloadBackend for NativeProcessBackend {
                             _ => Err(WorkloadError::Lost),
                         };
                     }
-                    if !self.stop_owned_child(&desired.id)? {
+                    if !self.stop_owned_child(&desired.id, desired.revision)? {
                         return Err(WorkloadError::Lost);
                     }
                 }
@@ -1679,7 +1761,7 @@ impl WorkloadBackend for NativeProcessBackend {
                             "process exited; restart requires a new desired revision".into(),
                         ));
                     }
-                    if !self.stop_owned_child(&desired.id)? {
+                    if !self.stop_owned_child(&desired.id, desired.revision)? {
                         return Err(WorkloadError::Lost);
                     }
                 }
@@ -1697,7 +1779,7 @@ impl WorkloadBackend for NativeProcessBackend {
             }
             DesiredPhase::Stopped => {
                 if self.active.contains_key(&desired.id) || self.adopted.contains_key(&desired.id) {
-                    if !self.stop_owned_child(&desired.id)? {
+                    if !self.stop_owned_child(&desired.id, desired.revision)? {
                         return Err(WorkloadError::Lost);
                     }
                 } else if self.records.get(&desired.id).is_some_and(|record| {
@@ -2239,6 +2321,20 @@ fn validate_record(record: &JournalRecord) -> Result<(), WorkloadError> {
     Ok(())
 }
 
+fn validate_reclamation_samples(
+    before: &crate::cgroup_v2::MemorySample,
+    after: &crate::cgroup_v2::MemorySample,
+) -> Result<(), WorkloadError> {
+    validate_boot_id(&before.boot_id)?;
+    if !before.populated || before.cgroup_dev == 0 || before.cgroup_ino == 0 {
+        return Err(WorkloadError::CorruptState);
+    }
+    match before.compare_drained(after) {
+        Ok(crate::cgroup_v2::ReclamationMeasurement::Reduced { .. }) => Ok(()),
+        _ => Err(WorkloadError::CorruptState),
+    }
+}
+
 fn validate_boot_id(value: &str) -> Result<(), WorkloadError> {
     if value.len() != 36
         || !value.bytes().enumerate().all(|(index, byte)| {
@@ -2370,6 +2466,66 @@ mod tests {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o555)).unwrap();
         let digest = digest_file(&executable).unwrap();
         (dir.join("journal.json"), executable, digest)
+    }
+
+    #[test]
+    fn reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit() {
+        let (journal, executable, digest) = fixture();
+        let id = WorkloadId::parse("lease-19").unwrap();
+        let boot_id = current_boot_id().unwrap();
+        let before = crate::cgroup_v2::MemorySample {
+            cgroup_dev: 7,
+            cgroup_ino: 21,
+            boot_id: boot_id.clone(),
+            boottime_ns: 100,
+            current_bytes: 4096,
+            populated: true,
+        };
+        let after = crate::cgroup_v2::MemorySample {
+            boottime_ns: 200,
+            current_bytes: 2048,
+            populated: false,
+            ..before.clone()
+        };
+        let mut backend =
+            NativeProcessBackend::open(&journal, registry(executable.clone(), digest.clone()))
+                .unwrap();
+        backend.reclamation_samples.insert(
+            id.clone(),
+            PersistedReclamationSamples {
+                fence_revision: 19,
+                before: before.clone(),
+                after: after.clone(),
+            },
+        );
+        backend
+            .write_record(
+                &id,
+                JournalRecord {
+                    workload_id: id.as_str().to_owned(),
+                    revision: 19,
+                    artifact_digest: digest.clone(),
+                    state: JournalState::Stopped,
+                    pid: None,
+                    identity: None,
+                },
+            )
+            .unwrap();
+        drop(backend);
+
+        let mut reopened =
+            NativeProcessBackend::open(&journal, registry(executable.clone(), digest.clone()))
+                .unwrap();
+        assert_eq!(reopened.reclamation_samples(&id, 19), Some((before, after)));
+        assert!(reopened.reclamation_samples(&id, 18).is_none());
+        reopened.clear_reclamation_samples(&id).unwrap();
+        drop(reopened);
+
+        let reopened =
+            NativeProcessBackend::open(journal.clone(), registry(executable, digest)).unwrap();
+        assert!(reopened.reclamation_samples(&id, 19).is_none());
+        drop(reopened);
+        fs::remove_dir_all(journal.parent().unwrap()).unwrap();
     }
 
     fn fake_cgroup_manager(root: &Path) -> CgroupManager {
@@ -3808,6 +3964,7 @@ exec /bin/sleep "$@" 2>> "$log"
                 let bytes = serde_json::to_vec(&PersistedJournal {
                     format: JOURNAL_FORMAT,
                     records: vec![record],
+                    reclamation_samples: BTreeMap::new(),
                 })
                 .unwrap();
                 persist_journal(&journal, &bytes)

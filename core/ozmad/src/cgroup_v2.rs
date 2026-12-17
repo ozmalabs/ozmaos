@@ -480,7 +480,8 @@ pub struct WorkloadCgroup {
 /// A host observation of one workload cgroup's retained memory. A lower
 /// post-drain value is only a measured reduction in this cgroup's charge; it
 /// is not a proof that every shared allocation has been freed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemorySample {
     pub cgroup_dev: u64,
     pub cgroup_ino: u64,
