@@ -7387,8 +7387,9 @@ reclamation, and real backend protected-service recovery remain open.
 
 ### GE12 reboot-domain and admission replay follow-up (2026-12-17)
 
-The local worktree based on `8d05f90388832c26e36315f3eafea1c56f364d00`
-adds a Linux boot ID to the durable ResourceLease graph epoch and uses
+The local changes based on `8d05f90388832c26e36315f3eafea1c56f364d00`,
+committed as `c5bba791603bd33d6cdf99ef62dcb81cdf5552f1`, add a Linux boot ID to
+the durable ResourceLease graph epoch and use
 `CLOCK_BOOTTIME` for runtime lease time. Reopening within one boot preserves
 active authority and fresh observations. A changed boot ID retains leases,
 reservations, fencing tokens, lease epochs and observation sequence
@@ -7396,10 +7397,14 @@ high-water marks, while clearing old capacity observations and making old-boot
 leases unable to authorize. No lease is silently released or auto-fenced.
 Signed observation freshness carries verified age at receipt separately from
 the new boot-relative receive time. The graph journal is now v3; pre-boot-epoch
-v2 snapshots fail closed as corrupt. The production runtime opener still needs
-call-site integration review before this can be claimed as full O1 recovery.
+v2 snapshots fail closed as corrupt. A call-site audit confirms
+`open_on_kernel_boot` is called only by its two durable tests. Production
+`main.rs::load_runtime_admission` opens `LocalAdmissionController` and does not
+open or consume the ResourceLease graph. This boot-aware graph is therefore
+not yet connected to the production O1 runtime and cannot be claimed as full
+O1 recovery.
 
-Evidence on this exact uncommitted worktree: the durable graph replay passed
+Evidence on the source tree committed as `c5bba79`: the durable graph replay passed
 12/12, signed resource-observation tests passed 3/3, all `ozmad` test targets
 compiled, and `scripts/preflight.sh` passed. After fixing one Clippy error
 (removing a redundant clone of the now-`Copy` runtime clock),
