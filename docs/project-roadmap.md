@@ -7852,3 +7852,33 @@ The final local integrated check on the recorded source worktree also passed
 `CI=true scripts/check.sh`: workspace tests, 26 SQLite tests, Clippy,
 release/musl builds and feature-gated helper builds. Helpers were build-only;
 no QEMU guest or hosted workflow was started.
+
+### GE12 durable reclamation receipt replay (2026-12-17)
+
+The durable resource graph now records one immutable
+`RetainedMemoryReclamationReceipt` per lease. Construction from cgroup samples
+requires the same cgroup device/inode and boot, ordered timestamps, a populated
+before sample, an empty after sample, and a positive measured byte reduction.
+The graph accepts it only for the exact released lease epoch and accepted OS
+fencing token, with the current boot epoch. Exact retry is idempotent; changed
+evidence, wrong epochs/tokens, and unreduced samples are rejected. Receipts
+survive graph reopen and later boot changes, while old capacity observations
+are still cleared. Recording a receipt does not alter held capacity or grant
+admission. Journal format is now v4 and older formats fail closed.
+
+`resource_graph_lease::durable_tests::measured_reclamation_receipt_is_fenced_lease_bound_and_durable`
+passed. It uses fixture samples and verifies measured delta validation,
+post-release fencing binding, exact retry after reopen, rejection of changed
+evidence, unchanged capacity, and historical receipt retention across a boot
+change. The full durable lease suite passed 13/13, `scripts/preflight.sh` passed,
+and `CI=true scripts/check.sh` passed workspace tests, 26 SQLite tests, Clippy,
+release/musl builds, and feature-gated helper builds. Helpers were build-only;
+no live pressure or QEMU boot was run.
+
+This creates durable host-local evidence but does not yet produce it from an
+actual backend stop path, bind a real supervisor drain acknowledgement to the
+cgroup object, or use the reported delta for admission. The cgroup charge does
+not prove that every shared allocation was freed. Protected-service behavior
+remains a model replay, and production O1 composition, SDK RL1 integration,
+and Ozagia B3 integration remain open. No live pressure, publication, merge,
+tag, or pin change.

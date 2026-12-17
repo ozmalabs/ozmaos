@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_LEASE_TTL_MS: u64 = 300_000;
 const MAX_RESOURCE_LEASES: usize = 4096;
-const JOURNAL_VERSION: u32 = 3;
+const JOURNAL_VERSION: u32 = 4;
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -62,6 +62,74 @@ pub struct ResourceLeaseRenewalRequest {
     pub expected_fencing_token: u64,
     pub expected_expires_at_ms: u64,
     pub ttl_ms: u64,
+}
+
+/// Host-local evidence that a fenced and drained workload's cgroup charge
+/// decreased. This is a measured cgroup delta, not proof that every shared
+/// page was freed and never an admission-capacity grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedMemoryReclamationReceipt {
+    pub lease_id: String,
+    pub lease_epoch: u64,
+    pub fencing_token: u64,
+    pub workload_id: String,
+    pub cgroup_dev: u64,
+    pub cgroup_ino: u64,
+    pub boot_epoch: String,
+    pub before_boottime_ns: u64,
+    pub before_bytes: u64,
+    pub before_populated: bool,
+    pub after_boottime_ns: u64,
+    pub after_bytes: u64,
+    pub after_populated: bool,
+    pub reclaimed_bytes: u64,
+}
+
+impl RetainedMemoryReclamationReceipt {
+    /// Bind two validated host samples to a lease and workload. This accepts
+    /// only an observed charge reduction for the same drained cgroup
+    /// incarnation and boot epoch.
+    pub fn from_cgroup_samples(
+        lease: &ResourceLease,
+        workload_id: impl Into<String>,
+        before: &crate::cgroup_v2::MemorySample,
+        after: &crate::cgroup_v2::MemorySample,
+    ) -> Result<Self, ResourceLeaseError> {
+        let workload_id = workload_id.into();
+        let crate::cgroup_v2::ReclamationMeasurement::Reduced { bytes } = before
+            .compare_drained(after)
+            .map_err(|_| ResourceLeaseError::InvalidReclamationReceipt)?
+        else {
+            return Err(ResourceLeaseError::InvalidReclamationReceipt);
+        };
+        if !before.populated
+            || before.cgroup_dev == 0
+            || before.cgroup_ino == 0
+            || !valid_id(&workload_id)
+        {
+            return Err(ResourceLeaseError::InvalidReclamationReceipt);
+        }
+        Ok(Self {
+            lease_id: lease.lease_id.clone(),
+            lease_epoch: lease.lease_epoch,
+            fencing_token: match &lease.phase {
+                LeasePhase::Released { fenced_at_token } => *fenced_at_token,
+                _ => return Err(ResourceLeaseError::InvalidReclamationReceipt),
+            },
+            workload_id,
+            cgroup_dev: before.cgroup_dev,
+            cgroup_ino: before.cgroup_ino,
+            boot_epoch: before.boot_id.clone(),
+            before_boottime_ns: before.boottime_ns,
+            before_bytes: before.current_bytes,
+            before_populated: before.populated,
+            after_boottime_ns: after.boottime_ns,
+            after_bytes: after.current_bytes,
+            after_populated: after.populated,
+            reclaimed_bytes: bytes,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +199,7 @@ pub enum ResourceLeaseError {
     LeaseCapacity,
     LeaseNotFound,
     RenewalConflict,
+    InvalidReclamationReceipt,
     FenceTokenExhausted,
 }
 
@@ -154,6 +223,8 @@ pub struct ResourceGraphLeaseModel {
     requests: BTreeMap<String, RequestReceipt>,
     #[serde(default)]
     last_renewals: BTreeMap<String, LastRenewal>,
+    #[serde(default)]
+    reclamation_receipts: BTreeMap<String, RetainedMemoryReclamationReceipt>,
     next_lease_id: u64,
     next_fencing_token: u64,
     max_leases: usize,
@@ -173,6 +244,7 @@ impl ResourceGraphLeaseModel {
             leases: BTreeMap::new(),
             requests: BTreeMap::new(),
             last_renewals: BTreeMap::new(),
+            reclamation_receipts: BTreeMap::new(),
             next_lease_id: 1,
             next_fencing_token: 1,
             max_leases,
@@ -550,6 +622,46 @@ impl ResourceGraphLeaseModel {
         self.leases.get(lease_id)
     }
 
+    pub fn reclamation_receipt(&self, lease_id: &str) -> Option<&RetainedMemoryReclamationReceipt> {
+        self.reclamation_receipts.get(lease_id)
+    }
+
+    /// Attach one exact post-drain cgroup measurement to a released lease.
+    /// Exact retries are idempotent; changed or stale evidence is rejected.
+    pub fn record_reclamation_receipt(
+        &mut self,
+        receipt: RetainedMemoryReclamationReceipt,
+    ) -> Result<(), ResourceLeaseError> {
+        let Some(lease) = self.leases.get(&receipt.lease_id) else {
+            return Err(ResourceLeaseError::InvalidReclamationReceipt);
+        };
+        let LeasePhase::Released { fenced_at_token } = &lease.phase else {
+            return Err(ResourceLeaseError::InvalidReclamationReceipt);
+        };
+        if self.reclamation_receipts.get(&receipt.lease_id) == Some(&receipt) {
+            return Ok(());
+        }
+        if self.reclamation_receipts.contains_key(&receipt.lease_id)
+            || receipt.lease_epoch != lease.lease_epoch
+            || receipt.fencing_token != *fenced_at_token
+            || !valid_id(&receipt.workload_id)
+            || receipt.cgroup_dev == 0
+            || receipt.cgroup_ino == 0
+            || self.boot_epoch.as_deref() != Some(receipt.boot_epoch.as_str())
+            || receipt.before_boottime_ns == 0
+            || receipt.after_boottime_ns <= receipt.before_boottime_ns
+            || !receipt.before_populated
+            || receipt.after_populated
+            || receipt.before_bytes <= receipt.after_bytes
+            || receipt.reclaimed_bytes != receipt.before_bytes - receipt.after_bytes
+        {
+            return Err(ResourceLeaseError::InvalidReclamationReceipt);
+        }
+        self.reclamation_receipts
+            .insert(receipt.lease_id.clone(), receipt);
+        Ok(())
+    }
+
     pub fn held_capacity(&self, node_id: &str) -> Option<ResourceVector> {
         let observation = self.nodes.get(node_id)?;
         Some(subtract_reservations(
@@ -778,6 +890,15 @@ impl DurableResourceGraphLeaseModel {
         self.commit(candidate, result)
     }
 
+    pub fn record_reclamation_receipt(
+        &mut self,
+        receipt: RetainedMemoryReclamationReceipt,
+    ) -> Result<(), ResourceGraphJournalError> {
+        let mut candidate = self.model.clone();
+        let result = candidate.record_reclamation_receipt(receipt);
+        self.commit(candidate, result)
+    }
+
     fn grant_for_node(
         &mut self,
         request: ResourceLeaseRequest,
@@ -838,6 +959,12 @@ impl DurableResourceGraphLeaseModel {
     pub fn lease(&self, lease_id: &str) -> Option<&ResourceLease> {
         (!self.poisoned)
             .then(|| self.model.lease(lease_id))
+            .flatten()
+    }
+
+    pub fn reclamation_receipt(&self, lease_id: &str) -> Option<&RetainedMemoryReclamationReceipt> {
+        (!self.poisoned)
+            .then(|| self.model.reclamation_receipt(lease_id))
             .flatten()
     }
 
@@ -997,6 +1124,11 @@ fn validate_graph_model(model: &ResourceGraphLeaseModel) -> Result<(), ResourceG
         || model.leases.len() != model.requests.len()
         || model.nodes.len() > MAX_RESOURCE_LEASES
         || model.observation_sequences.len() > MAX_RESOURCE_LEASES
+        || model.reclamation_receipts.len() > model.leases.len()
+        || model
+            .reclamation_receipts
+            .keys()
+            .any(|lease_id| !model.leases.contains_key(lease_id))
         || model
             .boot_epoch
             .as_deref()
@@ -1110,6 +1242,33 @@ fn validate_graph_model(model: &ResourceGraphLeaseModel) -> Result<(), ResourceG
             }
         },
     ) {
+        return Err(ResourceGraphJournalError::Corrupt);
+    }
+    if model
+        .reclamation_receipts
+        .iter()
+        .any(|(lease_id, receipt)| {
+            let Some(lease) = model.leases.get(lease_id) else {
+                return true;
+            };
+            let LeasePhase::Released { fenced_at_token } = &lease.phase else {
+                return true;
+            };
+            receipt.lease_id != *lease_id
+                || receipt.lease_epoch != lease.lease_epoch
+                || receipt.fencing_token != *fenced_at_token
+                || !valid_id(&receipt.workload_id)
+                || receipt.cgroup_dev == 0
+                || receipt.cgroup_ino == 0
+                || !valid_boot_epoch(&receipt.boot_epoch)
+                || receipt.before_boottime_ns == 0
+                || receipt.after_boottime_ns <= receipt.before_boottime_ns
+                || !receipt.before_populated
+                || receipt.after_populated
+                || receipt.before_bytes <= receipt.after_bytes
+                || receipt.reclaimed_bytes != receipt.before_bytes - receipt.after_bytes
+        })
+    {
         return Err(ResourceGraphJournalError::Corrupt);
     }
     if model.next_lease_id <= max_lease_sequence || model.next_fencing_token <= max_token {
@@ -1832,6 +1991,99 @@ mod durable_tests {
             Some(capacity(1000, 1024, 10))
         );
 
+        drop(graph);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn measured_reclamation_receipt_is_fenced_lease_bound_and_durable() {
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        let boot = "11111111-2222-4333-8444-555555555555";
+        let mut graph = open_at_boot(&path, owner_uid, 8, boot, 10).unwrap();
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-a".into(),
+                budget: capacity(1000, 1024, 10),
+                observed_at_ms: 10,
+                age_ms_at_receipt: None,
+            })
+            .unwrap();
+        let lease = graph
+            .grant(request("measured-reclaim", capacity(400, 512, 4)), 10, 100)
+            .unwrap();
+        let fence = graph.begin_fence(&lease.lease_id, 110).unwrap();
+        assert!(graph
+            .confirm_fence(
+                &fence,
+                &FenceAcknowledgement {
+                    node_id: "node-a".into(),
+                    accepted_token: fence.required_token,
+                    outstanding_effects_drained: true,
+                },
+            )
+            .unwrap());
+        let released = graph.lease(&lease.lease_id).unwrap().clone();
+        let before = crate::cgroup_v2::MemorySample {
+            cgroup_dev: 7,
+            cgroup_ino: 91,
+            boot_id: boot.into(),
+            boottime_ns: 100,
+            current_bytes: 4096,
+            populated: true,
+        };
+        let after = crate::cgroup_v2::MemorySample {
+            current_bytes: 2048,
+            populated: false,
+            boottime_ns: 200,
+            ..before.clone()
+        };
+        let receipt = RetainedMemoryReclamationReceipt::from_cgroup_samples(
+            &released,
+            "workload-a",
+            &before,
+            &after,
+        )
+        .unwrap();
+        let mut invalid = receipt.clone();
+        invalid.after_bytes = 4096;
+        invalid.reclaimed_bytes = 0;
+        assert!(matches!(
+            graph.record_reclamation_receipt(invalid),
+            Err(ResourceGraphJournalError::Model(
+                ResourceLeaseError::InvalidReclamationReceipt
+            ))
+        ));
+        graph.record_reclamation_receipt(receipt.clone()).unwrap();
+        assert_eq!(graph.reclamation_receipt(&lease.lease_id), Some(&receipt));
+        let capacity_after_release = graph.held_capacity("node-a");
+        drop(graph);
+
+        let mut graph = open_at_boot(&path, owner_uid, 8, boot, 111).unwrap();
+        assert_eq!(graph.reclamation_receipt(&lease.lease_id), Some(&receipt));
+        graph.record_reclamation_receipt(receipt.clone()).unwrap();
+        assert_eq!(graph.held_capacity("node-a"), capacity_after_release);
+        let mut changed = receipt.clone();
+        changed.reclaimed_bytes += 1;
+        assert!(matches!(
+            graph.record_reclamation_receipt(changed),
+            Err(ResourceGraphJournalError::Model(
+                ResourceLeaseError::InvalidReclamationReceipt
+            ))
+        ));
+        drop(graph);
+
+        let graph = open_at_boot(
+            &path,
+            owner_uid,
+            8,
+            "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            5,
+        )
+        .unwrap();
+        assert!(graph.held_capacity("node-a").is_none());
+        assert_eq!(graph.reclamation_receipt(&lease.lease_id), Some(&receipt));
         drop(graph);
         fs::remove_dir_all(directory).unwrap();
     }
