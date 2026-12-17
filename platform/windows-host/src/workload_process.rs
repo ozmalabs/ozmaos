@@ -15187,6 +15187,135 @@ mod tests {
     }
 
     #[test]
+    fn reopened_active_workload_cap_counts_lost_running_records_after_policy_reduction() {
+        let database = TestDatabase::new();
+        let session = test_session(
+            "owner-reduced-cap",
+            "app-reduced-cap",
+            "session-reduced-cap",
+        );
+        let first_registry = NativeProcessLaunchRegistry::default().with_max_active_workloads(4);
+        let first = WindowsWorkloadProcessManager::open_sqlite(&database.path, first_registry)
+            .expect("open workload journal under original policy");
+        let job_name = new_workload_job_name().expect("allocate a valid fixture job name");
+        let job_name_wide = job_name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let retained_empty_job = unsafe { CreateJobObjectW(null(), job_name_wide.as_ptr()) };
+        assert!(
+            !retained_empty_job.is_null(),
+            "create retained empty job: {:?}",
+            last_error()
+        );
+        {
+            let journal = first.journal.as_ref().unwrap().lock().unwrap();
+            journal
+                .execute(
+                    "UPDATE workload_meta SET store_revision=1 WHERE singleton=1",
+                    [],
+                )
+                .unwrap();
+            journal
+                .execute(
+                    "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id,job_name) \
+                     VALUES('pre-policy-running','owner-reduced-cap','app-reduced-cap','session-reduced-cap',1,'native_process',?1,'running','active',NULL,NULL,?2)",
+                    params!["a".repeat(64), job_name],
+                )
+                .unwrap();
+        }
+        drop(first);
+
+        // A service restart may lower the host-owned limit. Recovery opens the
+        // retained empty job, persists the workload as Lost, and clears its
+        // job name, but its desired Running state still retains the slot.
+        let reduced_registry = NativeProcessLaunchRegistry::default().with_max_active_workloads(1);
+        let mut reopened =
+            WindowsWorkloadProcessManager::open_sqlite(&database.path, reduced_registry)
+                .expect("reopen workload journal under reduced policy");
+        let recovered = reopened
+            .get(&session, "pre-policy-running")
+            .expect("recover prior desired-running record");
+        assert_eq!(recovered.desired.phase, WorkloadDesiredPhase::Running);
+        assert_eq!(recovered.observed.phase, WorkloadObservedPhase::Lost);
+        let (persisted_observation, persisted_job_name): (String, Option<String>) = reopened
+            .journal
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT observation,job_name FROM workload_records WHERE workload_id='pre-policy-running'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(persisted_observation, "lost");
+        assert_eq!(persisted_job_name, None);
+
+        let candidate = WorkloadSubmitRequest {
+            workload_id: "post-policy-candidate".to_owned(),
+            expected_store_revision: 1,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: "b".repeat(64),
+        };
+        assert_eq!(
+            reopened.submit(&session, "post-policy-request", &candidate),
+            Err(BrokerFault::ResourceExhausted),
+            "a desired-running Lost record must retain its slot after policy reduction"
+        );
+        {
+            let state = reopened.state.lock().unwrap();
+            assert_eq!(state.store_revision, 1);
+            assert_eq!(state.records.len(), 1);
+            assert!(state.records.contains_key("pre-policy-running"));
+            assert!(!state.records.contains_key("post-policy-candidate"));
+            assert!(state.replay.is_empty());
+            assert!(state.reservations.is_empty());
+        }
+        assert_eq!(reopened.launch_count_for_test(), 0);
+
+        let stopped = reopened
+            .stop(
+                &session,
+                "release-reduced-cap-slot",
+                &WorkloadStopRequest {
+                    workload_id: "pre-policy-running".to_owned(),
+                    expected_workload_revision: 1,
+                },
+            )
+            .expect("authorized Stop releases the retained slot");
+        assert_eq!(stopped.store_revision, 2);
+        assert_eq!(stopped.workload_revision, 2);
+        assert_eq!(
+            reopened
+                .get(&session, "pre-policy-running")
+                .unwrap()
+                .desired
+                .phase,
+            WorkloadDesiredPhase::Stopped
+        );
+
+        let replacement = WorkloadSubmitRequest {
+            workload_id: "after-policy-stop".to_owned(),
+            expected_store_revision: 2,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: "c".repeat(64),
+        };
+        let replacement_key = ReplayKey {
+            binding: Binding::try_from(&session).unwrap(),
+            request_id: "after-policy-stop-request".to_owned(),
+        };
+        assert!(matches!(
+            reopened.reserve_submit(
+                Binding::try_from(&session).unwrap(),
+                replacement_key,
+                request_hash("submit", &replacement).unwrap(),
+                &replacement,
+            ),
+            Ok(ReservationDecision::Acquired(_))
+        ));
+        unsafe { CloseHandle(retained_empty_job) };
+    }
+
+    #[test]
     fn stopped_workload_id_cannot_be_resubmitted() {
         let session = test_session("owner-stopped-id", "app-stopped-id", "session-stopped-id");
         let binding = Binding::try_from(&session).unwrap();
