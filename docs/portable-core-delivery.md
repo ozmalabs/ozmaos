@@ -2448,3 +2448,13 @@ and validator Python compilation. One existing Wine launch lifecycle selector
 failed during process setup with `Unavailable`; Wine launch execution is not
 claimed. Native SCM hosted proof of the new cap fixture remains pending. Keep
 2C `in_progress` and qualification `none`.
+
+The cap regression now also reopens a durable journal with a reduced host
+policy. It persists a desired-Running workload with a named empty Job Object,
+then verifies startup recovery durably changes the observation to Lost and
+clears the job name while preserving the desired-Running slot. A new Submit is
+denied with `ResourceExhausted` and no state, receipt, or launch effect; an
+authorized Stop releases the slot and allows a replacement reservation. The
+focused Windows GNU test passed under Wine. This closes only the local policy
+revalidation case; native SCM confirmation and the broader 2C matrix remain
+open.
