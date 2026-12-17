@@ -9052,5 +9052,14 @@ Windows dependencies and manifests are unchanged through the current
 candidate. This transfers the Windows-scope evidence, not whole-tree hosted
 green status. Broader 2C remains open for the other editions and providers,
 concurrency/retention, physical power-loss and qualification gates.
+The hosted suite also exercised concrete 2C.4/2C.5 cases: eight-worker Named
+Pipe saturation and shutdown drain, queued-client admission after release,
+exact concurrent Submit replay, concurrent durable Stop receipt reservation,
+active-workload caps across pending and reopened Lost records, and workload
+limit validation. Log tests covered persistent rate quotas/drop counters,
+replay without consuming rate, and retention-gap reporting; the signed SCM run
+recorded 324 accepted and 376 dropped bytes at a 1,024-byte quota. These cases
+passed in the same native suite and SCM report; broader concurrency and
+retention bounds remain open.
 Production O1 trust/composition, provider grants, restart readmission and
 joined P2 remain open. No hosted run, publication, merge, tag or pin change.
