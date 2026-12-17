@@ -8306,6 +8306,31 @@ composition, provider-grant enforcement, same-owner restart adoption and
 joined controller P2. No hosted run, push, publication, merge, tag or pin
 change.
 
+### Current-candidate joined P2 QEMU replay (2026-12-18)
+
+At local source HEAD `dc23bbcb8c5c2e6c9b7bc9f64a9b5c32fd556388` (O1 queue
+implementation commit `8d6db6906921c3b850016145a60dff8dfb308103`),
+`scripts/qemu-cgroup-v2-smoke.sh --p2` passed with the provisional kernel
+`/tmp/ozmaos-current-84ed-vmlinuz`. The report
+`/tmp/ozmaos-current-dc23bbc-p2/boot-report.json` has SHA-256
+`64c921a09e1196e34963a4a309da7c605577124db9dba18e57146c89a8b52ae2`; the
+guest log SHA-256 is
+`937690afb76d4a07cd3c330ca9b5d00e9f1a54c9b12c44f6c9832da611091d69`, the
+compressed initramfs SHA-256 is
+`5ea496b494969dc0d8235fdc63cc680ea5ca068511ac10fb0c17159b9dc9aa19`, and
+the kernel SHA-256 is
+`83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd`.
+Strict report validation passed; QEMU was 8.2.2; classification is
+development-only and qualification is none.
+
+Coverage includes one live owner and one start effect, authenticated readiness
+with interrupted-reply retry, exact outer-receipt replay after journal reopen,
+signed revoke with fence/drain, late-readiness denial, and cgroup cleanup. The
+report still says `readmit_after_restart=unsupported`,
+`production_endpoint=false`, synthetic peer/grant policy, and A4 grant
+enforcement unwired. This does not close joined controller P2. No live memory
+pressure was triggered; no hosted run or approval/pin change occurred.
+
 ### O1 restart-adoption primitive revalidation (2026-12-18)
 
 On local HEAD `1dcecdc6de48c4f2a4c73389bb1be59e5cd9245a`,
@@ -8883,3 +8908,27 @@ feed/key provenance, provider-grant enforcement, production owner/lifecycle
 restart adoption and joined P2. Main still uses `NoLifecycleEffects` and
 `mesh_workloads: None`. No hosted run, push, publication, merge, tag or pin
 change.
+
+### Cross-repo O1 development endpoint replay (2026-12-18)
+
+Ran the existing controller worktree at
+`/applications/data/projects/ozma-wt/controller-native-p2-endpoint`, branch
+`codex/controller-native-p2-endpoint`, HEAD
+`18e8139c76eb7c60826092141eeb2989a4237f11`, against the OzmaOS
+`o1-p2-dev-endpoint` built with `--features qemu-smoke` from O1 implementation
+commit `8d6db6906921c3b850016145a60dff8dfb308103` (binary SHA-256
+`150bff17f4f70cc410c62dd25050c730c6e67405ae1e58ba7f8e70b9b97a1da3`).
+The focused command
+`OZMA_O1_DEV_ENDPOINT_BIN=... cargo test -p ozma-capability-workload --test ozmad_o1_dev_endpoint -- --ignored --nocapture`
+passed 2/2: committed Prepare replay after adapter reopen, and the native worker
+readiness/revoke/stop path. The endpoint audit reported one committed start
+effect, one dropped reply, one replay, one launch delivery, and at most one
+live owner; the native worker reached authenticated development readiness and
+was fenced/stopped.
+
+This is joined development evidence only. The first case spawns no worker and
+has no readiness. The native case uses synthetic membership/controller/provider
+authority, has no A4 provider-effect grant, does not verify a production
+artifact, uses uncontained best-effort native process-group stop, and leaves
+same-owner restart adoption fail-closed. Those gates remain open. No SDK lease
+work was duplicated and no cross-repo branch was changed.
