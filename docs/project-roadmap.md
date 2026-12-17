@@ -8162,3 +8162,34 @@ remain open. No hosted run, publication, merge, tag or pin change.
 `broker_listener::tests::forwarded_grant_issue_retry_after_lost_reply_reuses_owner_token` passed 1/1. It drops the first framed reply, retries the exact issue request on a new socket, and receives the same token from the same serialized owner. The test issuer keeps an in-memory idempotency record; durable exact-retry behavior is separately covered by O1 registry reopen tests. On this source tree, preflight and the full local check passed: 823 library tests, 77 binary tests, 26 SQLite tests, Clippy, release/musl builds and build-only helpers.
 
 The socket’s production-membership success path and journal-backed lost-reply round trip remain unverified. O1 trust provisioning, provider-effect gate, lifecycle/backend composition and joined P2 remain open. No hosted workflow or publication action occurred.
+
+### GE12/O1 isolated replay and integrated local revalidation (2026-12-18)
+
+On local `main` source HEAD `31de3dee477191955cc69bbba3a7effe8e9c87bf`
+with O1 secret-memory patch SHA-256
+`fa2c3c5594cad300befb94560557b61ea927b2277a7e477726318a95b7f8b316`,
+focused replay passed: O1 grant-issue protocol 4/4, resource-graph durable
+lease tests 13/13, local lease coordinator 5/5, and retained-memory sample
+restart recovery 1/1. The GE12 coverage exercises durable lease renewal and
+fencing across restart, reservation release separately from measured
+reclamation, retained-memory receipt recovery, denial before lease creation
+under the modeled burst, and protected-service authorization after reopen.
+No live pressure was triggered.
+
+`scripts/preflight.sh` and `CI=true scripts/check.sh` both passed on this
+source tree. The integrated check covered the workspace suites, 26 SQLite
+tests, Clippy, release and musl builds, and
+feature-gated guest helper builds; helpers were build-only. The O1 patch uses
+the zeroizing framed-response writer for bearer-token JSON and removes `Clone`
+from the token-bearing response type. It does not change O1 authorization or
+enable lifecycle effects.
+
+Graphic Equalisation: recipient outcome is protected-service availability in
+isolated replay; contribution is durable lease renewal, OS fencing and
+restart-recoverable retained-memory accounting; alternative cost is one 4 GiB
+request delayed until a competing claim is fenced and drained, plus replay and
+recovery overhead. The replay does not establish physical reclamation or real
+protected-service backend recovery. O1 production trust and lifecycle
+composition, provider-grant effect checks, SDK RL1 integration and Ozagia B3
+integration remain open. Local `main` remains 42 commits ahead of `origin/main`;
+no hosted workflow, merge, push, publication, tag or pin change occurred.

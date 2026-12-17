@@ -204,7 +204,7 @@ pub fn serve_one_forwarded_with_timeout(
             "invalid O1 grant issue response",
         )
     })?;
-    broker::write_json_frame_until(
+    broker::write_sensitive_json_frame_until(
         stream,
         &response,
         deadline,

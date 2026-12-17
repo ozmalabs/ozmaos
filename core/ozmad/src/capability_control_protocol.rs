@@ -293,7 +293,7 @@ impl O1ControlGrantIssueRequest {
 
 /// Successful issue replies contain the O1 bearer credential. Its debug form
 /// is redacted and its allocation is cleared when the response is dropped.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct O1ControlGrantIssueResponse {
     pub schema_version: u16,
