@@ -8210,3 +8210,9 @@ No hosted job was active when checked. Remote `main` remains
 `0090e2753f8263328bec5d56d12c07ec67ab8c3c`; dispatching the workflow against
 that ref would not validate this unpushed candidate. No current-head hosted run
 was started. No push, publication, merge, tag or pin change.
+
+### Current candidate QEMU app-catalog fixture replay (2026-12-18)
+
+The current O1/runtime source candidate (code HEAD `58c522e59a4b78c2f41a1f3a6b6647fed8e54c2b`; current local `main` is `319cbbd714bff609908c7e8cbbdfc58b0203b0de` with documentation-only follow-up) passed `scripts/qemu-runtime-app-catalog-smoke.sh` under QEMU 8.2.2. It booted provisional Linux 6.8.0-155 and BusyBox inputs, confirmed the signed catalog app launch, and observed the expected timeout after 25 seconds. The guest correctly reported no provisioning seed and O1 authority disabled; the O1 socket remained fail-closed. Independent checks verified report classification `development-only`, qualification `none`, expected exit 124, guest-log and initramfs digests, and required launch/readiness markers.
+
+Report `/tmp/ozmaos-qemu-current-319cbbd/runtime-app-catalog-report.json` SHA-256 `d896d20e77f83d4e34770f749ef2063ae3a6d979ddae6a57749904bbe6c4db54`; guest log SHA-256 `be046e9bee79824d604da05fbdd8d0e422205643732953733b9d126c085826ee`; compressed initramfs SHA-256 `f7fa5e3e7e41c929d3b5d445e23cd1a3cac66c8aad47e00163bbb915df24920b`. This exercises the fixed admission/autostart fixture on the current runtime binary, not production O1 authority, kernel qualification, or production isolation. The smoke did not trigger memory pressure. No hosted workflow was active; no hosted run, push, publication, merge, tag or pin change.
