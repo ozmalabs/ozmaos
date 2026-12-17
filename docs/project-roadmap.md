@@ -7310,3 +7310,11 @@ symlink, and hard-link rejection.
 contract/reference validators, nine threat-contract selectors, nine mesh
 contract selectors, and whitespace checks. No full `scripts/check.sh` or QEMU
 boot was run for this focused fix.
+
+The first hosted push, run `49944960588` on `f9256e2`, passed focused tests and
+other completed jobs but Core local conformance stopped in workspace Clippy on
+a redundant closure in `broker_runtime.rs`, outside the expired-retry change.
+The closure now uses the function directly and
+`cargo clippy -j1 -p ozmad --lib -- -D warnings` passes locally. The hosted run
+is still active for its other jobs; a fresh run for this lint correction is
+pending.

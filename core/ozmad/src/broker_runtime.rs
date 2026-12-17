@@ -2124,7 +2124,7 @@ impl<'a> RuntimeWorkloadOwner<'a> {
         }
         let released = self
             .runtime
-            .with_admission_controller(|admission| release_all_app_host_holds(admission));
+            .with_admission_controller(release_all_app_host_holds);
         match released {
             Some(result) => result.map_err(admission_io_error),
             None => Ok(()),
