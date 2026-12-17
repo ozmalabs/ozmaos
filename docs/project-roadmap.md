@@ -8265,3 +8265,43 @@ fixture level: no physical reclamation or real protected-service recovery is
 established. Production O1 composition, SDK RL1 integration and Ozagia B3
 integration remain open. No hosted run or live pressure; existing approval
 gates, pins and publication restrictions remain unchanged.
+
+### Integrated local CI candidate and gate review (2026-12-18)
+
+Current local `main` HEAD `89fc6c25520d1fcf611951d919bdc10fbdfe3e44`
+passed `scripts/preflight.sh` and `CI=true scripts/check.sh`, including the
+workspace test suites, 26 SQLite tests, Clippy, release and musl builds, and
+feature-gated guest helper builds (build-only). On the same tree, the Windows
+GNU capacity regressions passed under Wine:
+`active_workload_cap_counts_pending_starts_and_pending_stops` 1/1 and
+`reopened_active_workload_cap_counts_lost_running_records_after_policy_reduction`
+1/1. Wine emitted missing-32-bit-runtime/display warnings; both selected tests
+executed and passed. An earlier invocation with an overly strict `--exact`
+filter ran zero tests and was discarded; this is an invocation issue, not a
+code or runner failure.
+
+The current-tree P2 QEMU replay passed under QEMU 8.2.2 with provisional Linux
+6.8.0-155. Report `/tmp/ozmaos-p2-current-89fc6c2/boot-report.json` SHA-256
+`95821a2b81a6a59d966ed7375d8dfdf5eb10151d1b7856537ffa36ec2e8937dd`; guest log
+SHA-256 `ecc6dee2882b245327614738508712837ba2d580a677f2413dd8e80c99a4cb35`;
+compressed initramfs SHA-256
+`23d882eb09e620ea2d207a49e217977f47040c1696540299d73efba4bd953ecf`. The
+strict report validator passed. Evidence includes one owner/effect,
+authenticated readiness and exact retry, revoke/fence/drain, late-readiness
+denial and cgroup cleanup. It explicitly records restart readmission as
+unsupported, `production_endpoint=false`, synthetic peer/grant policy and A4
+grant unwired; classification is development-only, qualification `none`. No
+live pressure was triggered.
+
+GitHub reports no active workflow. Latest green hosted O1 run 49975609313 is
+on `bb94e76d5c9741b9c657db1d1e4a5ef651064f12`, and 2C run 49968692472 is on
+`8ef3f9f62d9ecfea5deeab449cf44978468f1f1d`; neither SHA is an ancestor of this
+local candidate. Historical shared-ledger/path and QEMU fixture failures were
+code/ledger/fixture issues fixed in later commits; Ubuntu package HTTP 403 and
+canceled macOS attempts were runner/setup issues recovered by reruns. Current
+local candidate is green, not hosted-green. Full 2C remains open for broader
+Windows editions, provider parity, concurrency/retention, physical power-loss
+durability and qualification. O1 remains open for production trust and owner
+composition, provider-grant enforcement, same-owner restart adoption and
+joined controller P2. No hosted run, push, publication, merge, tag or pin
+change.
