@@ -7251,3 +7251,51 @@ as completed recovery only after acquiring the same launcher singleton lock and
 cleaning stale app cgroups; lock contention or uncertain cleanup leaves
 recovery incomplete, preserves holds, and disables app sessions. No resource
 graph capacity is inferred from parent ceilings, and no O1 effect is enabled.
+
+### O1 shared admission and ResourceLease linkage candidate (2026-12-17)
+
+Added `o1_capacity_link::O1CapacityLinkJournal` as a durable saga over the
+existing `LocalAdmissionController` and `LocalLeaseCoordinator`. Its API takes
+the controller by mutable reference, and `RuntimeWorkloadOwner::reserve_o1_capacity`
+routes candidate reservation through the controller already held by its
+`RuntimeHandler`; it does not open a second admission writer. A checksummed,
+single-writer journal stores the exact `ResourceLeaseRequest`, matching local
+admission request, reservation ID, graph lease ID, and phases from intent
+through graph fence and release. Local and graph TTL durations must match;
+graph issuance time is derived from the admitted local reservation expiry, and
+retries verify exact expiry, request binding, active phase, and current
+admission time. GraphFenced records retain the exact fence command and drained
+acknowledgement so release can resume after reopening without an in-memory
+receipt. Tests reopen admission, graph, and link journals at graph-grant,
+pre-link fence, post-graph-confirmation, GraphFenced, and admission-release
+cuts using one same-boot clock source; the post-confirmation cut repeats the
+idempotent fence acknowledgement after reopen. This does not prove process or
+power-loss behavior. A Supervisor restart creates a
+new `RuntimeMonotonicClock` epoch; graph clock regression or RecoveryHold must
+block retry until an explicit clock/reconciliation owner exists. Retries
+recover an admission receipt or idempotent graph grant by the same request ID.
+The journal exposes unresolved request material, but main does not run
+automatic startup reconciliation; an orphaned hold can remain until an
+explicit recovery caller processes it. Release requires the exact fence
+command, a drained newer-token acknowledgement, and caller-supplied proof that
+the workload cgroup is absent. Failures before fence plus cleanup proof retain
+the committed local hold; a crash after local release can retry idempotently
+from GraphFenced.
+
+This is reservation-composition plumbing only. The live forwarded O1 request
+handler still uses `NoLifecycleEffects`; no production endpoint calls this
+candidate seam. The graph is not installed in main, current signed capacity
+observations and clock-domain alignment remain unresolved, and local app/system
+cgroup occupants are not represented in the graph. The helper rejects expired
+or non-active graph links and preserves local holds for explicit recovery; it
+does not make wall-clock signed observations comparable to the runtime's
+monotonic clock. Therefore this does not
+establish full-host capacity, production freshness, trusted authorization,
+backend launch or cleanup proof, or joined P2. O1 lifecycle effects remain
+deny-by-default. Focused `o1_capacity_link` selectors pass 14/14, including
+idempotent reservation, malformed graph request rejection before admission,
+failure after admission persistence, all-three-journal reopen at grant,
+pre-link fence, post-graph-confirmation acknowledgement replay, GraphFenced and
+admission-release cuts, expired-lease rejection, TTL
+equality/invalidity, cleanup/fence gating, corrupt journal, competing writer,
+symlink, and hard-link rejection.

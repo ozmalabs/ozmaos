@@ -911,7 +911,10 @@ fn subtract_reservations<'a>(
     }
 }
 
-fn validate_request(
+/// Validate a resource lease request without mutating graph state. This lets
+/// composed admission owners reject malformed input before committing a local
+/// capacity hold.
+pub fn validate_resource_lease_request(
     request: &ResourceLeaseRequest,
     max_observation_age_ms: u64,
 ) -> Result<(), ResourceLeaseError> {
@@ -934,6 +937,13 @@ fn validate_request(
         return Err(ResourceLeaseError::InvalidRequest);
     }
     Ok(())
+}
+
+fn validate_request(
+    request: &ResourceLeaseRequest,
+    max_observation_age_ms: u64,
+) -> Result<(), ResourceLeaseError> {
+    validate_resource_lease_request(request, max_observation_age_ms)
 }
 
 fn valid_vector(vector: ResourceVector) -> bool {

@@ -3604,6 +3604,28 @@
         "Checks passed: `cargo check -j1 -p ozmad --bin ozmad`; `cargo check -j1 -p ozmad --features qemu-smoke --tests`; `cargo fmt --check`; focused tests `broker_runtime::tests::catalog_recovery_releases_old_holds_only_after_proving_no_app_cgroups` (1/1), `broker_runtime::tests::catalog_cgroup_limits_round_cpu_up_and_keep_exact_memory_and_pids` (1/1), `broker_runtime::tests::only_committed_or_recovery_hold_reservations_cover_live_cgroups` (1/1), and `broker_listener::tests::owner_work_and_broker_requests_share_one_serial_handler_instance` (1/1), and `trusted_launcher::tests::unconfigured_cleanup_requires_the_launcher_single_writer_fence` (1/1).",
         "This does not install the O1 ResourceLease graph or infer free capacity from parent ceilings. Parent hard-budget refresh/freshness and time-domain alignment remain open. Native leaves whose runtime hard cgroup limits exceed their admission claim are deliberately denied; that backend policy/claim mapping needs explicit reconciliation. Recovery retires holds from prior catalog generations only after the launcher singleton fence is acquired, stale app cleanup succeeds, and the audited full inventory contains no TrustedApp leaves. Lock contention or uncertain cleanup keeps recovery incomplete and preserves all holds. A missing catalog follows the same fenced cleanup rule. Joined controller P2 and all O1 lifecycle effects remain open; no release, pin change, or main merge."
       ]
+    },
+    {
+      "id": "o1-cross-journal-capacity-link-candidate",
+      "stage": 3,
+      "owner": "ozmad-runtime",
+      "status": "blocked",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "catalog-app-shared-admission-holds",
+        "unified-local-request-owner-scaffold",
+        "o1-production-membership-owner-audit"
+      ],
+      "evidence_paths": [
+        "core/ozmad/src/o1_capacity_link.rs",
+        "core/ozmad/src/broker_runtime.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "O1CapacityLinkJournal validates the full ResourceLeaseRequest and TTL before Intent, then stores an exact matching LocalAdmissionRequest before admission and records the local reservation ID and ResourceLease graph ID. RuntimeWorkloadOwner::reserve_o1_capacity routes the candidate through its RuntimeHandler's existing controller. The graph start time is derived from the admitted local reservation expiry, so both records share duration and the same live controller clock; retries verify exact request fields, expiry equality, Active graph phase, and unexpired state. Retries rebase only an Intent whose first admission attempt returned RevisionConflict (no receipt exists). A committed local hold is retained on uncertain admission/graph writes; release requires graph fence confirmation with drain plus caller-supplied proof of absent workload cgroup.",
+        "The helper is not called by the forwarded O1 endpoint, which remains NoLifecycleEffects. Main does not install this graph/link composition or run startup reconciliation; pending request material is enumerable, but orphaned holds can remain until an explicit retry/recovery caller handles them. On process restart, RuntimeMonotonicClock epochs and persisted graph time may diverge; RecoveryHold, expired graph lease, or graph clock regression blocks successful retry and requires a future explicit clock/reconciliation owner. Signed wall-clock observations still do not align with this runtime monotonic time. Current trustworthy capacity freshness, shared accounting for app/system cgroup occupants, production grant/membership authority, and backend-bound cleanup proof remain absent. This is not a capacity guarantee or O1 lifecycle/P2 acceptance; production effects remain deny-by-default.",
+        "Focused selector `cargo test -j1 -p ozmad --lib o1_capacity_link -- --nocapture` passes 14 tests: exact linked retry/expiry, expired-link rejection, all-three durable-store reopen after graph grant, pre-link fence, post-graph-confirmation acknowledgement replay, GraphFenced and admission-release cuts, concurrent admission revision rebase, invalid lease/TTL before admission, write failure retaining the hold, fence/cleanup preconditions, corrupt state, competing writer, and symlink/hard-link rejection. Reopen tests use one same-boot clock source and model journal reopen; they are not process/power-loss evidence. `cargo check -j1 -p ozmad --bin ozmad`, `cargo fmt --all --check`, ledger JSON parse, and `git diff --check` pass."
+      ]
     }
   ]
 }

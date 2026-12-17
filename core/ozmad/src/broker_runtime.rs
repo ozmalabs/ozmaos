@@ -1953,6 +1953,30 @@ impl<'a> RuntimeWorkloadOwner<'a> {
         self
     }
 
+    /// Development composition seam for an O1 capacity reservation. This is
+    /// called only while the broker/control loop holds this serialized owner,
+    /// and borrows the already-installed LocalAdmissionController from the
+    /// ordinary RuntimeHandler. It must not be used to enable lifecycle effects
+    /// until trusted grant/freshness inputs and cleanup proofs are composed.
+    pub fn reserve_o1_capacity(
+        &mut self,
+        links: &mut crate::o1_capacity_link::O1CapacityLinkJournal,
+        graph: &mut crate::local_lease_coordinator::LocalLeaseCoordinator,
+        request: crate::resource_graph_lease::ResourceLeaseRequest,
+        max_observation_age_ms: u64,
+    ) -> Result<
+        (String, crate::resource_graph_lease::ResourceLease),
+        crate::o1_capacity_link::O1CapacityLinkError,
+    > {
+        self.runtime
+            .with_admission_controller(|admission| {
+                links.reserve(admission, graph, request, max_observation_age_ms)
+            })
+            .unwrap_or(Err(
+                crate::o1_capacity_link::O1CapacityLinkError::RecoveryRequired,
+            ))
+    }
+
     fn start_autostart_apps(&mut self) -> io::Result<()> {
         if self.apps_started {
             return Ok(());
