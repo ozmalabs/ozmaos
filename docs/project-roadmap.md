@@ -6913,6 +6913,18 @@ failed during process setup with `Unavailable`; Wine launch execution is not
 claimed. Native SCM hosted proof of the new cap fixture remains pending. Keep
 2C `in_progress` and qualification `none`.
 
+Local follow-up commit `b9cb44d` adds durable policy-reduction recovery
+coverage. The test persists a desired-Running record with a named empty Job
+Object under the earlier policy, reopens under a lower host cap, and verifies
+startup recovery durably marks the record Lost and clears its job name while
+the desired-Running record still consumes its slot. Submit is denied with
+`ResourceExhausted` and no launch, record, receipt, or revision change until an
+authorized Stop commits; a replacement reservation then succeeds. The focused
+Windows GNU selector passed under Wine (1/1); `active_workload_cap` passed
+2/2, `startup_recovery_accepts_opened_empty_named_job` passed 1/1, and format
+and diff checks passed. This is local Wine evidence; native SCM hosted
+confirmation remains pending. Keep 2C `in_progress` and qualification `none`.
+
 ### Controller/OzmaOS joint A4, A6 and P2 review (2026-12-17)
 
 Reviewed the SDK A44 draft at `controller-migration/a44-contract` (`89695df`),
