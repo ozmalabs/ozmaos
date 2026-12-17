@@ -3970,10 +3970,15 @@
       "prerequisites": [],
       "evidence_paths": [
         "core/ozmad/src/capability_control_lifecycle.rs",
-        "docs/project-roadmap.md"
+        "docs/project-roadmap.md",
+        "core/ozmad/src/broker_runtime.rs",
+        "core/ozmad/src/o1_runtime_authority.rs",
+        "core/ozmad/src/provider_effect_gate.rs",
+        "core/ozmad/src/main.rs"
       ],
       "limitations": [
-        "A4 provider-grant issuance and enforcement across the controller-to-worker effect boundary is not implemented. Joined O1 development replay still uses synthetic authority; no production effect is enabled."
+        "A4 provider-grant issuance and enforcement across the controller-to-worker effect boundary is not implemented. Joined O1 development replay still uses synthetic authority; no production effect is enabled.",
+        "2026-12-18 current-owner boundary revalidation at local HEAD 1ea145e387987b05de7bd8fd99049c0b647c1878 (runtime source based on 54f0ca0): production `main` calls `run_local_runtime_listener`; `broker_runtime::run_local_runtime_listener` loads `load_runtime_owner`, substitutes deny-all when trust inputs are absent, and runs the forwarded O1 control/grant-issue queues through the serialized broker runtime owner. Focused selectors passed 1/1 each: `broker_listener::tests::forwarded_o1_endpoint_uses_runtime_owner_and_deny_all_authority`, `o1_runtime_authority::tests::missing_o1_trust_input_fails_before_creating_dispatch_or_receipt_state`, and `provider_effect_gate::tests::authenticated_owner_requires_controller_scope_and_provider_grant_for_real_ozmafs_put`. The last proves the separate route/provider grant boundary in a test composition, not installation of its resolver/policy-time adapter into production services. `RuntimeO1Handler` keeps Observe/Capabilities read-only and uses `NoLifecycleEffects` for mutations. Main still passes `mesh_workloads: None` and `o1_revocation_updates: None`; provider-grant resolution/issuance/delivery and lifecycle effects remain uncomposed. Prior assertion that the production O1 transport was absent is superseded; the open gap is the lifecycle/provider effect composition, not endpoint transport. No service configuration or live service changed."
       ]
     },
     {
@@ -3988,7 +3993,8 @@
         "docs/project-roadmap.md"
       ],
       "limitations": [
-        "The feature-gated reconnect-owner replay passes exact retry after lost acceptance, and adoption now refreshes and checks time before readmission. However, same-owner reconnect/readmission is not composed into the joined controller endpoint or production runtime loop. No production authority, provider grant or joined P2 lifecycle completion is established."
+        "The feature-gated reconnect-owner replay passes exact retry after lost acceptance, and adoption now refreshes and checks time before readmission. However, same-owner reconnect/readmission is not composed into the joined controller endpoint or production runtime loop. No production authority, provider grant or joined P2 lifecycle completion is established.",
+        "Current-source owner wiring review on local HEAD 1ea145e387987b05de7bd8fd99049c0b647c1878 confirms the production O1 control transport and serialized read-only runtime callback exist. However, `CapabilityWorkerReconnectOwner` and the lifecycle handler are not installed in `run_local_runtime_listener`; main still supplies `mesh_workloads: None` and no O1 revocation update owner. The current focused deny-all and missing-trust tests pass, but there is no same-owner production lifecycle/restart readmission path or provider grant. Restart remains blocked until that owner composes the exact dispatch store, lease service, backend, launch registry, receipts and current verified authority."
       ]
     },
     {

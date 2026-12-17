@@ -9582,3 +9582,29 @@ on a real backend. The current admitted-workload QEMU fixture replay is
 development-only and does not cover these lease gates. No live pressure or
 service change occurred; approvals, SDK pins, publication, merge and tag state
 are unchanged.
+
+### Current O1 runtime owner and effect boundary review (2026-12-18)
+
+Correction from source inspection at local HEAD
+`1ea145e387987b05de7bd8fd99049c0b647c1878` (runtime code based on `54f0ca0`):
+the production broker does install the O1 control transport. `main.rs` calls
+`run_local_runtime_listener`; `broker_runtime.rs` binds the control and grant
+issue sockets, loads `load_runtime_owner`, falls back to deny-all on any load
+error, and routes O1 through the broker's serialized runtime owner using
+`handle_with_runtime`. The earlier in-session statement that the O1 transport
+was absent was incorrect.
+
+Three focused selectors passed with `CARGO_BUILD_JOBS=1`: the forwarded O1
+endpoint deny-all test, missing-trust startup denial test, and the authenticated
+provider-effect boundary test (1/1 each). The last proves a real OzmaFS put
+requires both controller route authorization and a separate provider grant.
+This establishes the library boundary, not its production installation.
+`RuntimeO1Handler` still limits the production callback to read-only Observe
+and Capabilities; mutations use `NoLifecycleEffects`. The provider-effect
+resolver/policy-time interfaces remain test-fixture inputs and are not wired
+to a trusted production source. Main passes `mesh_workloads: None` and
+`o1_revocation_updates: None`; the reconnect-adoption owner is not installed
+in that runtime loop. Thus transport and fail-closed O1 trust loading exist,
+while lifecycle effects, provider-grant issuance/delivery, production grant
+resolution, same-owner restart adoption and joined P2 remain open. No service
+configuration or live service was changed.
