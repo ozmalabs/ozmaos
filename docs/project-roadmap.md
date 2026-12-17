@@ -8044,3 +8044,23 @@ unpublished integrated candidate. O1 production trust/owner composition,
 backend restart adoption and joined P2 remain open; broader 2C provider,
 edition, concurrency, retention, power-loss and qualification gates remain
 open. No push, publication, merge, tag or pin change.
+
+### O1 admitted-runtime Observe replay (2026-12-18)
+
+Extended `runtime_owner_receipts_no_effect_denial_for_mutating_request` to run
+the shared dispatch-owner handler with a `RuntimeHandler::with_admission`
+runtime and synthetic known capacity. The test verifies that Observe joins the
+current dispatch to the already-owned workload snapshot, commits a durable
+response receipt, replays the exact response for the same request, and leaves
+workload state unchanged. It then verifies that Start still returns a stable
+denial receipt without changing workload state. The focused selector passed
+1/1; `scripts/preflight.sh` and `CI=true scripts/check.sh` passed on the same
+tree, including full workspace tests, 26 SQLite tests, Clippy, release/musl
+builds and build-only guest helpers.
+
+This validates the Observe callback core with synthetic capacity and an
+already-authorized context. It does not validate the configured membership and
+provider-grant authorization chain, enable lifecycle effects, create the
+production resource-graph/backend owner, or close worker restart adoption and
+joined P2. No live pressure or hosted run occurred; approval gates are
+unchanged.
