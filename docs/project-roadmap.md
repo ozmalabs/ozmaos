@@ -8650,8 +8650,8 @@ no hosted run, publication, merge, tag or pin change.
 
 ### CI consolidation revalidation at local HEAD (2026-12-18)
 
-Current local main HEAD is `efa9d9a95ae8f909088830519ce2ff033e0f81f0`,
-63 commits ahead of `origin/main` at
+At the time of this revalidation, local main HEAD was
+`1f20f6ba7e0422aa9a90d83a5a0602cc22c32d69`, 64 commits ahead of `origin/main` at
 `0090e2753f8263328bec5d56d12c07ec67ab8c3c`. A read-only GitHub run-list
 check found no active workflow. The latest green hosted O1 and 2C runs remain
 `49975609313` at `bb94e76d5c9741b9c657db1d1e4a5ef651064f12` and
@@ -8663,17 +8663,22 @@ are unchanged at local source commit `de030dec8be040070626a29f0b3e1bc7b3c48bee`:
 `git diff 8ef3f9f..de030de` is empty for the Windows host, service/report
 validators, relevant workflows and scripts, workspace manifests/lockfile, and
 the check/preflight scripts. The current 2C code therefore retains that green
-native Windows result for its unchanged tested scope; the Wine selectors above
+native Windows result for its unchanged tested scope; the Wine selectors below
 also ran on the current source. The candidate still has no whole-tree hosted
 run, and untested 2C breadth remains open.
 
-On this candidate, the ledger evidence-path policy tests passed 5/5, and the
-Windows workload-capacity regression pair passed 2/2 under Windows GNU/Wine:
-pending starts/stops consume capacity, and a lost Running record remains
-capacity-bearing after restart and policy reduction. Wine emitted missing
-`wine32`/display warnings; both tests executed successfully. The native Windows
-SCM capacity report remains the prior Windows Server 2025 evidence on the
-separate hosted 2C SHA above, not a native test of this candidate.
+On this candidate, the ledger evidence-path policy tests passed 5/5, the
+Windows workload-capacity regression pair passed 2/2, and shared-vector
+selectors passed 11/11 under Windows GNU/Wine. Coverage includes pending
+starts/stops, lost Running records after policy reduction, file-entry
+snapshot/feed/mutation/move and reopen, row/change/receipt/logical-byte
+capacity, SQLite settings, and sequenced log vectors. These runs exercise
+Windows GNU binaries under Wine. Wine emitted missing
+`wine32`/display warnings; all selected tests executed successfully. The native
+Windows SCM capacity report remains the prior Windows Server 2025 evidence on the
+separate hosted 2C SHA above, not a native test of this candidate. The
+current-source shared-vector replay is likewise Wine-simulated, not native
+Windows evidence.
 
 The repaired admitted-workload QEMU fixture passed on this candidate with
 QEMU 8.2.2 and provisional Linux 6.18.1. Report
