@@ -8932,3 +8932,21 @@ authority, has no A4 provider-effect grant, does not verify a production
 artifact, uses uncontained best-effort native process-group stop, and leaves
 same-owner restart adoption fail-closed. Those gates remain open. No SDK lease
 work was duplicated and no cross-repo branch was changed.
+
+### Current-source O1 restart-adoption primitive replay (2026-12-18)
+
+At OzmaOS source commit `8d6db6906921c3b850016145a60dff8dfb308103`,
+`cargo test -p ozmad --lib --features qemu-smoke
+native_process::tests::supervisor_process_restart_adopts_retained_worker --
+--nocapture` passed 1/1. Two fresh Supervisor processes reopened dispatch and
+resource-lease journals, authenticated and adopted the same retained worker,
+and replayed the exact adoption receipt. Output reported one launch, one
+unchanged worker PID, and receipt digest
+`118784119d4aa9a84817aee96d021d2c38e7ad8b85398cf8e691504b06677aa7`.
+Containment was synthetic cgroup and qualification none.
+
+This confirms the restart primitive on the current code. The P2 endpoint still
+reports readmission unsupported because production O1 has not composed this
+adoption owner with its serialized controller effects and A4 provider grant.
+The fixture uses synthetic authority and does not prove production containment
+or close joined P2.
