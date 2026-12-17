@@ -3,8 +3,9 @@ set -euo pipefail
 umask 077
 
 # Development-only signed app smoke for config-gated admitted native workloads.
-# The positive boot exercises Submit/Get/Stop; the negative boot omits both
-# backend and budget config and verifies the optional workload grant is denied.
+# Both boots provide the bounded app-launch backend and budget. The positive
+# catalog grants workload routes; the negative catalog withholds those grants
+# and verifies the app cannot use the optional workload capabilities.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [[ "$#" -ne 4 ]]; then
   cat >&2 <<'USAGE'
@@ -94,7 +95,7 @@ run_guest() {
   if [[ "$mode" == positive ]]; then
     expected_marker='ozma-admitted-workload-e2e: storage-exclusive-conflict-stop-reclaim-passed'
   else
-    expected_marker='ozma-admitted-workload-e2e: missing-config-submit-denied'
+    expected_marker='ozma-admitted-workload-e2e: workload-grant-submit-denied'
   fi
 
   mkdir -p "$rootfs"
@@ -139,7 +140,7 @@ catalog = {
         "arguments": ["--expect-denied"] if mode == "negative" else [],
         "environment": {},
         "manifest": envelope,
-        "allowed_operations": ["health", "workload_submit", "workload_get", "workload_stop"],
+        "allowed_operations": ["health", "workload_submit", "workload_get", "workload_stop"] if mode == "positive" else ["health"],
         "owner": "owner:qemu-admitted-workload-e2e",
         "app_instance": "org.ozmaos.qemu-admitted-workload-e2e.initramfs",
         "settings": None,
@@ -150,8 +151,7 @@ catalog_path.write_text(json.dumps(catalog, sort_keys=True, separators=(",", ":"
 catalog_path.chmod(0o600)
 PY
 
-  if [[ "$mode" == positive ]]; then
-    python3 - "$rootfs/etc/ozma/workload-backend.json" "$APP_SHA256" <<'PY'
+  python3 - "$rootfs/etc/ozma/workload-backend.json" "$APP_SHA256" <<'PY'
 import json
 import pathlib
 import sys
@@ -162,10 +162,10 @@ path.write_text(json.dumps({
     "enabled": True,
     "uid_range": {"start": 62000, "end": 62100},
     "limits": {
-        "cpu_quota_us": 50000,
+        "cpu_quota_us": 10000,
         "cpu_period_us": 100000,
         "memory_max_bytes": 67108864,
-        "pids_max": 8,
+        "pids_max": 1,
     },
     "artifacts": [{
         "digest": sys.argv[2],
@@ -183,12 +183,36 @@ import sys
 
 path = pathlib.Path(sys.argv[1])
 path.write_text(json.dumps({
-    "cpu_quota_us": 500000,
+    # The autostart app holds 500 CPU-millis from its catalog limits. The
+    # admitted workload needs another 100; leave bounded room for both.
+    "cpu_quota_us": 1000000,
     "cpu_period_us": 1000000,
     "memory_max_bytes": 268435456,
     "pids_max": 16,
 }, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
 path.chmod(0o600)
+PY
+python3 - "$rootfs/etc/ozma/apps-v1.json" "$rootfs/etc/ozma/resource-budget.json" "$rootfs/etc/ozma/workload-backend.json" <<'PY'
+import json
+import pathlib
+import sys
+
+catalog = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+budget = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+backend = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+limits = catalog["limits"]
+per_app_cpu = (limits["cpu_quota_us"] * 1000 + limits["cpu_period_us"] - 1) // limits["cpu_period_us"]
+app_cpu = per_app_cpu * sum(bool(app["autostart"]) for app in catalog["apps"])
+workload_limits = backend["limits"]
+workload_cpu = (workload_limits["cpu_quota_us"] * 1000 + workload_limits["cpu_period_us"] - 1) // workload_limits["cpu_period_us"]
+if workload_cpu > 100 or workload_limits["memory_max_bytes"] > 67108864 or workload_limits["pids_max"] > 1:
+    raise SystemExit("native workload backend limits exceed the trusted admission claims")
+capacity = budget["cpu_quota_us"] * 1000 // budget["cpu_period_us"]
+if capacity < app_cpu + workload_cpu:
+    raise SystemExit(
+        f"CPU budget {capacity}m cannot cover autostart apps {app_cpu}m "
+        f"plus admitted workload {workload_cpu}m"
+    )
 PY
     python3 - "$rootfs/etc/ozma/workload-storage-scopes.json" <<'PY'
 import json
@@ -212,6 +236,7 @@ path.write_text(json.dumps({"format": 1, "entries": entries}, sort_keys=True,
                            separators=(",", ":")) + "\n", encoding="utf-8")
 path.chmod(0o600)
 PY
+  if [[ "$mode" == positive ]]; then
     python3 - "$rootfs/etc/ozma/storage-pools.json" <<'PY'
 import json
 import pathlib
@@ -360,7 +385,7 @@ report = {
     "app_id": "org.ozmaos.qemu-admitted-workload-e2e",
     "artifact_digest_bound_to_signed_app": True,
     "positive_storage_exclusive_lifecycle": reports["positive"],
-    "negative_missing_config_denial": reports["negative"],
+    "negative_catalog_grant_denial": reports["negative"],
     "storage_claim_source": "root-owned workload storage scope config",
     "storage_claim_enforcement": "observe_only; no filesystem quota is enforced",
     "storage_capacity_source": "read-only statvfs of guest-local development tmpfs",
@@ -371,7 +396,7 @@ print(f"positive_guest_log_sha256={reports['positive']['guest_log_sha256']}")
 print(f"negative_guest_log_sha256={reports['negative']['guest_log_sha256']}")
 print(f"report_sha256={digest(report_path)}")
 print("result=passed signed admitted-workload exclusive storage conflict/stop/reclaim QEMU smoke")
-print("negative_result=passed workload submit denied without backend and budget config")
+print("negative_result=passed workload submit denied without a catalog grant")
 print("storage_claim_enforcement=observe_only; qualification=none")
 print("qualification=none")
 PY
