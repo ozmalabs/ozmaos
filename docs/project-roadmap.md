@@ -8647,3 +8647,47 @@ plus replay and recovery overhead. These are model and fixture results: no live
 pressure was triggered, and physical reclamation or real protected-service
 backend recovery is not established. SDK pins and approval gates are unchanged;
 no hosted run, publication, merge, tag or pin change.
+
+### CI consolidation revalidation at local HEAD (2026-12-18)
+
+The current local main candidate is `de030dec8be040070626a29f0b3e1bc7b3c48bee`,
+62 commits ahead of `origin/main` at
+`0090e2753f8263328bec5d56d12c07ec67ab8c3c`. A read-only GitHub run-list
+check found no active workflow. The latest green hosted O1 and 2C runs remain
+`49975609313` at `bb94e76d5c9741b9c657db1d1e4a5ef651064f12` and
+`49968692472` at `8ef3f9f62d9ecfea5deeab449cf44978468f1f1d`; neither attests
+this local candidate.
+
+On this candidate, the ledger evidence-path policy tests passed 5/5, and the
+Windows workload-capacity regression pair passed 2/2 under Windows GNU/Wine:
+pending starts/stops consume capacity, and a lost Running record remains
+capacity-bearing after restart and policy reduction. Wine emitted missing
+`wine32`/display warnings; both tests executed successfully. The native Windows
+SCM capacity report remains the prior Windows Server 2025 evidence on the
+separate hosted 2C SHA above, not a native test of this candidate.
+
+The repaired admitted-workload QEMU fixture passed on this candidate with
+QEMU 8.2.2 and provisional Linux 6.18.1. Report
+`/tmp/ozmaos-ci-consolidation-de030de-qemu/runtime-admitted-workload-e2e-report.json`
+SHA-256 `57618009a4eb3b35ca2d8c82485d8d825685827d48423e6e38219891f39cbd69`;
+positive and negative guest log SHA-256 values are
+`164a8d74405c59effc124228d206469aa4e9cb21b67ded31560d52f8facc9c3c` and
+`53fbc822fcb36d42891f29e98f11f7c0c50feb73565b14fe713f9d89ad43c41b`. Positive
+Submit/Get/Stop and exclusive-storage conflict/stop/reclaim passed; the
+negative guest denied Submit without backend and budget configuration. This
+is development-only evidence: storage claim enforcement is `observe_only`,
+qualification is none, and this does not prove production O1 trust or joined
+P2.
+
+The earlier ledger failures were plan/path defects (`49954842479` unknown I4
+prerequisite; `49961586884` stale moved-source path), corrected and followed by
+green `49965177625`. The admitted-workload fixture failure was missing
+authorized O1 fixture inputs (`49968268988`), corrected in `d5c6030` and
+replayed successfully here. These were code/ledger/fixture failures, not
+runner failures. The Ubuntu package-source 403 and canceled macOS attempt were
+runner/setup failures recovered by reruns. 2C remains `in_progress` for broader
+Windows editions, provider parity, concurrency/retention, physical power-loss
+and qualification. O1 remains open for production trust/owner composition,
+provider-grant enforcement, restart readmission and joined controller P2.
+No hosted run was started for this local-only SHA; no publication, merge, tag
+or pin change.
