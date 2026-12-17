@@ -9042,6 +9042,15 @@ remain on their recorded separate SHAs, so this local candidate is not
 hosted-green. The previously recorded shared-ledger/path and QEMU fixture
 defects remain fixed by their later code/ledger changes; earlier package-source
 HTTP 403 and canceled macOS attempts were runner/setup issues recovered by
-reruns. Native Windows shared-vector acceptance and broader 2C remain open.
+reruns. Native Windows shared-vector acceptance is evidenced for the unchanged
+Windows execution scope by hosted run `49968692472` on
+`8ef3f9f62d9ecfea5deeab449cf44978468f1f1d`: the Windows host suite reported
+229 passed and 5 ignored, including shared file-entry snapshot/feed/mutation/
+move, settings, receipt/logical-byte capacity and sequenced-log vectors. A
+current-source diff confirms the Windows host/SDK, shared vectors, workflow,
+Windows dependencies and manifests are unchanged through the current
+candidate. This transfers the Windows-scope evidence, not whole-tree hosted
+green status. Broader 2C remains open for the other editions and providers,
+concurrency/retention, physical power-loss and qualification gates.
 Production O1 trust/composition, provider grants, restart readmission and
 joined P2 remain open. No hosted run, publication, merge, tag or pin change.
