@@ -13,7 +13,8 @@ use crate::capability_control_protocol::{
     CapabilityControlAuthorizer, CapabilityControlHandler, CapabilityControlRequest,
 };
 use crate::capability_control_receipts::{O1EndpointReceiptHandler, O1EndpointReceiptJournal};
-use crate::capability_dispatch::{CapabilityDispatchStore, QualifiedRef};
+use crate::capability_dispatch::QualifiedRef;
+use crate::capability_worker_control::CapabilityWorkerControl;
 use crate::controller_peer_policy::ControllerPeerPolicy;
 use crate::o1_control_grants::O1ControlGrantRegistry;
 use serde::Deserialize;
@@ -34,7 +35,7 @@ struct O1RuntimeConfig {
 }
 
 pub type ProductionO1Authorizer =
-    TrustedCapabilityControlAuthorizer<CapabilityDispatchStore, O1ControlGrantRegistry>;
+    TrustedCapabilityControlAuthorizer<CapabilityWorkerControl, O1ControlGrantRegistry>;
 
 /// One concrete owner-loop authorizer type for configured and fail-closed
 /// startup. Missing trust state never changes to a permissive default.
@@ -65,6 +66,21 @@ impl CapabilityControlAuthorizer for RuntimeO1Authorizer {
     }
 }
 
+impl RuntimeO1Authorizer {
+    /// Borrow the one dispatch owner held by production authorization. This
+    /// is only exposed to the serialized O1 callback so future lifecycle
+    /// composition cannot reopen the same journal independently.
+    fn with_dispatch_owner<R>(
+        &mut self,
+        operation: impl FnOnce(&mut CapabilityWorkerControl) -> R,
+    ) -> Option<R> {
+        match self {
+            Self::DenyAll(_) => None,
+            Self::Trusted(authorizer) => Some(operation(&mut authorizer.dispatches)),
+        }
+    }
+}
+
 /// Production O1 endpoint remains no-effect until a lifecycle backend and
 /// trusted admission context are composed. With trusted authorization loaded,
 /// denied terminal responses are journaled for exact retries.
@@ -81,6 +97,39 @@ impl RuntimeO1Handler {
         Self {
             receipts: Some(receipts),
         }
+    }
+
+    /// Run the O1 denial handler on the broker's serialized runtime owner.
+    /// Borrowing the existing store here is only an ownership check; without
+    /// a trusted lifecycle-context resolver and effect adapter this path still
+    /// records/returns denial and never mutates workload state.
+    pub(crate) fn handle_with_runtime(
+        &mut self,
+        authorizer: &mut RuntimeO1Authorizer,
+        runtime: &mut crate::broker_runtime::RuntimeHandler<'_>,
+        context: &AuthorizedCapabilityControl,
+        request: &CapabilityControlRequest,
+    ) -> Result<StrictJson, BrokerFault> {
+        let stores_available = authorizer.with_dispatch_owner(|dispatch_owner| {
+            let current_dispatch = dispatch_owner
+                .resolve_for_control(&context.dispatch.record.dispatch_id)
+                .ok()?;
+            if current_dispatch != context.dispatch {
+                return None;
+            }
+            runtime.with_workload_store(|store| {
+                (
+                    current_dispatch.lifecycle.revision,
+                    store.snapshot().revision(),
+                )
+            })
+        });
+        if !stores_available.is_some_and(|store_pair| store_pair.is_some()) {
+            return Err(BrokerFault::Denied);
+        }
+        <Self as CapabilityControlHandler<AuthorizedCapabilityControl>>::handle(
+            self, context, request,
+        )
     }
 }
 
@@ -114,7 +163,15 @@ impl CapabilityControlHandler<AuthorizedCapabilityControl> for NoLifecycleEffect
 /// package. Callers should substitute deny-all startup on any error.
 #[cfg(unix)]
 pub fn load_runtime_owner(state_dir: &Path) -> io::Result<(RuntimeO1Authorizer, RuntimeO1Handler)> {
-    let authorizer = load_root_owned(Path::new(RUNTIME_CONFIG_PATH), state_dir)?;
+    load_runtime_owner_from(Path::new(RUNTIME_CONFIG_PATH), state_dir)
+}
+
+#[cfg(unix)]
+fn load_runtime_owner_from(
+    config_path: &Path,
+    state_dir: &Path,
+) -> io::Result<(RuntimeO1Authorizer, RuntimeO1Handler)> {
+    let authorizer = load_root_owned(config_path, state_dir)?;
     let receipts = O1EndpointReceiptJournal::open(state_dir.join("o1-endpoint-receipts.json"))
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "O1 receipts unavailable"))?;
     Ok((
@@ -203,8 +260,8 @@ pub fn load_root_owned(config_path: &Path, state_dir: &Path) -> io::Result<Produ
     }
 
     let peer_policy = ControllerPeerPolicy::load_root_owned(&config.controller_peer_policy)?;
-    let dispatches = CapabilityDispatchStore::open(state_dir.join("o1-dispatches.json"))
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid O1 dispatch store"))?;
+    let dispatches = CapabilityWorkerControl::open(state_dir.join("o1-dispatches.json"))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid O1 dispatch owner"))?;
     let grant_verifier = O1ControlGrantRegistry::open_root_owned(
         state_dir.join("o1-control-grants.json"),
         state_dir.join("o1-control-token-keys.json"),
@@ -240,6 +297,36 @@ pub fn load_root_owned(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_o1_trust_input_fails_before_creating_dispatch_or_receipt_state() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "ozma-o1-missing-trust-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config_parent = root.join("etc/ozma");
+        let state = root.join("var/lib/ozma");
+        fs::create_dir_all(&config_parent).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(root.join("etc"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&config_parent, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(root.join("var"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(root.join("var/lib"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(load_runtime_owner_from(&config_parent.join("o1-runtime.json"), &state).is_err());
+        assert!(!state.join("o1-dispatches.json").exists());
+        assert!(!state.join("o1-endpoint-receipts.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn config_contract_is_strict_and_undeployed_shape_is_single_version() {

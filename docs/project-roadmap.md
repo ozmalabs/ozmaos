@@ -7126,6 +7126,41 @@ source and a single O1 owner that shares the runtime's existing workload and
 dispatch authorities; until then O1 effects and joined P2 remain blocked and
 deny-by-default.
 
+### O1 shared dispatch and serialized workload-owner scaffold (2026-12-17)
+
+Production O1 authorization now opens `o1-dispatches.json` through the same
+`CapabilityWorkerControl` instance used to resolve dispatch state. The forwarded
+O1 callback runs on the serialized broker owner and can inspect the current
+dispatch and borrow the existing runtime workload store. It rejects a dispatch
+whose durable snapshot changed after authorization. This removes the second
+dispatch-store writer and creates a single-owner seam for future lifecycle
+composition.
+
+The endpoint still delegates to `NoLifecycleEffects`: requests remain denied
+and no workload state changes. The seam does not add a lifecycle adapter,
+trusted workload context, shared lease/admission graph, backend adoption, or
+worker listener. It does not resolve the missing membership/revocation source,
+capacity clock/freshness, authenticated grant issuer, provider-grant effect
+gate, SDK epoch enforcement, or joined controller P2. No authority or
+credential was synthesized.
+
+Focused selectors passed on the current `main` worktree:
+`dispatch_resolver_uses_the_single_capability_worker_control_writer`,
+`missing_o1_trust_input_fails_before_creating_dispatch_or_receipt_state`, and
+`forwarded_o1_endpoint_uses_runtime_owner_and_deny_all_authority` (each 1/1).
+`cargo check -j1 -p ozmad --bin ozmad`, `scripts/preflight.sh`, and
+`CI=true scripts/check.sh` passed. The full check covered the workspace suite,
+26 SQLite tests, Clippy, release and musl builds, and feature-gated helper
+builds; helpers were build-only. These are local development checks, not joined
+P2, production authority, or qualification evidence.
+
+Graphic Equalisation for this owner decision: recipient outcome—O1 effects
+remain unavailable and denied; host contribution—a single durable dispatch
+owner with a current-snapshot check and access to the serialized workload
+owner; alternative cost—O1 and joined P2 remain delayed until trusted membership,
+capacity, backend and effect authorization are composed. Keep lifecycle effects
+disabled while those inputs are absent.
+
 ### Interface intent host checkpoint: I4/T4 (2026-12-17)
 
 The SDK interface-intent plan and draft specification at

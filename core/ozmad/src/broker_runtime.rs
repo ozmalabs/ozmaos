@@ -1736,7 +1736,7 @@ pub fn run_local_runtime_listener(
         authorizer: o1_authorizer,
         handler: o1_handler,
     };
-    listener.run_with_forwarded_capability_control(
+    listener.run_with_forwarded_capability_control_and_runtime(
         shutdown,
         &mut authorizer,
         &mut handler,
@@ -1751,6 +1751,14 @@ pub fn run_local_runtime_listener(
             })
         },
         control_owner,
+        |o1_authorizer, o1_handler, runtime_handler, context, request| {
+            o1_handler.handle_with_runtime(
+                o1_authorizer,
+                runtime_handler,
+                context,
+                request,
+            )
+        },
     )
 }
 
