@@ -394,6 +394,12 @@ pub trait CapabilityControlAuthorizer {
         peer: AuthenticatedPeerCredentials,
         request: &CapabilityControlRequest,
     ) -> Result<Self::Context, BrokerFault>;
+
+    /// Poll bounded external authority updates on the serialized runtime
+    /// owner. Implementations that do not own update sources have no work.
+    fn process_pending_owner_updates(&mut self) -> Result<(), BrokerFault> {
+        Ok(())
+    }
 }
 
 /// O1 handler kept separate from broker v1's `RequestHandler<BrokerRequest>`.

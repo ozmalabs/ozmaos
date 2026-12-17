@@ -9699,3 +9699,67 @@ candidate; do not supersede runs or infer whole-candidate hosted green from the
 older successes.
 Remaining 2C and production O1 gates listed above are still open. No push,
 publication, merge, tag, or pin change was made.
+
+### Ozagia B3 host-lease handoff refresh (2026-12-18)
+
+At local `main` HEAD `64eafd8b711098b13d141a329a8ba250811059d6`, the B3 handoff
+reuses the focused lease evidence recorded at `1dc4f34e07f3a58ca9374a8979e49c6a0826ea8e`:
+`ResourceLease` identity and authority fields at
+[`resource_graph_lease.rs:144`](../core/ozmad/src/model/resource_graph_lease.rs#L144),
+durable renewal CAS and reopen at
+[`resource_graph_lease.rs:1794`](../core/ozmad/src/model/resource_graph_lease.rs#L1794),
+fence-plus-drain reservation release explicitly separate from reclamation at
+[`resource_graph_lease.rs:1956`](../core/ozmad/src/model/resource_graph_lease.rs#L1956),
+durable decreasing sample receipt at
+[`resource_graph_lease.rs:1999`](../core/ozmad/src/model/resource_graph_lease.rs#L1999),
+injected sample retention across backend restart at
+[`native_process.rs:2470`](../core/ozmad/src/native_process.rs#L2470), and the
+production post-drain `memory.current` sampling path at
+[`cgroup_v2.rs:532`](../core/ozmad/src/cgroup_v2.rs#L532). On the current working tree based on this HEAD, the corresponding isolated
+selectors passed 13/13, 5/5 and 1/1 with one Cargo job and targets under
+`/applications/data`; the integrated `scripts/check.sh` also exited 0 with
+`result=passed local Rust and profile checks`. The O1 feed work does not add B3
+lease consumption.
+
+B3 still does not validate the host lease identity, owner/workload binding,
+renewal epoch, OS fence, expiry or boot epoch at admission and effect dispatch.
+Production O1 owner/effect composition and restart readmission, controlled
+post-drain cgroup measurement, physical/shared-page reclamation and protected-
+service recovery on a real backend remain unproven. Keep `taskClaim.claimEpoch`,
+SDK service-lease epochs, host `lease_epoch` and
+`ResourceLease.fencing_token` separate. Recipient outcome: protected-service
+availability across restart/burst; host contribution: durable renewal,
+fence/drain and restart-recoverable accounting; alternative cost: a synthetic
+4 GiB claim waiting for fence/drain plus recovery overhead. No live pressure or
+service change; approval gates, pins and publication/merge/tag authority are
+unchanged.
+
+### O1 revocation ingress and retry checkpoint (2026-12-18)
+
+On the current working tree based on `main` HEAD
+`64eafd8b711098b13d141a329a8ba250811059d6`, O1 revocation snapshots now enter
+through a bounded Unix socket under the trusted state directory. The listener
+checks the expected kernel peer UID before queueing; the bounded queue forwards
+snapshot bytes to the same serialized `MembershipGatedO1Authorizer` that holds
+the pinned verifier, durable journal and external sequence anchor. O1
+authorization and grant checks drain pending updates through that owner before
+evaluating requests. Feed framing, owner-loop forwarding, UID denial, bounded
+queue behavior and integration selectors pass on the local tree.
+
+A lost `Unavailable` acknowledgment is now retryable: only an exact canonical
+signed digest matching the persisted journal head is acknowledged again, and
+the external anchor must confirm the same signer, sequence and digest. A
+conflicting same-sequence snapshot or rollback remains denied. The focused
+expired exact-head retry regression passed 1/1. The integrated
+`CI=true CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR=/applications/data/projects/ozmadev/ozmaos/target scripts/check.sh`
+completed with `result=passed local Rust and profile checks`, including
+preflight, workspace tests, Clippy, musl builds and build-only guest helpers.
+
+This establishes a root-peer local ingress and commit-retry behavior. It does
+not provide authenticated upstream feed identity, signer provenance or key
+rotation, per-mesh audience binding, an automatic update client, or stale-feed
+policy. No new signing domain is shared: enrollment/membership/revocation
+remain separate from A6 controller capability signatures. Production O1
+lifecycle effects, provider-grant enforcement and restart readmission remain
+open. No hosted run, publication, merge, tag, pin change, live pressure or
+service change occurred.

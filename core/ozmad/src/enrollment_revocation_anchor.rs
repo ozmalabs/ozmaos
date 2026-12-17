@@ -326,6 +326,34 @@ pub fn accept_revocation_with_anchor<A: RevocationSequenceAnchor + ?Sized>(
             RevocationJournalError::KeyMismatch,
         ));
     }
+    // A caller may lose the feed acknowledgement after the serialized owner
+    // has committed this exact snapshot. Treat only the journal's exact signed
+    // head as an idempotent retry; the anchor still has to confirm the same
+    // signer, sequence, and digest. Freshness is checked when the snapshot is
+    // used for authorization, while this branch only reports the prior commit.
+    if snapshot.sequence == journal.sequence() {
+        let current = journal
+            .signed_snapshot()
+            .map_err(AnchoredRevocationError::Journal)?
+            .ok_or(AnchoredRevocationError::Journal(
+                RevocationJournalError::MissingSnapshot,
+            ))?;
+        let current_digest =
+            canonical_signed_snapshot_digest(&current).map_err(AnchoredRevocationError::Verify)?;
+        let retry_digest =
+            canonical_signed_snapshot_digest(snapshot).map_err(AnchoredRevocationError::Verify)?;
+        if current_digest == retry_digest {
+            anchor
+                .check_and_advance(signer_fingerprint, snapshot.sequence, retry_digest)
+                .map_err(AnchoredRevocationError::Anchor)?;
+            return journal
+                .snapshot()
+                .map_err(AnchoredRevocationError::Journal)?
+                .ok_or(AnchoredRevocationError::Journal(
+                    RevocationJournalError::MissingSnapshot,
+                ));
+        }
+    }
     verifier
         .verify(snapshot, journal.sequence(), now)
         .map_err(AnchoredRevocationError::Verify)?;
@@ -492,6 +520,65 @@ mod tests {
             Err(AnchoredRevocationError::Verify(RevocationError::Expired))
         ));
         assert!(anchor.heads.is_empty());
+        drop(journal);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn exact_committed_head_retry_is_acknowledged_but_conflicting_head_is_denied() {
+        let key = SigningKey::from_bytes(&[87; 32]);
+        let verifier = PinnedRevocationVerifier::new(key.verifying_key().to_bytes()).unwrap();
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-anchor-exact-retry-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join("revocations.json");
+        let mut journal =
+            RevocationJournal::open(&path, unsafe { libc::geteuid() }, &verifier).unwrap();
+        let mut anchor = MemoryAnchor::default();
+        let snapshot = signed(&key, 4, "node-a");
+        assert_eq!(
+            accept_revocation_with_anchor(&mut journal, &verifier, &mut anchor, &snapshot, now())
+                .unwrap()
+                .sequence,
+            4
+        );
+
+        let expired_retry = now() + std::time::Duration::from_secs(600);
+        assert_eq!(
+            accept_revocation_with_anchor(
+                &mut journal,
+                &verifier,
+                &mut anchor,
+                &snapshot,
+                expired_retry
+            )
+            .unwrap()
+            .sequence,
+            4
+        );
+
+        let conflicting = signed(&key, 4, "node-b");
+        assert!(matches!(
+            accept_revocation_with_anchor(
+                &mut journal,
+                &verifier,
+                &mut anchor,
+                &conflicting,
+                now()
+            ),
+            Err(AnchoredRevocationError::Verify(
+                RevocationError::SequenceRollback
+            ))
+        ));
+        assert_eq!(journal.sequence(), 4);
         drop(journal);
         std::fs::remove_dir_all(directory).unwrap();
     }

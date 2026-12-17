@@ -433,8 +433,11 @@ pub struct RuntimeListenerServices<'a> {
     /// any O1 lifecycle effect by itself.
     pub mesh_membership_authority: Option<crate::mesh_runtime_policy::RootPinnedMeshRuntime>,
     /// Optional bounded signed-revocation input queue. The owner applies
-    /// snapshots before O1 authorization; no feed source is configured here.
+    /// snapshots before O1 authorization; only root-peer input is accepted.
     pub o1_revocation_updates: Option<crate::o1_revocation_update::O1RevocationUpdateOwner>,
+    /// Transport half paired with `o1_revocation_updates`. The feed socket is
+    /// bound only when both halves are provided.
+    pub o1_revocation_update_sender: Option<crate::o1_revocation_update::O1RevocationUpdateSender>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1652,6 +1655,7 @@ pub fn run_local_runtime_listener(
         mesh_workloads,
         mesh_membership_authority,
         o1_revocation_updates,
+        o1_revocation_update_sender,
     } = services;
     crate::broker_health::ensure_runtime_directories(RUNTIME_DIR)?;
     let listener =
@@ -1664,6 +1668,22 @@ pub fn run_local_runtime_listener(
         O1_GRANT_ISSUE_SOCKET_PATH,
         Duration::from_secs(2),
     )?;
+    let revocation_update_listener = match (
+        o1_revocation_updates.as_ref(),
+        o1_revocation_update_sender.as_ref(),
+    ) {
+        (Some(_), Some(_)) => Some(crate::broker_listener::BrokerListener::bind(
+            Path::new(&config.state_dir).join("o1-revocation-feed.sock"),
+            Duration::from_secs(2),
+        )?),
+        (None, None) => None,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "O1 revocation feed owner and sender must be composed together",
+            ));
+        }
+    };
     let (control_forwarder, control_owner) =
         crate::capability_control_protocol::bounded_runtime_forwarder(16).map_err(|_| {
             io::Error::new(
@@ -1795,6 +1815,21 @@ pub fn run_local_runtime_listener(
         forwarder: grant_issue_forwarder,
         request_owner: grant_issue_owner,
     };
+    let revocation_update_owner = revocation_update_listener
+        .zip(o1_revocation_update_sender)
+        .map(
+            |(listener, sender)| crate::broker_listener::ForwardedO1RevocationUpdateOwner {
+                listener,
+                sender,
+                expected_uid: config.owner_uid,
+            },
+        );
+    if let Some(feed) = &revocation_update_owner {
+        eprintln!(
+            "ozmad-broker: signed O1 revocation feed socket ready at {}",
+            feed.listener.socket_path().display()
+        );
+    }
     listener.run_with_forwarded_capability_control_and_runtime_and_grant_issue(
         shutdown,
         &mut authorizer,
@@ -1812,6 +1847,7 @@ pub fn run_local_runtime_listener(
         crate::broker_listener::ForwardedRuntimeO1Owner {
             control: control_owner,
             grant_issue: grant_issue_owner,
+            revocation_update: revocation_update_owner,
         },
         |o1_authorizer, o1_handler, runtime_handler, context, request| {
             o1_handler.handle_with_runtime(

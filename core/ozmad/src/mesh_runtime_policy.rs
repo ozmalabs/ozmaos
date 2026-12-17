@@ -957,11 +957,12 @@ mod tests {
         let update_reply = update_sender
             .try_submit_signed_snapshot(revocation_wire(&next_snapshot))
             .unwrap();
-        assert_eq!(owner.preflight(peer), Err(BrokerFault::Denied));
+        owner.process_pending_owner_updates().unwrap();
         assert_eq!(
             update_reply.recv_timeout(Duration::from_secs(1)).unwrap(),
             crate::o1_revocation_update::O1RevocationUpdateResult::Accepted
         );
+        assert_eq!(owner.preflight(peer), Err(BrokerFault::Denied));
 
         let journal: serde_json::Value =
             serde_json::from_slice(&fs::read(fixture.root.join("revocations.journal")).unwrap())

@@ -51,9 +51,19 @@ pub struct ForwardedO1GrantIssueOwner {
     pub request_owner: crate::o1_grant_issue_protocol::O1ControlGrantIssueOwner,
 }
 
+/// Root-peer-only transport for signed membership revocation snapshots. The
+/// sender forwards bytes to the same serialized owner that holds the pinned
+/// verifier and durable revocation journal.
+pub struct ForwardedO1RevocationUpdateOwner {
+    pub listener: BrokerListener,
+    pub sender: crate::o1_revocation_update::O1RevocationUpdateSender,
+    pub expected_uid: u32,
+}
+
 pub struct ForwardedRuntimeO1Owner<A, H> {
     pub control: ForwardedCapabilityControlOwner<A, H>,
     pub grant_issue: ForwardedO1GrantIssueOwner,
+    pub revocation_update: Option<ForwardedO1RevocationUpdateOwner>,
 }
 
 impl BrokerListener {
@@ -254,6 +264,7 @@ impl BrokerListener {
         control_forwarder: &crate::capability_control_protocol::CapabilityControlRequestSender,
         issue_listener: &BrokerListener,
         issue_forwarder: &crate::o1_grant_issue_protocol::O1ControlGrantIssueSender,
+        revocation_update: Option<&ForwardedO1RevocationUpdateOwner>,
     ) -> io::Result<()> {
         thread::scope(|scope| {
             let control_thread = scope.spawn(|| {
@@ -276,6 +287,22 @@ impl BrokerListener {
                 }
                 result
             });
+            let revocation_thread = revocation_update.map(|owner| {
+                scope.spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        owner.listener.run_o1_revocation_update_forwarded(
+                            shutdown,
+                            owner.expected_uid,
+                            &owner.sender,
+                        )
+                    }))
+                    .unwrap_or_else(|_| Err(io::Error::other("O1 revocation transport panicked")));
+                    if result.is_err() {
+                        shutdown.store(true, Ordering::Release);
+                    }
+                    result
+                })
+            });
 
             let control_result = control_thread
                 .join()
@@ -283,8 +310,41 @@ impl BrokerListener {
             let issue_result = issue_thread
                 .join()
                 .unwrap_or_else(|_| Err(io::Error::other("O1 grant transport panicked")));
-            control_result.and(issue_result)
+            let revocation_result = revocation_thread
+                .map(|thread| {
+                    thread.join().unwrap_or_else(|_| {
+                        Err(io::Error::other("O1 revocation transport panicked"))
+                    })
+                })
+                .unwrap_or(Ok(()));
+            control_result.and(issue_result).and(revocation_result)
         })
+    }
+
+    pub fn run_o1_revocation_update_forwarded(
+        &self,
+        shutdown: &AtomicBool,
+        expected_uid: u32,
+        sender: &crate::o1_revocation_update::O1RevocationUpdateSender,
+    ) -> io::Result<()> {
+        while !shutdown.load(Ordering::Acquire) {
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = crate::o1_revocation_update::serve_one_forwarded_with_timeout(
+                        &mut stream,
+                        self.client_timeout,
+                        expected_uid,
+                        sender,
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     fn run_grant_issue_forwarded(
@@ -687,6 +747,7 @@ impl BrokerListener {
                     forwarder: issue_forwarder,
                     request_owner: mut issue_request_owner,
                 },
+            revocation_update,
         } = owner;
         thread::scope(|scope| {
             let transport = thread::Builder::new()
@@ -697,6 +758,7 @@ impl BrokerListener {
                         &forwarder,
                         &issue_listener,
                         &issue_forwarder,
+                        revocation_update.as_ref(),
                     )
                 })?;
             let owner_result = self.run_with_ready_and_owner_work(
@@ -734,7 +796,13 @@ impl BrokerListener {
                                 "O1 grant issue owner queue disconnected",
                             ))
                         }
-                    }
+                    }?;
+                    o1_authorizer.process_pending_owner_updates().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "O1 owner update processing failed",
+                        )
+                    })
                 },
             );
             shutdown.store(true, Ordering::Release);
@@ -1709,6 +1777,7 @@ mod tests {
                             forwarder: issue_forwarder,
                             request_owner: issue_owner,
                         },
+                        revocation_update: None,
                     },
                     |_authorizer, o1_handler, _runtime_handler, context, request| {
                         crate::capability_control_protocol::CapabilityControlHandler::handle(
@@ -1862,6 +1931,7 @@ mod tests {
                             forwarder: issue_forwarder,
                             request_owner: issue_owner,
                         },
+                        revocation_update: None,
                     },
                     |_authorizer, o1_handler, _runtime_handler, context, request| {
                         crate::capability_control_protocol::CapabilityControlHandler::handle(
@@ -2253,6 +2323,146 @@ mod tests {
         server.join().unwrap().unwrap();
         drop(receipt_journal);
         drop(node_identity);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forwarded_revocation_feed_is_polled_by_the_serialized_o1_owner() {
+        use crate::capability_control_authority::DenyAllCapabilityControlHandler;
+        use crate::capability_control_protocol::O1ControlGrantIssueRequest;
+        use crate::capability_control_protocol::{
+            CapabilityControlAuthorizer, CapabilityControlRequest,
+        };
+        use crate::o1_control_grants::O1ControlGrantToken;
+        use crate::o1_grant_issue_protocol::{
+            bounded_o1_grant_issue_forwarder, O1ControlGrantIssuer,
+        };
+        use crate::o1_revocation_update::{
+            bounded_o1_revocation_update_queue, O1RevocationUpdateOwner, O1RevocationUpdateResult,
+            O1RevocationUpdateStatus,
+        };
+
+        struct FeedOwner(O1RevocationUpdateOwner);
+
+        impl CapabilityControlAuthorizer for FeedOwner {
+            type Context = ();
+
+            fn preflight(
+                &mut self,
+                _peer: crate::broker::AuthenticatedPeerCredentials,
+            ) -> Result<(), BrokerFault> {
+                Err(BrokerFault::Denied)
+            }
+
+            fn authorize(
+                &mut self,
+                _peer: crate::broker::AuthenticatedPeerCredentials,
+                _request: &CapabilityControlRequest,
+            ) -> Result<Self::Context, BrokerFault> {
+                Err(BrokerFault::Denied)
+            }
+
+            fn process_pending_owner_updates(&mut self) -> Result<(), BrokerFault> {
+                match self.0.try_recv() {
+                    Ok(pending) => {
+                        let result = if pending.decode().is_ok() {
+                            O1RevocationUpdateResult::Accepted
+                        } else {
+                            O1RevocationUpdateResult::Denied
+                        };
+                        pending.respond(result);
+                        Ok(())
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => Ok(()),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(BrokerFault::Denied),
+                }
+            }
+        }
+
+        impl O1ControlGrantIssuer for FeedOwner {
+            fn issue(
+                &mut self,
+                _peer: crate::broker::AuthenticatedPeerCredentials,
+                _request: &O1ControlGrantIssueRequest,
+            ) -> Result<O1ControlGrantToken, BrokerFault> {
+                Err(BrokerFault::Denied)
+            }
+        }
+
+        let dir = private_dir("forwarded-o1-revocation-feed");
+        let broker = BrokerListener::bind(dir.join("broker.sock"), Duration::from_secs(1)).unwrap();
+        let control =
+            BrokerListener::bind(dir.join("control.sock"), Duration::from_secs(1)).unwrap();
+        let issue = BrokerListener::bind(dir.join("issue.sock"), Duration::from_secs(1)).unwrap();
+        let feed_path = dir.join("revocation.sock");
+        let feed = BrokerListener::bind(&feed_path, Duration::from_secs(1)).unwrap();
+        let (control_forwarder, control_owner) =
+            crate::capability_control_protocol::bounded_runtime_forwarder(2).unwrap();
+        let (issue_forwarder, issue_owner) = bounded_o1_grant_issue_forwarder(2).unwrap();
+        let (update_sender, update_owner) = bounded_o1_revocation_update_queue(2).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_shutdown = Arc::clone(&shutdown);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let server = thread::spawn(move || {
+            let mut broker_authorizer = Deny;
+            let mut broker_handler = MustNotRun;
+            broker
+                .run_with_forwarded_capability_control_and_runtime_and_grant_issue(
+                    &server_shutdown,
+                    &mut broker_authorizer,
+                    &mut broker_handler,
+                    || {
+                        ready_tx.send(()).map_err(|_| {
+                            io::Error::new(io::ErrorKind::BrokenPipe, "ready receiver closed")
+                        })
+                    },
+                    ForwardedRuntimeO1Owner {
+                        control: ForwardedCapabilityControlOwner {
+                            listener: control,
+                            forwarder: control_forwarder,
+                            request_owner: control_owner,
+                            authorizer: FeedOwner(update_owner),
+                            handler: DenyAllCapabilityControlHandler,
+                        },
+                        grant_issue: ForwardedO1GrantIssueOwner {
+                            listener: issue,
+                            forwarder: issue_forwarder,
+                            request_owner: issue_owner,
+                        },
+                        revocation_update: Some(ForwardedO1RevocationUpdateOwner {
+                            listener: feed,
+                            sender: update_sender,
+                            expected_uid: unsafe { libc::geteuid() },
+                        }),
+                    },
+                    |_authorizer, handler, _runtime, context, request| {
+                        crate::capability_control_protocol::CapabilityControlHandler::handle(
+                            handler, context, request,
+                        )
+                    },
+                )
+                .unwrap();
+        });
+        ready_rx.recv().unwrap();
+
+        let snapshot = serde_json::json!({
+            "format": 1,
+            "sequence": 2,
+            "issued_at_unix": 10,
+            "expires_at_unix": 20,
+            "revoked": [],
+            "signature_hex": "00".repeat(64),
+        });
+        let status = crate::o1_revocation_update::submit_signed_snapshot(
+            &feed_path,
+            &serde_json::to_vec(&snapshot).unwrap(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(status, O1RevocationUpdateStatus::Accepted);
+
+        shutdown.store(true, Ordering::Release);
+        server.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 }

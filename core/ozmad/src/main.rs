@@ -1703,6 +1703,23 @@ fn run_supervisor() -> io::Result<()> {
             }
         }
     });
+    let (o1_revocation_updates, o1_revocation_update_sender) = if mesh_membership_authority
+        .is_some()
+    {
+        match ozmad::o1_revocation_update::bounded_o1_revocation_update_queue(
+            ozmad::o1_revocation_update::MAX_O1_REVOCATION_UPDATE_QUEUE_CAPACITY,
+        ) {
+            Ok((sender, owner)) => (Some(owner), Some(sender)),
+            Err(error) => {
+                eprintln!(
+                        "ozmad: O1 revocation feed queue unavailable; membership will expire closed: {error:?}"
+                    );
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
     let state = format!("{state_dir}/supervisor-state.json");
     let mut state = load_state(&state)?;
     state.supervisor_generation += 1;
@@ -2220,7 +2237,8 @@ fn run_supervisor() -> io::Result<()> {
                     ready_tx: broker_ready_tx,
                     mesh_workloads: None,
                     mesh_membership_authority,
-                    o1_revocation_updates: None,
+                    o1_revocation_updates,
+                    o1_revocation_update_sender,
                 },
             );
             if let Err(error) = result {

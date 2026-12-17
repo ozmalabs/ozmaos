@@ -138,6 +138,18 @@ impl<A> MembershipGatedO1Authorizer<A> {
             }
         }
     }
+
+    fn process_pending_revocation_updates(&mut self) -> Result<(), BrokerFault> {
+        let ordering = self
+            .revocation_updates
+            .as_ref()
+            .map(crate::o1_revocation_update::O1RevocationUpdateOwner::ordering_lock);
+        let _submission_guard = match ordering.as_ref() {
+            Some(ordering) => Some(ordering.lock().map_err(|_| BrokerFault::Denied)?),
+            None => None,
+        };
+        self.drain_pending_revocations()
+    }
 }
 
 #[cfg(unix)]
@@ -178,6 +190,10 @@ impl<A: CapabilityControlAuthorizer> CapabilityControlAuthorizer
         request: &CapabilityControlRequest,
     ) -> Result<Self::Context, BrokerFault> {
         self.with_ordered_membership(|inner| inner.authorize(peer, request))
+    }
+
+    fn process_pending_owner_updates(&mut self) -> Result<(), BrokerFault> {
+        self.process_pending_revocation_updates()
     }
 }
 
