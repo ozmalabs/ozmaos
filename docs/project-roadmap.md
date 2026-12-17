@@ -9326,3 +9326,29 @@ test executables ran and exited successfully. This is current-source
 Windows-GNU/Wine evidence, distinct from native Windows evidence in hosted run
 `49968692472`; neither local selector establishes whole-tree native Windows
 coverage. No hosted run was started.
+
+
+### Current-source joined O1 adapter replay (2026-12-18)
+
+Built `o1-p2-dev-endpoint` from OzmaOS commit
+`e79088c2bc3c4fac45eb51fdfabb9ad5048bf72d`, binary SHA-256
+`67d491b36ff58cce985ec1d24dbc932f339b8cea99873a3665dd9a49de114380`. Ran the
+existing ignored adapter suite in the clean controller worktree
+`controller-native-p2-endpoint` at `18e8139c76eb7c60826092141eeb2989a4237f11`;
+`cargo test --locked --offline -p ozma-capability-workload --test ozmad_o1_dev_endpoint -- --ignored --nocapture`
+passed 2/2. Audits are retained
+in [logical-audit.json](evidence/o1-p2-current-e790/logical-audit.json), SHA-256
+`bd931b2c5d99a40ee6454e9e79407883d46e4b2e1b01dac7c61b1ae623aba99e`, and
+[native-audit.json](evidence/o1-p2-current-e790/native-audit.json), SHA-256
+`44d0f4a0442a761ade1e0be36dc182bfdc7c1c8f86c9b1bf89df5e4477754a87`.
+
+Coverage includes a dropped Prepare reply and exact replay after adapter reopen,
+one committed start, one launch delivery, native development readiness, a
+maximum of one live owner, revoke/stop, and zero owners at cleanup. This joined
+development result still has synthetic membership/controller/provider
+authority, no A4 provider-effect grant, no production artifact verification,
+uncontained best-effort process-group stop, and no same-owner endpoint restart
+adoption. Logical mode spawns no worker and has no readiness. It therefore does
+not complete the requested restart/readmit/reconcile lifecycle or production
+P2. No controller files were changed; audit outputs were written to `/tmp`
+before being copied here. Pins and approval gates remain unchanged.

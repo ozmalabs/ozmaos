@@ -3862,6 +3862,28 @@
         "On commit eb7fc43872cf3668a82c86bdc34ab690507375b7, scripts/preflight.sh passed with shared ledger/path policy, contract reference and whitespace validation. `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test --target x86_64-pc-windows-gnu -p ozmaos-windows-host --lib active_workload_cap_counts_pending_starts_and_pending_stops -- --test-threads=1` passed 1/1; the reopened_active_workload_cap_counts_lost_running_records_after_policy_reduction selector passed 1/1.",
         "Wine emitted missing wine32 and display-driver diagnostics, but both Windows GNU test processes executed and exited zero. This is local Windows GNU/Wine evidence, not native Windows. Native hosted evidence remains scoped to run 49968692472 at 8ef3f9f62d9ecfea5deeab449cf44978468f1f1d; broader 2C native/provider/edition gates remain open. No hosted run or publication occurred."
       ]
+    },
+    {
+      "id": "o1-current-source-joined-controller-adapter-replay-2026-12-18",
+      "stage": 3,
+      "owner": "ozmad-controller-integration",
+      "status": "in_progress",
+      "evidence": "joined-development-tested",
+      "prerequisites": [
+        "o1-production-trust-input-composition",
+        "o1-provider-grant-enforcement",
+        "o1-restart-readmission"
+      ],
+      "evidence_paths": [
+        "docs/evidence/o1-p2-current-e790/logical-audit.json",
+        "docs/evidence/o1-p2-current-e790/native-audit.json",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "Built o1-p2-dev-endpoint from OzmaOS HEAD e79088c2bc3c4fac45eb51fdfabb9ad5048bf72d, binary SHA-256 67d491b36ff58cce985ec1d24dbc932f339b8cea99873a3665dd9a49de114380. In existing clean controller worktree controller-native-p2-endpoint at HEAD 18e8139c76eb7c60826092141eeb2989a4237f11, `cargo test --locked --offline -p ozma-capability-workload --test ozmad_o1_dev_endpoint -- --ignored --nocapture` passed 2/2.",
+        "Logical audit SHA-256 bd931b2c5d99a40ee6454e9e79407883d46e4b2e1b01dac7c61b1ae623aba99e; native audit SHA-256 44d0f4a0442a761ade1e0be36dc182bfdc7c1c8f86c9b1bf89df5e4477754a87. Coverage: dropped Prepare reply with exact retry after adapter reopen, one committed start, one launch delivery, authenticated development readiness, max one live owner, revoke/stop and cleanup to zero owners.",
+        "This is joined development evidence only. Authority is synthetic; no A4 provider-effect grant or production artifact verification; native worker stop is uncontained best-effort process-group cleanup. Logical mode spawns no worker and has no readiness. Same-owner endpoint restart adoption remains fail-closed, so restart/readmission/reconcile is not complete. No controller files, SDK pins or approval gates changed."
+      ]
     }
   ]
 }
