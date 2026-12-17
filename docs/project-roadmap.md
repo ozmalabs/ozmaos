@@ -9550,10 +9550,17 @@ is implemented in this B3 checkout.
 
 The related admitted-workload fixture was rerun on this source with QEMU 8.2.2.
 Its retained [report](evidence/ci-fe263d5-admitted-workload-qemu/runtime-admitted-workload-e2e-report.json)
-SHA-256 is `a459fd499251c46a81e1e2ffafcd8881d179c376ba46c34d326f15e1f4310429`;
-positive and negative logs are
+SHA-256 is `a459fd499251c46a81e1e2ffafcd8881d179c376ba46c34d326f15e1f4310429`.
+The raw positive and negative logs are retained losslessly as
+[`positive.log.gz`](evidence/ci-fe263d5-admitted-workload-qemu/qemu-admitted-workload-positive.log.gz)
+and
+[`negative.log.gz`](evidence/ci-fe263d5-admitted-workload-qemu/qemu-admitted-workload-negative.log.gz);
+their decompressed SHA-256 values are
 `85f8021762e97ca728a2943f8a83907bf6ab7f2cc0254dc04e17600441228992` and
 `49ca1650fc8f802695b42a9afec0d3928d4324e464a65282fd643a689cb55c70`.
+The compressed files have SHA-256 values
+`920834580a2fb5146d3ae9d7de38f3498d25e3caf41d5026a0c3ddf7edbc2bcf` and
+`a6820e0fc604010228e2a4f08ba9d78220c4d6b30e9beb8ce3d094c08eb9b6b0`.
 It passes the signed-app workload lifecycle and fail-closed missing-config
 case, but reports `storage_claim_enforcement=observe_only`; it does not test
 lease renewal, fencing, restart adoption, or reclamation.
