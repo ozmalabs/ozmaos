@@ -1,0 +1,37 @@
+{
+  "schema": "org.ozma.interface-host-snapshot/1",
+  "snapshot_id": "snapshot-b-1",
+  "instance": "instance-b",
+  "generation": 1,
+  "captured_at": "2026-12-17T09:00:00Z",
+  "audience": "operator",
+  "mode": "normal",
+  "state_revision": "app-r7",
+  "topology": [
+    {
+      "id": "surface-b",
+      "kind": "display",
+      "trust": "local",
+      "availability": "available"
+    }
+  ],
+  "capabilities": {
+    "input": [
+      "pointer",
+      "keyboard"
+    ],
+    "feedback": [
+      "owner-receipt"
+    ],
+    "accessibility": [
+      "keyboard",
+      "screen-reader"
+    ]
+  },
+  "policy_revision": "policy-r2",
+  "preference_revision": "prefs-r3",
+  "resources": {
+    "memory_bytes": 8589934592,
+    "latency_budget_ms": 100
+  }
+}

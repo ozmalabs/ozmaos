@@ -7107,3 +7107,27 @@ next safe step is to establish a production membership/revocation authority
 source and a single O1 owner that shares the runtime's existing workload and
 dispatch authorities; until then O1 effects and joined P2 remain blocked and
 deny-by-default.
+
+### I4 interface-host snapshot scaffold (2026-12-17)
+
+Added `ozmaos-interface-intent-host` as an unqualified host-side contract
+scaffold. Its typed snapshot follows the registered SDK draft
+`interface-host-snapshot-v1.schema.json` from SDK candidate
+`025969f299d83e4dd892fed785a282759ce569f6` (schema SHA-256
+`5ab3a95a7676af0f54834f84c66d20bf2dde2f240e77fddadbddd4fa4638fe5a`). The
+copied host snapshot is taken from the shared I0 fixture (fixture SHA-256
+`f8fe548623351207c2d6899e4bf29f54418210d2251eefb77ec7fb9e48749fa3`) and is
+returned only with `simulated-fixture` provenance. Strict closed-object fields,
+required values, and timestamp shape are validated; schema-permitted resource
+extensions are preserved. The default provider returns
+`NoNativeObservationSource` instead of fabricating topology or capabilities.
+
+This does not observe a display, input/feedback device, accessibility bridge,
+permission, audience, mode, or resource budget. It does not prove realization,
+create authority, resolve intent, invalidate an active binding, or stage/retire
+a single effect writer. No I2 resolver, controller interface-intent consumer
+pilot, or T3 translation evidence was found in the current source plans, so I4
+and T4 remain blocked. The controller A2 labels are disambiguated in the host
+checkpoint: callback-graph A2 and SDK portable-app-crosswalk A2 are not the
+interface-intent pilot; controller UI-3/A3 is the closest unfinished shared
+trace work.

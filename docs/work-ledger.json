@@ -3465,6 +3465,28 @@
         "RootPinnedMeshRuntime::load can verify a root-configured signed membership credential, current revocation snapshot and rollback anchor against a NodeIdentityStore, then into_mesh_service moves them into MeshLocalAdmission; main selects no identity/config/journal paths and does not call these entry points. ResourceObservationIngestor is also unused, so no current ResourceBudgetObservation populates the lease graph. O1 authorization opens o1-dispatches.json independently from CapabilityWorkerControl, while the receipt handler is no-effect. Main supplies only a boxed WorkloadBackend for the app route, not the LocalLeaseBackend/LocalLeaseCoordinator lifecycle path. Grant issuance is crate-private and has no authenticated production issuer/resolver owner.",
         "No effect-enabling code or synthetic trust was added. O1 lifecycle effects and joined controller P2 remain deny-by-default until a production membership/revocation and capacity source plus one serialized owner over existing dispatch, workload, lease, backend, receipt and worker authorities are composed. A4.4 SDK epoch/handoff records are present, but route withdrawal, successor reservation/grant and effect-bound SDK epoch checks remain open; worker reconnect ownership remains QEMU-gated."
       ]
+    },
+    {
+      "id": "interface-intent-i4-host-snapshot-scaffold",
+      "stage": 3,
+      "owner": "ozmaos-host",
+      "status": "blocked",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "SDK I2 resolver candidate and the named controller interface-intent shared consumer pilot",
+        "SDK T3 translation evidence for T4"
+      ],
+      "evidence_paths": [
+        "contracts/interface-intent-host/src/lib.rs",
+        "docs/test-vectors/interface-host-snapshot-v1.json",
+        "docs/project-roadmap.md",
+        "/applications/data/projects/ozmadev/ozma-sdk-coherence/spec/schemas/display/interface-host-snapshot-v1.schema.json",
+        "/applications/data/projects/ozmadev/ozma-sdk-coherence/conformance/golden/interface-intent-i0.json"
+      ],
+      "limitations": [
+        "Typed value types strictly deserialize the draft host snapshot's closed objects and validate required values and timestamp syntax. The copied shared I0 host snapshot vector round-trips and schema-permitted resource extensions are retained. The fixture provider labels its result simulated; the default provider fails with NoNativeObservationSource. This is only contract/provider scaffolding, not I0/I2 consumer evidence or host qualification.",
+        "No native topology, device, permission, accessibility, audience/mode, or resource observer is implemented. Snapshot fields do not establish authority or realized UI. Binding invalidation, fresh-generation successor staging, old-writer retirement, and single-writer effects remain unimplemented pending the resolver/consumer contract. I4 and dependent T4 remain blocked; no approval or SDK pin changes are made."
+      ]
     }
   ]
 }

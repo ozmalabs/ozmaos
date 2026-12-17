@@ -566,6 +566,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ozmaos-interface-intent-host"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ozmaos-sdk-c-abi"
 version = "0.1.0"
 dependencies = [
