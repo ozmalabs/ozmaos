@@ -7287,15 +7287,26 @@ handler still uses `NoLifecycleEffects`; no production endpoint calls this
 candidate seam. The graph is not installed in main, current signed capacity
 observations and clock-domain alignment remain unresolved, and local app/system
 cgroup occupants are not represented in the graph. The helper rejects expired
-or non-active graph links and preserves local holds for explicit recovery; it
-does not make wall-clock signed observations comparable to the runtime's
+or non-active graph links and preserves local holds for explicit recovery. In
+the crash cut where graph grant committed but the link journal is still
+`AdmissionHeld`, an idempotently replayed lease is now recorded as `GraphLinked`
+before expiry is checked; if expired, retry returns `RecoveryRequired` so the
+caller can fence the durable lease and cannot mistake it for a usable grant.
+The focused regression confirms the admission hold remains committed and
+fencing remains available. This does not make wall-clock signed observations
+comparable to the runtime's
 monotonic clock. Therefore this does not
 establish full-host capacity, production freshness, trusted authorization,
 backend launch or cleanup proof, or joined P2. O1 lifecycle effects remain
-deny-by-default. Focused `o1_capacity_link` selectors pass 14/14, including
-idempotent reservation, malformed graph request rejection before admission,
+deny-by-default. Focused `o1_capacity_link` selectors pass 15/15, including
+idempotent reservation, expired-link and expired pre-link replay rejection,
+malformed graph request rejection before admission,
 failure after admission persistence, all-three-journal reopen at grant,
 pre-link fence, post-graph-confirmation acknowledgement replay, GraphFenced and
-admission-release cuts, expired-lease rejection, TTL
-equality/invalidity, cleanup/fence gating, corrupt journal, competing writer,
+admission-release cuts, TTL equality/invalidity, cleanup/fence gating, corrupt
+journal, competing writer,
 symlink, and hard-link rejection.
+`scripts/preflight.sh` also passes, including formatting, pinned digests,
+contract/reference validators, nine threat-contract selectors, nine mesh
+contract selectors, and whitespace checks. No full `scripts/check.sh` or QEMU
+boot was run for this focused fix.

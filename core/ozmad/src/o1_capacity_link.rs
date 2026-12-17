@@ -361,6 +361,13 @@ impl O1CapacityLinkJournal {
                 lease_id: lease.lease_id.clone(),
             },
         )?;
+        // The graph grant may be an idempotent replay from the crash cut
+        // after its journal committed but before this link journal advanced.
+        // Persist GraphLinked first so an expired replay can be fenced, then
+        // refuse to report the stale lease as a successful reservation.
+        if lease.expires_at_ms <= admission.monotonic_now_ms()? {
+            return Err(O1CapacityLinkError::RecoveryRequired);
+        }
         Ok((reservation_id, lease))
     }
 
@@ -945,6 +952,52 @@ mod tests {
             ReservationState::Committed,
             "expired graph lease does not release the local hold"
         );
+    }
+
+    #[test]
+    fn expired_pre_link_replay_is_not_successful_and_preserves_fence_recovery() {
+        let f = Fixture::new();
+        let mut admission = f.admission();
+        let mut graph = f.graph();
+        let mut journal = f.journal();
+        let (reservation_id, lease) = reserve_fixture(&mut admission, &mut graph, &mut journal);
+
+        // Model a crash after graph grant persisted but before the link journal
+        // could commit GraphLinked. The exact graph retry returns the old lease.
+        journal
+            .set_phase(
+                &lease.request_id,
+                LinkPhase::AdmissionHeld {
+                    reservation_id: reservation_id.clone(),
+                },
+            )
+            .unwrap();
+        f.clock.store(lease.expires_at_ms + 1, Ordering::SeqCst);
+
+        assert!(matches!(
+            journal.reserve(&mut admission, &mut graph, request(), 500),
+            Err(O1CapacityLinkError::RecoveryRequired)
+        ));
+        assert!(matches!(
+            journal.body.records[&lease.request_id].phase,
+            LinkPhase::GraphLinked { .. }
+        ));
+        assert_eq!(
+            admission
+                .snapshot()
+                .unwrap()
+                .reservations
+                .iter()
+                .find(|reservation| reservation.reservation_id == reservation_id)
+                .unwrap()
+                .state,
+            ReservationState::Committed,
+            "an expired graph replay does not release the admission hold"
+        );
+        let command = journal
+            .begin_fence(&mut graph, &lease.request_id, lease.expires_at_ms + 1)
+            .unwrap();
+        assert_eq!(command.lease_id, lease.lease_id);
     }
 
     #[test]
