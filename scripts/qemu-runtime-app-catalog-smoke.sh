@@ -87,7 +87,7 @@ PUBLIC_KEY="$(sed -n 's/^public_key_hex=//p' <<<"$PUBLIC_LINE")"
 SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign-ml-dsa "$MANIFEST" "$BUSYBOX" "$KEY" "$ENVELOPE")"
 grep -Fq "signer_public_key_hex=$PUBLIC_KEY" <<<"$SIGN_OUTPUT"
 
-python3 - "$ROOTFS/etc/ozma/apps-v1.json" "$PUBLIC_KEY" "$ENVELOPE" <<'PY'
+python3 - "$ROOTFS/etc/ozma/apps-v1.json" "$PUBLIC_KEY" "$ENVELOPE" "$ROOT" <<'PY'
 import json
 import pathlib
 import sys
@@ -95,18 +95,15 @@ import sys
 catalog_path = pathlib.Path(sys.argv[1])
 public_key = sys.argv[2]
 envelope = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+sys.path.insert(0, sys.argv[4])
+from scripts.qemu_app_admission_fixture import QEMU_APP_LIMITS, QEMU_UID_RANGE
 catalog = {
     "format": 1,
     "signer_algorithm": "ml-dsa-65-v1",
     "signer_public_key_hex": public_key,
-    "uid_range_start": 61000,
-    "uid_range_end": 61100,
-    "limits": {
-        "cpu_quota_us": 50000,
-        "cpu_period_us": 100000,
-        "memory_max_bytes": 67108864,
-        "pids_max": 8,
-    },
+    "uid_range_start": QEMU_UID_RANGE["start"],
+    "uid_range_end": QEMU_UID_RANGE["end"],
+    "limits": QEMU_APP_LIMITS,
     "replay_capacity": 32,
     "apps": [{
         "app_id": "org.ozmaos.qemu-app-host-smoke",
@@ -124,6 +121,27 @@ catalog = {
 }
 catalog_path.write_text(json.dumps(catalog, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
 catalog_path.chmod(0o600)
+PY
+
+# Catalog apps require the same explicit hard resource admission inputs as the
+# isolated StatusRead runner. The finite resource budget and catalog limits
+# bound this app; the native backend selects the local cgroup-backed provider
+# path and does not configure O1 authority.
+python3 - "$ROOTFS" "$ROOT" <<'PY'
+import pathlib
+import sys
+
+sys.path.insert(0, sys.argv[2])
+from scripts.qemu_app_admission_fixture import (
+    validate_fixture,
+    write_native_workload_backend,
+    write_resource_budget,
+)
+
+rootfs = pathlib.Path(sys.argv[1])
+write_resource_budget(rootfs / "etc/ozma/resource-budget.json")
+write_native_workload_backend(rootfs)
+validate_fixture(rootfs)
 PY
 
 find "$ROOTFS" -exec touch -h -d '@0' {} +
@@ -154,7 +172,7 @@ fi
 markers=(
   'ozmaos-dev-initramfs: starting ozmad (development image)'
   'ozmad: supervisor role=forked-child'
-  'ozmad: reconcile generation=1 desired_workloads=0 workload_backend=unconfigured'
+  'ozmad: reconcile generation=1 desired_workloads=0 workload_backend=native_process_cgroup_v2'
   'ozmad-app-host: catalog validation passed; autostart launch returned success'
   'org.ozmaos.qemu-app-host-smoke pid='
   'ozmad-broker: owner-UID read-only health socket ready; app access follows catalog and session policy'
@@ -168,7 +186,8 @@ for marker in "${markers[@]}"; do
 done
 
 python3 - "$OUT" "$KERNEL" "$OZMAD" "$BUSYBOX" "$QEMU" \
-  "$ROOTFS/etc/ozma/apps-v1.json" "$BOOT_SECONDS" "$QEMU_STATUS" \
+  "$ROOTFS/etc/ozma/apps-v1.json" "$ROOTFS/etc/ozma/workload-backend.json" \
+  "$ROOTFS/etc/ozma/resource-budget.json" "$BOOT_SECONDS" "$QEMU_STATUS" \
   "$RUNNER" "$MEMORY" "$CPUS" <<'PY'
 import hashlib
 import json
@@ -176,12 +195,12 @@ import pathlib
 import subprocess
 import sys
 
-out, kernel, ozmad, busybox, qemu, catalog = map(
-    lambda v: pathlib.Path(v).resolve(), sys.argv[1:7]
+out, kernel, ozmad, busybox, qemu, catalog, workload_backend, resource_budget = map(
+    lambda v: pathlib.Path(v).resolve(), sys.argv[1:9]
 )
-seconds, status = int(sys.argv[7]), int(sys.argv[8])
-runner = pathlib.Path(sys.argv[9]).resolve()
-memory, cpus = sys.argv[10:12]
+seconds, status = int(sys.argv[9]), int(sys.argv[10])
+runner = pathlib.Path(sys.argv[11]).resolve()
+memory, cpus = sys.argv[12:14]
 
 def digest(path):
     h = hashlib.sha256()
@@ -205,6 +224,8 @@ report = {
         "ozmad_sha256": digest(ozmad),
         "busybox_sha256": digest(busybox),
         "catalog_sha256": digest(catalog),
+        "workload_backend_sha256": digest(workload_backend),
+        "resource_budget_sha256": digest(resource_budget),
         "initramfs_sha256": digest(out / "initramfs-app-catalog.cpio.gz"),
     },
     "qemu": {
