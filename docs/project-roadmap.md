@@ -7787,3 +7787,31 @@ reservation release cannot be counted as reclamation. Real protected-service
 backend recovery, production O1 composition, SDK RL1 integration and Ozagia B3
 integration remain open. No live pressure was triggered; SDK pins and approval
 gates remain unchanged.
+
+### O1 current-owner denial replay repair (2026-12-17)
+
+An audit found the runtime O1 callback required a workload observation before
+it reached `O1EndpointReceiptHandler`, which caused authorized Start/Stop
+requests to return denial without a terminal receipt. The owner callback now
+checks the current dispatch for every operation, reads the shared workload
+snapshot only for Observe, and sends mutating requests to the journaled
+`NoLifecycleEffects` handler. The effect boundary remains deny-only.
+
+The focused regression
+`o1_runtime_authority::tests::runtime_owner_receipts_no_effect_denial_for_mutating_request`
+passed. It calls the production shared-owner handler, verifies repeated Start
+returns the same denial from a durable replay receipt, and confirms the
+workload snapshot is unchanged. All five O1 runtime-authority tests passed.
+On the same worktree based on `fc606b9`, `scripts/preflight.sh` and
+`CI=true scripts/check.sh` passed, including workspace tests, 26 SQLite tests,
+Clippy, release/musl builds and build-only helpers. This was local development
+verification; no hosted run or QEMU boot was started. The helper test injects
+an already-authorized context; it does not establish production trust,
+membership, grants, lifecycle effects, or joined P2.
+
+Graphic Equalisation: recipient outcome—a repeated authorized mutating request
+gets a stable terminal denial with no workload change; host contribution—the
+single current-dispatch check and durable O1 response receipt; alternative
+cost—a receipt journal write and retained-capacity use for each terminal
+denial. O1 remains deny-only while production lifecycle context and effect
+ownership are unresolved.

@@ -157,10 +157,10 @@ impl RuntimeO1Handler {
         }
     }
 
-    /// Run the O1 denial handler on the broker's serialized runtime owner.
-    /// Borrowing the existing store here is only an ownership check; without
-    /// a trusted lifecycle-context resolver and effect adapter this path still
-    /// records/returns denial and never mutates workload state.
+    /// Run the O1 endpoint on the broker's serialized runtime owner. Observe
+    /// borrows the existing workload snapshot; mutating operations reach the
+    /// journaled no-effect handler until trusted lifecycle context and effects
+    /// are composed.
     pub(crate) fn handle_with_runtime(
         &mut self,
         authorizer: &mut MembershipGatedO1Authorizer<RuntimeO1Authorizer>,
@@ -168,34 +168,39 @@ impl RuntimeO1Handler {
         context: &AuthorizedCapabilityControl,
         request: &CapabilityControlRequest,
     ) -> Result<StrictJson, BrokerFault> {
-        let current_observation = authorizer.with_dispatch_owner(|dispatch_owner| {
-            let current_dispatch = dispatch_owner
-                .resolve_for_control(&context.dispatch.record.dispatch_id)
-                .ok()?;
-            if current_dispatch != context.dispatch {
-                return None;
-            }
-            runtime.with_workload_store(|store| {
-                Some(
-                    if request.operation == CapabilityControlOperation::Observe {
-                        dispatch_owner.observe_from_snapshot(
-                            store.snapshot(),
-                            &context.dispatch.record.dispatch_id,
-                        )
-                    } else {
-                        None
-                    },
-                )
-            })?
-        });
-        let Some(Some(observation)) = current_observation else {
+        authorizer
+            .with_dispatch_owner(|dispatch_owner| {
+                self.handle_with_dispatch_owner(dispatch_owner, runtime, context, request)
+            })
+            .unwrap_or(Err(BrokerFault::Denied))
+    }
+
+    fn handle_with_dispatch_owner(
+        &mut self,
+        dispatch_owner: &mut CapabilityWorkerControl,
+        runtime: &mut crate::broker_runtime::RuntimeHandler<'_>,
+        context: &AuthorizedCapabilityControl,
+        request: &CapabilityControlRequest,
+    ) -> Result<StrictJson, BrokerFault> {
+        let current_dispatch = dispatch_owner
+            .resolve_for_control(&context.dispatch.record.dispatch_id)
+            .map_err(|_| BrokerFault::Denied)?;
+        if current_dispatch != context.dispatch {
             return Err(BrokerFault::Denied);
-        };
+        }
         let Some(receipts) = &mut self.receipts else {
             return Err(BrokerFault::Denied);
         };
         if request.operation == CapabilityControlOperation::Observe {
-            let observation = observation.ok_or(BrokerFault::Denied)?;
+            let observation = runtime
+                .with_workload_store(|store| {
+                    dispatch_owner.observe_from_snapshot(
+                        store.snapshot(),
+                        &context.dispatch.record.dispatch_id,
+                    )
+                })
+                .flatten()
+                .ok_or(BrokerFault::Denied)?;
             let mut read_only = ReadOnlyObservation(observation);
             return O1EndpointReceiptHandler::new(&mut read_only, receipts)
                 .handle(context, request);
@@ -562,6 +567,148 @@ mod tests {
         ));
         drop(read_only);
         drop(receipts);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_owner_receipts_no_effect_denial_for_mutating_request() {
+        use crate::capability_control_protocol::{
+            CapabilityControlContext, CapabilityControlRequest, CapabilityDispatchTarget,
+            OzmadControlAuthorizationContext, CAPABILITY_CONTROL_SCHEMA_VERSION,
+        };
+        use crate::capability_control_receipts::{O1EndpointReceiptJournal, O1ReceiptBegin};
+        use crate::capability_dispatch::{
+            CapabilityDispatchRecord, CapabilityDispatchStore, QualifiedRef, SdkLeaseScope,
+            SdkLeaseScopeKind, SdkServiceDispatchLease,
+        };
+        use crate::controller_peer_policy::ControllerPeerContext;
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-o1-runtime-denied-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let dispatch_path = directory.join("dispatches.json");
+        let record = CapabilityDispatchRecord {
+            schema_version: 6,
+            controller_id: "controller-east".into(),
+            dispatch_id: "dispatch-1".into(),
+            manifest_digest: "a".repeat(64),
+            template_id: "grid.read".into(),
+            principal: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "principal-1".into(),
+            },
+            instance: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "instance-1".into(),
+            },
+            session: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "session-1".into(),
+            },
+            sdk_leases: vec![SdkServiceDispatchLease {
+                resource_id: "grid".into(),
+                lease_id: "sdk-grid-lease".into(),
+                use_kind: crate::capability_dispatch::SdkLeaseUse::Exclusive,
+                epoch: Some(1),
+                scope_kind: SdkLeaseScopeKind::Session,
+                scope: SdkLeaseScope::Qualified(QualifiedRef {
+                    mesh: "mesh-a".into(),
+                    id: "session-1".into(),
+                }),
+            }],
+            ozma_workload_id: "workload-1".into(),
+            ozma_resource_lease_id: "resource-lease-1".into(),
+            ozma_resource_fencing_epoch: 1,
+        };
+        let mut dispatch_store = CapabilityDispatchStore::open(&dispatch_path).unwrap();
+        dispatch_store.prepare("prepare-1", record).unwrap();
+        drop(dispatch_store);
+
+        let mut dispatch_owner = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        let dispatch = dispatch_owner.resolve_for_control("dispatch-1").unwrap();
+        let context = AuthorizedCapabilityControl {
+            controller: ControllerPeerContext {
+                controller_id: "controller-east".into(),
+                peer_uid: 41001,
+                peer_gid: 41001,
+                operation: CapabilityControlOperation::Start,
+                dispatch_id: "dispatch-1".into(),
+            },
+            dispatch,
+            authorization_provider: QualifiedRef {
+                mesh: "test-mesh".into(),
+                id: "test-provider".into(),
+            },
+        };
+        let receipts = O1EndpointReceiptJournal::open(directory.join("receipts.json")).unwrap();
+        let mut handler = RuntimeO1Handler::authorized(receipts);
+        let mut workloads =
+            crate::workload::LocalWorkloadStore::open(directory.join("workloads.json")).unwrap();
+        let before = workloads.snapshot().clone();
+        let mut settings =
+            crate::private_settings::PrivateSettingsStore::open(directory.join("settings.json"))
+                .unwrap();
+        let mut runtime =
+            crate::broker_runtime::RuntimeHandler::new(1, 0, "test", &mut workloads, &mut settings);
+        let request = CapabilityControlRequest {
+            schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+            request_id: "start-denied-retry".into(),
+            operation: CapabilityControlOperation::Start,
+            context: CapabilityControlContext {
+                ozmad_control_authorization: OzmadControlAuthorizationContext::test_context(),
+            },
+            payload: CapabilityDispatchTarget {
+                dispatch_id: "dispatch-1".into(),
+            },
+        };
+
+        assert_eq!(
+            handler.handle_with_dispatch_owner(
+                &mut dispatch_owner,
+                &mut runtime,
+                &context,
+                &request,
+            ),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            handler.handle_with_dispatch_owner(
+                &mut dispatch_owner,
+                &mut runtime,
+                &context,
+                &request,
+            ),
+            Err(BrokerFault::Denied)
+        );
+        let request_bytes = request.receipt_identity_bytes().unwrap();
+        assert!(matches!(
+            handler
+                .receipts
+                .as_mut()
+                .unwrap()
+                .begin(
+                    &context.receipt_scope().unwrap(),
+                    &request.request_id,
+                    &request_bytes,
+                )
+                .unwrap(),
+            O1ReceiptBegin::Replay(_)
+        ));
+        drop(runtime);
+        assert_eq!(workloads.snapshot(), &before);
+        drop(handler);
+        drop(dispatch_owner);
+        drop(workloads);
         fs::remove_dir_all(directory).unwrap();
     }
 
