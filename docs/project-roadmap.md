@@ -9768,3 +9768,12 @@ The integrated source tree and O1 revocation retry fix were committed locally as
 `c340a48e1ac603d8a29ed12c058ad1f38f83cff8`. Post-commit preflight, ledger evidence-policy tests (5/5), and
 `git diff --check` passed. This is the consolidated local candidate; it has not
 received hosted CI and has not been pushed or published.
+
+A fresh read-only `git fetch origin main` left `origin/main` at
+`0090e2753f8263328bec5d56d12c07ec67ab8c3c`; local `main` remains ahead. A
+read-only `gh run list --limit 20` found no active runs. Latest green hosted O1
+run `49975609313` (`bb94e76d`) and native Windows SCM/2C run `49968692472`
+(`8ef3f9f`) are completed on older SHAs, so neither validates local candidate
+`c340a48e1ac603d8a29ed12c058ad1f38f83cff8`. Hosted validation of this exact
+candidate remains open pending an authorized CI-visible ref; no run was
+started, and no push or publication occurred.
