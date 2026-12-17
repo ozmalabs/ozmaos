@@ -7127,3 +7127,11 @@ recorded outcome; after rename the verified outcome and matching active/trial
 transition reopen atomically. This is local process-crash development evidence. It does not establish physical power-loss behavior, production boot
 authority, or full 3A qualification; kernel, signer, and health inputs remain
 provisional or synthetic and qualification remains `none`.
+
+Journal reopen now also validates signed trial-outcome semantics against the
+revision it resolves. An outcome cannot target its own or a future revision;
+when it is the latest mutation, approval must match the promoted active
+generation and rejection must leave its candidate neither active nor recovery.
+Adversarial vectors re-sign impossible states with the test outcome key and
+require fail-closed reopen; a valid older rejection remains admissible after a
+later trial begins.

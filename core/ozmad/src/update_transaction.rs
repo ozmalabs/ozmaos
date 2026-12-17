@@ -368,6 +368,33 @@ impl UpdateTransaction {
         }
         if let Some(outcome) = &journal.last_trial_outcome {
             outcome.verify_with_trust(&trust.trial_outcome_signer)?;
+            if outcome.based_on_revision >= journal.revision {
+                return Err(UpdateError::InvalidJournal);
+            }
+            // When this is the most recent journal mutation, enforce the
+            // transition that apply_trial_outcome can actually publish.
+            // Older outcomes are retained across later begin/commit/rollback
+            // mutations, so their resulting state can no longer be inferred.
+            if outcome.based_on_revision.checked_add(1) == Some(journal.revision) {
+                let consistent = match outcome.decision {
+                    TrialOutcomeDecision::HealthApproved => {
+                        journal.trial.is_none()
+                            && journal.active.generation_id == outcome.generation_id
+                            && journal
+                                .active
+                                .artifact_sha256
+                                .eq_ignore_ascii_case(&outcome.artifact_sha256)
+                    }
+                    TrialOutcomeDecision::HealthRejected => {
+                        journal.trial.is_none()
+                            && journal.active.generation_id != outcome.generation_id
+                            && journal.recovery.generation_id != outcome.generation_id
+                    }
+                };
+                if !consistent {
+                    return Err(UpdateError::InvalidJournal);
+                }
+            }
         }
         if journal.active.generation_id == journal.recovery.generation_id
             || journal.trial.as_ref().is_some_and(|trial| {
@@ -928,6 +955,12 @@ mod tests {
         outcome
     }
 
+    fn resign_outcome(outcome: &mut TrialOutcomeAttestation, key: &SigningKey) {
+        let mut seed = *key.verifying_key().as_bytes();
+        seed[0] ^= 0xa5;
+        outcome.sign_with_ml_dsa_seed(&seed).unwrap();
+    }
+
     fn test_trust(public_key: [u8; 32]) -> UpdateTrust {
         let mut outcome_seed = public_key;
         outcome_seed[0] ^= 0xa5;
@@ -1289,6 +1322,69 @@ mod tests {
                 assert!(leftovers.is_empty(), "{action}/{boundary}: {leftovers:?}");
                 fs::remove_dir_all(dir).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn reopen_rejects_signed_trial_outcomes_inconsistent_with_latest_transition() {
+        for variant in [
+            "revision-not-before-commit",
+            "approval-not-promoted",
+            "rejection-target-is-active",
+        ] {
+            let (path, dir, key) = setup(variant);
+            let active = intent(&dir, "active", b"active", &key);
+            let recovery = intent(&dir, "recovery", b"recovery", &key);
+            let candidate = intent(&dir, "candidate", b"candidate", &key);
+            let owner = unsafe { libc::geteuid() };
+            let mut transaction = initialize(
+                &path,
+                owner,
+                key.verifying_key().to_bytes(),
+                active.clone(),
+                recovery,
+            )
+            .unwrap();
+            transaction.begin_trial(candidate.clone()).unwrap();
+            let outcome = signed_outcome(
+                &transaction,
+                &candidate,
+                "valid-attempt",
+                TrialOutcomeDecision::HealthRejected,
+                &key,
+            );
+            transaction.apply_trial_outcome(outcome).unwrap();
+            drop(transaction);
+
+            let mut journal: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let mut outcome: TrialOutcomeAttestation =
+                serde_json::from_value(journal["last_trial_outcome"].clone()).unwrap();
+            match variant {
+                "revision-not-before-commit" => {
+                    outcome.based_on_revision = 3;
+                }
+                "approval-not-promoted" => {
+                    outcome.decision = TrialOutcomeDecision::HealthApproved;
+                }
+                "rejection-target-is-active" => {
+                    outcome.generation_id = active.generation_id.clone();
+                    outcome.artifact_sha256 = active.artifact_sha256.clone();
+                }
+                _ => unreachable!(),
+            }
+            resign_outcome(&mut outcome, &key);
+            journal["last_trial_outcome"] = serde_json::to_value(outcome).unwrap();
+            fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+            assert!(
+                matches!(
+                    open(&path, owner, key.verifying_key().to_bytes()),
+                    Err(UpdateError::InvalidJournal)
+                ),
+                "{variant}"
+            );
+            fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -1926,6 +2022,19 @@ mod tests {
         )
         .unwrap();
         transaction.begin_trial(second.clone()).unwrap();
+        drop(transaction);
+        let mut transaction = open(
+            &path,
+            unsafe { libc::geteuid() },
+            key.verifying_key().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(transaction.revision(), 4);
+        assert_eq!(transaction.trial_generation(), Some("candidate-two"));
+        assert_eq!(
+            transaction.last_trial_outcome().unwrap().generation_id,
+            "candidate-one"
+        );
         assert!(matches!(
             transaction.apply_trial_outcome(stale),
             Err(UpdateError::InvalidTrialOutcome)
