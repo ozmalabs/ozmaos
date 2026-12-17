@@ -9130,3 +9130,28 @@ No hosted workflow was active. Hosted O1 and 2C green runs remain on separate
 older SHAs, so this exact local HEAD is not hosted-green. The branch remains
 unpublished; no merge, tag or pin change. Existing 2C breadth and production
 O1 trust/composition and joined P2 gates remain open.
+
+
+### Current-source joined O1 adapter replay (2026-12-18)
+
+Built `o1-p2-dev-endpoint` with `--features qemu-smoke` from OzmaOS HEAD
+`0b0f602ccec3a2bbe4f479a7f758085a4341781e`; binary SHA-256
+`150bff17f4f70cc410c62dd25050c730c6e67405ae1e58ba7f8e70b9b97a1da3`. Ran
+the ignored `ozmad_o1_dev_endpoint` integration in the existing clean
+controller worktree at HEAD `18e8139c76eb7c60826092141eeb2989a4237f11`; 2/2
+passed. Retained audits are
+[logical-audit.json](evidence/o1-p2-current-2026-12-18/logical-audit.json)
+(SHA-256 `b868989424535b582b2c5c0466bc7a7d7b1e5b8de06f97fe4bce3ef7493bbaaf`)
+and
+[native-audit.json](evidence/o1-p2-current-2026-12-18/native-audit.json)
+(SHA-256 `65fd3089e0e1c49c95e0379263cb1048e8a949d12a59cc749220cb042fffc898`).
+
+Both runs show one committed start, one dropped reply with exact replay, one
+launch delivery and one fence. The native worker reached authenticated
+development readiness with at most one live owner and zero live owners after
+cleanup; its process exited. This is joined development evidence only: the
+authority is synthetic, A4 provider-effect grants are not enforced, the host
+backend is uncontained best-effort process-group mode, readiness uses a
+development resolver, same-owner endpoint restart/readmission is unsupported,
+and production artifact verification is absent. The P2 production gate remains
+open. No SDK lease work, branch, pin or hosted run changed.
