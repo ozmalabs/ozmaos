@@ -7951,6 +7951,29 @@ backend recovery, staged-fence receipt support, production O1 composition, SDK
 RL1 and Ozagia B3 integration remain open. Keep this ledger gate blocked and
 preserve all pins and approval gates; no hosted run, publication, merge or tag.
 
+### GE12 current integrated replay (2026-12-18)
+
+On local `main` HEAD `90ede00a3398393d0935de3e22ab2b17a6236ac4`,
+`resource_graph_lease::durable_tests` passed 13/13,
+`local_lease_coordinator::tests` passed 5/5, and
+`native_process::tests::reduced_memory_samples_survive_backend_restart_until_graph_receipt_commit`
+passed 1/1. These exercise renewal and fencing after restart, reservation
+release separately from measured reclamation, burst denial before lease
+creation, protected-service authorization after reopen, and sample retention
+through backend restart until receipt commit. The already-running
+`CI=true scripts/check.sh` completed successfully on this tree (workspace
+tests, SQLite checks, Clippy, release/musl builds and build-only guest helpers).
+
+Graphic Equalisation remains: recipient outcome is protected-service
+availability in the isolated model; contribution is the protected reserve,
+durable lease hold, fence/drain and restart-recoverable sample receipt;
+alternative cost is one 4 GiB request waiting for a competing claim to be
+fenced and drained, plus replay/recovery overhead. This is model and fixture
+evidence only: no live pressure was triggered and no physical shared-memory
+reclamation or real protected-service recovery is established. Production O1
+composition and SDK RL1/Ozagia B3 integration remain open. No hosted run,
+publication, merge, tag or pin change; existing approval gates remain intact.
+
 ### Consolidated CI candidate reconciliation (2026-12-17)
 
 After fetching `origin/main` at `0090e2753f8263328bec5d56d12c07ec67ab8c3c`,

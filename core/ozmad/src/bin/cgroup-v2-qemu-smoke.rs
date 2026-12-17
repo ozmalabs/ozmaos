@@ -403,16 +403,16 @@ fn run_native_backend_probe(workload_root: &Path) -> io::Result<()> {
                 pids_max: 8,
             },
         )
-        .map_err(|error| io::Error::other(error.to_string()))?;
+        .map_err(|error| io::Error::other(format!("native backend open: {error}")))?;
         let stop_id = WorkloadId::parse("native-stop")
             .map_err(|error| io::Error::other(error.to_string()))?;
         let running = native_desired(stop_id.clone(), 1, DesiredPhase::Running, &digest);
         backend
             .apply(&running)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+            .map_err(|error| io::Error::other(format!("native start apply: {error}")))?;
         if backend
             .inspect(&stop_id)
-            .map_err(|error| io::Error::other(error.to_string()))?
+            .map_err(|error| io::Error::other(format!("native start inspect: {error}")))?
             .phase
             != ObservedPhase::Running
         {
@@ -423,10 +423,10 @@ fn run_native_backend_probe(workload_root: &Path) -> io::Result<()> {
         let stopped = native_desired(stop_id.clone(), 2, DesiredPhase::Stopped, &digest);
         backend
             .apply(&stopped)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+            .map_err(|error| io::Error::other(format!("native stop apply: {error}")))?;
         if backend
             .inspect(&stop_id)
-            .map_err(|error| io::Error::other(error.to_string()))?
+            .map_err(|error| io::Error::other(format!("native stop inspect: {error}")))?
             .phase
             != ObservedPhase::Stopped
         {
@@ -439,11 +439,11 @@ fn run_native_backend_probe(workload_root: &Path) -> io::Result<()> {
         let natural = native_desired(natural_id.clone(), 1, DesiredPhase::Running, &digest);
         backend
             .apply(&natural)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+            .map_err(|error| io::Error::other(format!("native natural-exit apply: {error}")))?;
         thread::sleep(Duration::from_millis(1_500));
         if backend
             .inspect(&natural_id)
-            .map_err(|error| io::Error::other(error.to_string()))?
+            .map_err(|error| io::Error::other(format!("native natural-exit inspect: {error}")))?
             .phase
             != ObservedPhase::Failed
         {

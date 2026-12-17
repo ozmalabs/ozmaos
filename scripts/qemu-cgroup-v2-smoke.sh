@@ -42,9 +42,9 @@ if readelf -l "$PROBE" | grep -q INTERP; then
   echo 'expected a statically linked musl cgroup probe' >&2
   exit 1
 fi
-mkdir -p "$ROOTFS"/{proc,sys,tmp}
+mkdir -p "$ROOTFS"/{proc,sys,tmp,run}
 install -m 0555 "$PROBE" "$ROOTFS/init"
-chmod 0755 "$ROOTFS" "$ROOTFS/proc" "$ROOTFS/sys"
+chmod 0755 "$ROOTFS" "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/run"
 chmod 1777 "$ROOTFS/tmp"
 find "$ROOTFS" -exec touch -h -d '@0' {} +
 (

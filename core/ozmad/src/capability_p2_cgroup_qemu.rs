@@ -1846,12 +1846,12 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         false,
     )?;
     let capabilities = o1_success(&capabilities_result)?;
-    if capabilities["enforcement"]["trusted_artifact_verification"] != "hard"
-        || capabilities["enforcement"]["process_tree_containment"] != "hard"
+    if capabilities["trusted_artifact_verification"] != "hard"
+        || capabilities["process_tree_containment"] != "hard"
     {
-        return Err(invalid(
-            "O1 capability report does not reflect hard cgroup enforcement",
-        ));
+        return Err(io::Error::other(format!(
+            "O1 capability report does not reflect hard cgroup enforcement: {capabilities}"
+        )));
     }
     eprintln!("p2-cgroup-o1-capabilities=trusted_artifact_verification:hard,process_tree_containment:hard");
 
