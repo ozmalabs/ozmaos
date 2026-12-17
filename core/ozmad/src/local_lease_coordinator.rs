@@ -82,6 +82,20 @@ pub trait LocalLeaseBackend {
         lease: &ResourceLease,
         command: &FenceCommand,
     ) -> Result<Option<FenceAcknowledgement>, String>;
+
+    /// Optional host measurements captured around a successful contained
+    /// drain. Implementations without a cgroup accounting source report none.
+    fn reclamation_samples(
+        &self,
+        _lease: &ResourceLease,
+    ) -> Option<(
+        crate::cgroup_v2::MemorySample,
+        crate::cgroup_v2::MemorySample,
+    )> {
+        None
+    }
+
+    fn clear_reclamation_samples(&mut self, _lease: &ResourceLease) {}
 }
 
 /// Adapter for the local native process backend. Starts are accepted only
@@ -235,6 +249,23 @@ impl LocalLeaseBackend for NativeProcessLeaseBackend<'_> {
             Ok(None)
         }
     }
+
+    fn reclamation_samples(
+        &self,
+        lease: &ResourceLease,
+    ) -> Option<(
+        crate::cgroup_v2::MemorySample,
+        crate::cgroup_v2::MemorySample,
+    )> {
+        let id = WorkloadId::parse(lease.lease_id.clone()).ok()?;
+        self.backend.reclamation_samples(&id)
+    }
+
+    fn clear_reclamation_samples(&mut self, lease: &ResourceLease) {
+        if let Ok(id) = WorkloadId::parse(lease.lease_id.clone()) {
+            self.backend.clear_reclamation_samples(&id);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -380,6 +411,22 @@ impl LocalLeaseCoordinator {
             return Ok(StopDisposition::PendingFenceOrDrain);
         };
         if self.confirm_fence(&command, &acknowledgement)? {
+            let released = self
+                .leases
+                .lease(&command.lease_id)
+                .cloned()
+                .ok_or(LocalLeaseCoordinatorError::LeaseNotActive)?;
+            if let Some((before, after)) = backend.reclamation_samples(&released) {
+                if let Ok(receipt) = crate::resource_graph_lease::RetainedMemoryReclamationReceipt::from_cgroup_samples(
+                    &released,
+                    &released.lease_id,
+                    &before,
+                    &after,
+                ) {
+                    self.leases.record_reclamation_receipt(receipt)?;
+                }
+                backend.clear_reclamation_samples(&released);
+            }
             Ok(StopDisposition::Released)
         } else {
             Ok(StopDisposition::PendingFenceOrDrain)
@@ -472,6 +519,13 @@ impl LocalLeaseCoordinator {
     pub fn lease(&self, lease_id: &str) -> Option<&ResourceLease> {
         self.leases.lease(lease_id)
     }
+
+    pub fn reclamation_receipt(
+        &self,
+        lease_id: &str,
+    ) -> Option<&crate::resource_graph_lease::RetainedMemoryReclamationReceipt> {
+        self.leases.reclamation_receipt(lease_id)
+    }
 }
 
 #[cfg(test)]
@@ -497,6 +551,10 @@ mod tests {
         wrong_node_ack: bool,
         start_error_after_effect: bool,
         fence_calls: Vec<FenceCommand>,
+        reclamation_samples: Option<(
+            crate::cgroup_v2::MemorySample,
+            crate::cgroup_v2::MemorySample,
+        )>,
     }
 
     impl LocalLeaseBackend for FakeBackend {
@@ -529,6 +587,20 @@ mod tests {
                 accepted_token: command.required_token,
                 outstanding_effects_drained: true,
             }))
+        }
+
+        fn reclamation_samples(
+            &self,
+            _lease: &ResourceLease,
+        ) -> Option<(
+            crate::cgroup_v2::MemorySample,
+            crate::cgroup_v2::MemorySample,
+        )> {
+            self.reclamation_samples.clone()
+        }
+
+        fn clear_reclamation_samples(&mut self, _lease: &ResourceLease) {
+            self.reclamation_samples = None;
         }
     }
 
@@ -632,6 +704,87 @@ mod tests {
                 .unwrap();
         }
         graph
+    }
+
+    fn open_graph_at_boot(
+        path: &std::path::Path,
+        boot: &str,
+        now_ms: u64,
+    ) -> DurableResourceGraphLeaseModel {
+        crate::test_support::retry_fork_inherited_lock(
+            || {
+                DurableResourceGraphLeaseModel::open_for_boot(
+                    path,
+                    unsafe { libc::geteuid() },
+                    8,
+                    boot.to_owned(),
+                    now_ms,
+                )
+            },
+            |error| matches!(error, ResourceGraphJournalError::Io(io) if io.kind() == std::io::ErrorKind::AddrInUse),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn successful_native_style_drain_persists_sampled_reclamation_without_extra_capacity() {
+        let directory = temp_dir();
+        let journal_path = directory.join("leases.json");
+        let boot = "11111111-2222-4333-8444-555555555555";
+        let mut graph = open_graph_at_boot(&journal_path, boot, 10);
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-a".into(),
+                budget: capacity(1000, 1024, 10),
+                observed_at_ms: 10,
+                age_ms_at_receipt: None,
+            })
+            .unwrap();
+        let mut backend = FakeBackend::default();
+        let before = crate::cgroup_v2::MemorySample {
+            cgroup_dev: 7,
+            cgroup_ino: 21,
+            boot_id: boot.into(),
+            boottime_ns: 100,
+            current_bytes: 4096,
+            populated: true,
+        };
+        let after = crate::cgroup_v2::MemorySample {
+            boottime_ns: 200,
+            current_bytes: 2048,
+            populated: false,
+            ..before.clone()
+        };
+        backend.reclamation_samples = Some((before, after));
+        let mut coordinator = LocalLeaseCoordinator::new(graph);
+        let lease = coordinator
+            .submit(&mut backend, request(), 10, 100)
+            .unwrap();
+        assert_eq!(
+            coordinator
+                .stop(&mut backend, &lease.lease_id, 110)
+                .unwrap(),
+            StopDisposition::Released
+        );
+        let receipt = coordinator
+            .reclamation_receipt(&lease.lease_id)
+            .unwrap()
+            .clone();
+        assert_eq!(receipt.reclaimed_bytes, 2048);
+        assert_eq!(
+            coordinator.held_capacity("node-a"),
+            Some(capacity(1000, 1024, 10))
+        );
+        drop(coordinator);
+
+        let graph = open_graph_at_boot(&journal_path, boot, 111);
+        assert_eq!(graph.reclamation_receipt(&lease.lease_id), Some(&receipt));
+        assert_eq!(
+            graph.held_capacity("node-a"),
+            Some(capacity(1000, 1024, 10))
+        );
+        drop(graph);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

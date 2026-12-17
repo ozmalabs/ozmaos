@@ -7882,3 +7882,33 @@ not prove that every shared allocation was freed. Protected-service behavior
 remains a model replay, and production O1 composition, SDK RL1 integration,
 and Ozagia B3 integration remain open. No live pressure, publication, merge,
 tag, or pin change.
+
+### GE12 native cgroup stop to durable receipt path (2026-12-17)
+
+The contained `NativeProcessBackend` now takes a best-effort `memory.current`
+sample immediately before killing the workload cgroup and another after the
+cgroup reports empty, before removing its directory. `NativeProcessLeaseBackend`
+exposes those paired samples to `LocalLeaseCoordinator`. After the durable
+lease graph accepts the exact fence/drain acknowledgement and releases the
+reservation, the coordinator builds and records the measured reclamation
+receipt. A non-reducing or invalid sample creates no reclamation receipt and
+cannot affect admission. Samples remain available in the current backend
+process if receipt persistence fails, allowing an exact stop retry to persist
+the receipt.
+
+The coordinator composition regression
+`local_lease_coordinator::tests::successful_native_style_drain_persists_sampled_reclamation_without_extra_capacity`
+passed and verified durable receipt reopen with unchanged capacity. The native
+adapter lifecycle test passed. `scripts/preflight.sh` and
+`CI=true scripts/check.sh` passed on the same worktree, including workspace
+tests, 26 SQLite tests, Clippy, release/musl builds and build-only helpers.
+This was fixture evidence: no real cgroup was pressured or sampled, and no QEMU
+guest was booted.
+
+The receipt is still lost if the supervisor process crashes after the backend
+sample and before the graph journal commits; the sample pair currently lives
+in backend memory. The staged fence API does not yet have an equivalent receipt
+commit helper. Production O1 does not yet construct this
+`LocalLeaseCoordinator`/`NativeProcessLeaseBackend` owner, and QEMU/other
+backends expose no host cgroup memory measurement. No physical shared-page
+reclamation or protected-service backend recovery is established.

@@ -258,6 +258,13 @@ pub struct NativeProcessBackend {
     pending_launches: BTreeMap<WorkloadId, LaunchSecret>,
     pending_adoption_bindings: BTreeMap<WorkloadId, AdoptionBinding>,
     recovered_uncertain: BTreeSet<WorkloadId>,
+    reclamation_samples: BTreeMap<
+        WorkloadId,
+        (
+            crate::cgroup_v2::MemorySample,
+            crate::cgroup_v2::MemorySample,
+        ),
+    >,
     // A fully identity-checked process can be held by pidfd while recovery
     // waits for the separate worker reconnect/adoption proof. Holding it does
     // not grant a worker session or permit effects.
@@ -606,6 +613,7 @@ impl NativeProcessBackend {
             pending_launches: BTreeMap::new(),
             pending_adoption_bindings: BTreeMap::new(),
             recovered_uncertain,
+            reclamation_samples: BTreeMap::new(),
             held_recovery: BTreeMap::new(),
             stop_grace,
             cgroup: None,
@@ -1087,7 +1095,22 @@ impl NativeProcessBackend {
         Ok(())
     }
 
+    pub(crate) fn reclamation_samples(
+        &self,
+        id: &WorkloadId,
+    ) -> Option<(
+        crate::cgroup_v2::MemorySample,
+        crate::cgroup_v2::MemorySample,
+    )> {
+        self.reclamation_samples.get(id).cloned()
+    }
+
+    pub(crate) fn clear_reclamation_samples(&mut self, id: &WorkloadId) {
+        self.reclamation_samples.remove(id);
+    }
+
     fn stop_owned_child(&mut self, id: &WorkloadId) -> Result<bool, WorkloadError> {
+        self.reclamation_samples.remove(id);
         if self.adopted.contains_key(id) {
             let (revision, alive, populated) = {
                 let adopted = self.adopted.get(id).ok_or(WorkloadError::CorruptState)?;
@@ -1129,12 +1152,17 @@ impl NativeProcessBackend {
                 self.adopted.insert(id.clone(), adopted);
                 return Err(error);
             }
+            let before_sample = adopted.cgroup.sample_memory().ok();
             if let Err(error) = adopted.cgroup.kill_members_and_wait(Duration::from_secs(5)) {
                 self.adopted.insert(id.clone(), adopted);
                 self.mark_uncertain(id, revision)?;
                 return Err(WorkloadError::Backend(format!(
                     "adopted cgroup stop failed: {error}"
                 )));
+            }
+            let after_sample = adopted.cgroup.sample_memory().ok();
+            if let (Some(before), Some(after)) = (before_sample, after_sample) {
+                self.reclamation_samples.insert(id.clone(), (before, after));
             }
             if let Err(error) = adopted.cgroup.remove_if_empty_in_place() {
                 self.adopted.insert(id.clone(), adopted);
@@ -1148,9 +1176,14 @@ impl NativeProcessBackend {
             return Ok(false);
         };
         if let Some(cgroup) = active.cgroup.take() {
+            let before_sample = cgroup.sample_memory().ok();
             let result = cgroup.kill_and_reap_timeout(&mut active.child, Duration::from_secs(5));
             match result {
                 Ok(_) => {
+                    let after_sample = cgroup.sample_memory().ok();
+                    if let (Some(before), Some(after)) = (before_sample, after_sample) {
+                        self.reclamation_samples.insert(id.clone(), (before, after));
+                    }
                     cgroup.remove_if_empty()?;
                     self.mark_stopped(id, active.revision)?;
                     return Ok(true);
