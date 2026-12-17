@@ -3,7 +3,9 @@
 //! Observations are signed by the node key named by their public-key
 //! fingerprint and accepted only with a current membership credential scoped
 //! for publication. The ingestor persists each node's monotonic sequence with
-//! its capacity observation. It has no remote transport or mesh-wide
+//! its capacity observation. Signed Unix time is verified against wall time,
+//! then its accepted age is projected into the paired process-monotonic epoch
+//! used by resource graph leases. It has no remote transport or mesh-wide
 //! authority.
 
 use crate::enrollment::EnrollmentIdentity;
@@ -82,6 +84,7 @@ pub enum ResourceObservationError {
     ScopeDenied,
     FutureObservation,
     StaleObservation,
+    MonotonicUnderflow,
     TimeOutOfRange,
 }
 
@@ -109,12 +112,14 @@ pub(crate) struct VerifiedResourceBudgetObservation {
 /// Verify signed node capacity without selecting a separate journal. Runtime
 /// admission can use this result to commit through its existing lease
 /// coordinator, keeping observations and reservations under one graph owner.
+/// `now` and `monotonic_now_ms` must be a paired sample from the same instant.
 pub(crate) fn verify_signed_observation(
     membership_verifier: &PinnedMembershipVerifier,
     revocations: &RevocationJournal,
     membership: &SignedMembershipCredential,
     observation: &SignedResourceObservation,
     now: SystemTime,
+    monotonic_now_ms: u64,
     max_age_ms: u64,
 ) -> Result<VerifiedResourceBudgetObservation, ResourceObservationError> {
     if max_age_ms == 0 || max_age_ms > MAX_FRESHNESS_WINDOW_MS {
@@ -134,11 +139,18 @@ pub(crate) fn verify_signed_observation(
     if now_ms - observation.observed_at_unix_ms > max_age_ms {
         return Err(ResourceObservationError::StaleObservation);
     }
+    let observation_age_ms = now_ms - observation.observed_at_unix_ms;
+    let monotonic_observed_at_ms = monotonic_now_ms
+        .checked_sub(observation_age_ms)
+        .ok_or(ResourceObservationError::MonotonicUnderflow)?;
     Ok(VerifiedResourceBudgetObservation {
         observation: ResourceBudgetObservation {
             node_id: observation.identity.node_id.0.clone(),
             budget: observation.budget,
-            observed_at_ms: observation.observed_at_unix_ms,
+            // Signatures and freshness use Unix time, while graph leases use
+            // the current process monotonic epoch. Preserve the verified age
+            // without persisting a wall-clock timestamp into that graph.
+            observed_at_ms: monotonic_observed_at_ms,
         },
         sequence: observation.sequence,
     })
@@ -157,13 +169,15 @@ impl ResourceObservationIngestor {
         }
     }
 
-    /// Verify node signature, membership scope/revocation, freshness, then
+    /// Verify node signature, membership scope/revocation and wall-clock
+    /// freshness, project the accepted age into `monotonic_now_ms`, then
     /// atomically commit per-node sequence and capacity state.
     pub fn ingest(
         &mut self,
         membership: &SignedMembershipCredential,
         observation: &SignedResourceObservation,
         now: SystemTime,
+        monotonic_now_ms: u64,
         max_age_ms: u64,
     ) -> Result<(), ResourceObservationError> {
         let verified = verify_signed_observation(
@@ -172,6 +186,7 @@ impl ResourceObservationIngestor {
             membership,
             observation,
             now,
+            monotonic_now_ms,
             max_age_ms,
         )?;
         self.graph
@@ -375,7 +390,7 @@ mod tests {
         {
             let mut service = ingestor(&fixture);
             service
-                .ingest(&fixture.credential, &first, fixture.now, 5000)
+                .ingest(&fixture.credential, &first, fixture.now, 100, 5000)
                 .unwrap();
             assert_eq!(service.observation_sequence("node-a"), Some(1));
             assert_eq!(
@@ -390,7 +405,7 @@ mod tests {
         let mut service = ingestor(&fixture);
         assert_eq!(service.observation_sequence("node-a"), Some(1));
         assert!(matches!(
-            service.ingest(&fixture.credential, &first, fixture.now, 5000),
+            service.ingest(&fixture.credential, &first, fixture.now, 200, 5000),
             Err(ResourceObservationError::Graph(
                 ResourceGraphJournalError::Model(
                     crate::resource_graph_lease::ResourceLeaseError::ObservationSequenceRollback
@@ -399,10 +414,32 @@ mod tests {
         ));
         let second = signed_observation(&fixture.node, 2, now_ms, 3000);
         service
-            .ingest(&fixture.credential, &second, fixture.now, 5000)
+            .ingest(&fixture.credential, &second, fixture.now, 200, 5000)
             .unwrap();
         assert_eq!(service.observation_sequence("node-a"), Some(2));
         assert_eq!(service.held_capacity("node-a").unwrap().cpu_millis, 3000);
+        drop(service);
+        drop(fixture.node);
+        fs::remove_dir_all(fixture.directory).unwrap();
+    }
+
+    #[test]
+    fn verified_wall_clock_age_maps_into_the_monotonic_graph_epoch() {
+        let fixture = build_fixture(&[PUBLISH_SCOPE]);
+        let now_unix_ms = unix_millis(fixture.now).unwrap();
+        let observation = signed_observation(&fixture.node, 1, now_unix_ms - 250, 2000);
+        let service = ingestor(&fixture);
+        let verified = verify_signed_observation(
+            &service.membership,
+            &service.revocations,
+            &fixture.credential,
+            &observation,
+            fixture.now,
+            1000,
+            5000,
+        )
+        .unwrap();
+        assert_eq!(verified.observation.observed_at_ms, 750);
         drop(service);
         drop(fixture.node);
         fs::remove_dir_all(fixture.directory).unwrap();
@@ -415,15 +452,33 @@ mod tests {
         let mut service = ingestor(&fixture);
         let stale = signed_observation(&fixture.node, 1, now_ms - 5001, 2000);
         assert!(matches!(
-            service.ingest(&fixture.credential, &stale, fixture.now, 5000),
+            service.ingest(&fixture.credential, &stale, fixture.now, 100, 5000),
             Err(ResourceObservationError::StaleObservation)
+        ));
+        assert_eq!(service.observation_sequence("node-a"), None);
+
+        let future = signed_observation(&fixture.node, 1, now_ms + 1, 2000);
+        assert!(matches!(
+            service.ingest(&fixture.credential, &future, fixture.now, 100, 5000),
+            Err(ResourceObservationError::FutureObservation)
+        ));
+        let too_old_for_epoch = signed_observation(&fixture.node, 1, now_ms - 500, 2000);
+        assert!(matches!(
+            service.ingest(
+                &fixture.credential,
+                &too_old_for_epoch,
+                fixture.now,
+                100,
+                5000
+            ),
+            Err(ResourceObservationError::MonotonicUnderflow)
         ));
         assert_eq!(service.observation_sequence("node-a"), None);
 
         let mut tampered = signed_observation(&fixture.node, 1, now_ms, 2000);
         tampered.budget.cpu_millis = 9000;
         assert!(matches!(
-            service.ingest(&fixture.credential, &tampered, fixture.now, 5000),
+            service.ingest(&fixture.credential, &tampered, fixture.now, 100, 5000),
             Err(ResourceObservationError::InvalidSignature)
         ));
         assert_eq!(service.observation_sequence("node-a"), None);
@@ -432,7 +487,7 @@ mod tests {
         let mut limited_service = ingestor(&limited);
         let no_scope = signed_observation(&limited.node, 1, now_ms, 2000);
         assert!(matches!(
-            limited_service.ingest(&limited.credential, &no_scope, limited.now, 5000),
+            limited_service.ingest(&limited.credential, &no_scope, limited.now, 100, 5000),
             Err(ResourceObservationError::ScopeDenied)
         ));
         assert_eq!(limited_service.observation_sequence("node-a"), None);

@@ -911,7 +911,10 @@ fn subtract_reservations<'a>(
     }
 }
 
-fn validate_request(
+/// Validate a resource lease request without mutating graph state. This lets
+/// composed admission owners reject malformed input before committing a local
+/// capacity hold.
+pub fn validate_resource_lease_request(
     request: &ResourceLeaseRequest,
     max_observation_age_ms: u64,
 ) -> Result<(), ResourceLeaseError> {
@@ -934,6 +937,13 @@ fn validate_request(
         return Err(ResourceLeaseError::InvalidRequest);
     }
     Ok(())
+}
+
+fn validate_request(
+    request: &ResourceLeaseRequest,
+    max_observation_age_ms: u64,
+) -> Result<(), ResourceLeaseError> {
+    validate_resource_lease_request(request, max_observation_age_ms)
 }
 
 fn valid_vector(vector: ResourceVector) -> bool {
@@ -1268,6 +1278,123 @@ mod durable_tests {
                 observed_at_ms: 10,
             })
             .unwrap();
+    }
+
+    #[test]
+    fn fenced_release_returns_reservation_without_claiming_memory_reclamation() {
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        let mut graph = open_after_fork(&path, owner_uid, 8).unwrap();
+        observe(&mut graph);
+        let lease = graph
+            .grant(request("release-only", capacity(400, 512, 4)), 10, 100)
+            .unwrap();
+        assert_eq!(graph.held_capacity("node-a"), Some(capacity(600, 512, 6)));
+        let fence = graph.begin_fence(&lease.lease_id, 110).unwrap();
+        assert!(graph
+            .confirm_fence(
+                &fence,
+                &FenceAcknowledgement {
+                    node_id: "node-a".into(),
+                    accepted_token: fence.required_token,
+                    outstanding_effects_drained: true,
+                },
+            )
+            .unwrap());
+        assert_eq!(
+            graph.lease(&lease.lease_id).unwrap().phase,
+            LeasePhase::Released {
+                fenced_at_token: fence.required_token
+            }
+        );
+        // Reservation headroom is bookkeeping; this model has no measured
+        // retained-byte source or reclamation receipt.
+        assert_eq!(
+            graph.held_capacity("node-a"),
+            Some(capacity(1000, 1024, 10))
+        );
+        drop(graph);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn protected_service_survives_burst_reopen_and_admission_denies_before_lease_creation() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        let mut graph = open_after_fork(&path, owner_uid, 16).unwrap();
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-a".into(),
+                // This is effective model capacity after a one-time reserve.
+                budget: capacity(3000, 18 * GIB, 8),
+                observed_at_ms: 10,
+            })
+            .unwrap();
+        let mut protected_request = request("protected-service", capacity(500, 2 * GIB, 1));
+        protected_request.owner = "protected.service".into();
+        let protected = graph.grant(protected_request, 10, 50).unwrap();
+
+        let mut admitted_burst = Vec::new();
+        for index in 1..=5 {
+            let mut burst_request = request(&format!("burst-{index}"), capacity(500, 4 * GIB, 1));
+            burst_request.owner = "bulk.client".into();
+            match graph.grant(burst_request, 10 + index, 50) {
+                Ok(lease) => admitted_burst.push(lease),
+                Err(ResourceGraphJournalError::Model(ResourceLeaseError::NoEligibleNode)) => {
+                    assert_eq!(index, 5);
+                    assert_eq!(graph.lease("lease-6"), None);
+                }
+                other => panic!("unexpected burst admission result: {other:?}"),
+            }
+        }
+        assert_eq!(admitted_burst.len(), 4);
+        assert_eq!(graph.held_capacity("node-a"), Some(capacity(500, 0, 3)));
+        assert!(graph.authorize(
+            &protected.lease_id,
+            "node-a",
+            protected.fencing_token,
+            "start",
+            20,
+        ));
+        drop(graph);
+
+        let mut graph = open_after_fork(&path, owner_uid, 16).unwrap();
+        assert_eq!(graph.lease(&protected.lease_id), Some(&protected));
+        assert_eq!(graph.held_capacity("node-a"), Some(capacity(500, 0, 3)));
+        assert!(graph.authorize(
+            &protected.lease_id,
+            "node-a",
+            protected.fencing_token,
+            "start",
+            20,
+        ));
+        let released = &admitted_burst[0];
+        let fence = graph.begin_fence(&released.lease_id, 30).unwrap();
+        assert!(graph
+            .confirm_fence(
+                &fence,
+                &FenceAcknowledgement {
+                    node_id: "node-a".into(),
+                    accepted_token: fence.required_token,
+                    outstanding_effects_drained: true,
+                },
+            )
+            .unwrap());
+        let mut retry = request("burst-5", capacity(500, 4 * GIB, 1));
+        retry.owner = "bulk.client".into();
+        assert!(graph.grant(retry, 31, 50).is_ok());
+        assert!(graph.authorize(
+            &protected.lease_id,
+            "node-a",
+            protected.fencing_token,
+            "start",
+            31,
+        ));
+        drop(graph);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

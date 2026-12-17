@@ -140,7 +140,9 @@ pub struct StoragePoolObservation {
 }
 
 impl LocalAdmissionRequest {
-    fn validate(&self) -> Result<(), AdmissionError> {
+    /// Validate an admission request without recording a decision. Composed
+    /// owners use this before persisting an external reservation intent.
+    pub fn validate(&self) -> Result<(), AdmissionError> {
         if !valid_token(&self.request_id, MAX_REQUEST_ID_BYTES)
             || !valid_token(&self.workload_id, MAX_WORKLOAD_ID_BYTES)
         {
@@ -597,6 +599,15 @@ impl<C: MonotonicClock> LocalAdmissionController<C> {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Read the controller's monotonic time source while enforcing its
+    /// nonregression invariant. Composed journals use this clock domain when
+    /// calculating shared lease deadlines.
+    pub fn monotonic_now_ms(&mut self) -> Result<u64, AdmissionError> {
+        let before = self.state();
+        let result = self.checked_now();
+        self.finish(before, result)
     }
 
     /// Replace the local observed capacity snapshot using compare-and-set.

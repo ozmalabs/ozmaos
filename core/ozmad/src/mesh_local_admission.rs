@@ -65,6 +65,8 @@ pub struct TrustedMeshLeaseStopContext<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct LocalAdmissionTime {
     pub now: SystemTime,
+    /// Monotonic sample paired with `now`; the resource graph persists this
+    /// epoch for observation freshness and lease expiration comparisons.
     pub now_ms: u64,
     pub max_observation_age_ms: u64,
 }
@@ -217,12 +219,14 @@ impl MeshLocalAdmission {
     /// Verify and commit a signed capacity observation through this
     /// admission service's lease coordinator. This keeps observation sequence
     /// and capacity data in the same durable resource graph used by placement;
-    /// callers must still provide the node credential from a trusted source.
+    /// callers must still provide the node credential from a trusted source
+    /// and a monotonic sample paired with the wall-clock verification time.
     pub fn ingest_resource_observation(
         &mut self,
         credential: &SignedMembershipCredential,
         observation: &crate::resource_observation::SignedResourceObservation,
         now: SystemTime,
+        monotonic_now_ms: u64,
         max_age_ms: u64,
     ) -> Result<(), MeshLocalAdmissionError> {
         let verified = crate::resource_observation::verify_signed_observation(
@@ -231,6 +235,7 @@ impl MeshLocalAdmission {
             credential,
             observation,
             now,
+            monotonic_now_ms,
             max_age_ms,
         )?;
         self.anchor_current_head()?;
@@ -932,10 +937,16 @@ impl MeshWorkloadService<'_> {
         credential: &SignedMembershipCredential,
         observation: &crate::resource_observation::SignedResourceObservation,
         now: SystemTime,
+        monotonic_now_ms: u64,
         max_age_ms: u64,
     ) -> Result<(), MeshWorkloadError> {
-        self.admission
-            .ingest_resource_observation(credential, observation, now, max_age_ms)?;
+        self.admission.ingest_resource_observation(
+            credential,
+            observation,
+            now,
+            monotonic_now_ms,
+            max_age_ms,
+        )?;
         Ok(())
     }
 
@@ -4340,7 +4351,10 @@ pub(crate) mod tests {
                 Sha256::digest(node_key.verifying_key().to_bytes())
             )),
         };
-        let now_ms = fixtures.now.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let observation_now_unix_ms =
+            fixtures.now.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let observation_timestamp_ms = observation_now_unix_ms - 25;
+        let monotonic_now_ms = 100;
         let credential = signed_credential(
             &fixtures.membership_key,
             &identity,
@@ -4360,7 +4374,7 @@ pub(crate) mod tests {
             &node_key,
             identity.clone(),
             1,
-            now_ms,
+            observation_timestamp_ms,
             ResourceVector {
                 cpu_millis: 100,
                 memory_bytes: 1024,
@@ -4373,6 +4387,7 @@ pub(crate) mod tests {
                 &denied_credential,
                 &denied_observation,
                 fixtures.now,
+                monotonic_now_ms,
                 5000,
             ),
             Err(MeshWorkloadError::Admission(
@@ -4382,7 +4397,13 @@ pub(crate) mod tests {
             ))
         ));
         service
-            .ingest_resource_observation(&credential, &denied_observation, fixtures.now, 5000)
+            .ingest_resource_observation(
+                &credential,
+                &denied_observation,
+                fixtures.now,
+                monotonic_now_ms,
+                5000,
+            )
             .unwrap();
         assert_eq!(
             service.held_capacity("node-local"),
@@ -4417,7 +4438,7 @@ pub(crate) mod tests {
         };
         let time = LocalAdmissionTime {
             now: fixtures.now,
-            now_ms,
+            now_ms: monotonic_now_ms,
             max_observation_age_ms: 5000,
         };
         let mut backend = FakeCgroupBackend::default();
@@ -4430,7 +4451,7 @@ pub(crate) mod tests {
             &node_key,
             identity,
             2,
-            now_ms,
+            observation_timestamp_ms,
             ResourceVector {
                 cpu_millis: 1000,
                 memory_bytes: 2048,
@@ -4439,8 +4460,19 @@ pub(crate) mod tests {
         )
         .unwrap();
         service
-            .ingest_resource_observation(&credential, &adequate_observation, fixtures.now, 5000)
+            .ingest_resource_observation(
+                &credential,
+                &adequate_observation,
+                fixtures.now,
+                monotonic_now_ms + 2,
+                5000,
+            )
             .unwrap();
+        let time = LocalAdmissionTime {
+            now: fixtures.now,
+            now_ms: monotonic_now_ms + 2,
+            max_observation_age_ms: 5000,
+        };
         let started = service
             .submit(&mut backend, &credential, &trusted, request.clone(), time)
             .unwrap();

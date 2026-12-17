@@ -90,6 +90,7 @@ pub mod mesh_workload_broker;
 pub mod native_editor_open;
 pub mod native_process;
 pub mod node_identity;
+pub mod o1_capacity_link;
 pub mod o1_control_grants;
 pub mod o1_runtime_authority;
 pub mod o1_token_keyring;

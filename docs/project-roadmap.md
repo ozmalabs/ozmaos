@@ -7334,6 +7334,33 @@ identity difference remains material. These are model/fixture results; no
 live pressure was triggered, and no physical memory reclamation or real
 backend protected-service restart is established.
 
+On 2026-12-17, the isolated `8a4dc23df811117c261a9c0333505a3453e7d127`
+replay's complete `resource_graph_lease::durable_tests` module passed 7/7,
+including renewal across restart with separate fencing domains, release after
+fence and drain without claiming memory reclamation, and protected-service
+reservation recovery through reopen and burst admission. This rerun remains
+model evidence; no live pressure was triggered.
+
+Current main worktree replay, based on HEAD `2333d55`, adds local tests for
+fenced release without a reclamation claim and protected-service availability
+through journal reopen and synthetic burst admission. The focused
+`resource_graph_lease::durable_tests` selector passed 6/6. With an effective
+18 GiB modeled budget after the reserve, four 4 GiB burst leases are admitted;
+the fifth is refused before a lease record is created. The protected service
+remains authorizable across reopen and after another lease is fenced and
+drained so the denied request can be admitted. This is isolated model replay,
+not live pressure or a backend recovery test. The current main model does not
+implement durable lease renewal or a separate lease epoch, so this run adds no
+renewal evidence; those remain open alongside host-measured retained-memory
+accounting and reclamation.
+
+Graphic Equalisation at this checkpoint: recipient outcome—the protected
+service keeps an authorized reservation through the modeled burst; host
+contribution—the reserve and durable lease hold, with explicit fence and drain
+before reuse; alternative cost—one 4 GiB client waits until a competing claim
+is fenced and drained. Released reservation headroom is not measured
+reclamation. No live pressure was triggered.
+
 ### Consolidated O1 / 2C hosted checkpoint (2026-12-17)
 
 O1 candidate `bb94e76d5c9741b9c657db1d1e4a5ef651064f12`, run
@@ -7374,3 +7401,78 @@ progress for broader edition, provider/concurrency/retention and power-loss
 evidence. O1 production trust and
 single-owner composition, backend restart adoption, and joined controller P2
 remain open. Qualification remains `none`.
+
+### O1 cross-journal capacity linkage (2026-12-17)
+
+Ported the isolated `O1CapacityLinkJournal` candidate from source HEAD
+`48460d8` into this worktree. The journal links an exact local admission hold
+to the ResourceLease graph through durable intent, reservation, grant, fence,
+drain, and release phases. It owns one link-journal writer and borrows the
+existing admission controller and lease coordinator; no second capacity
+controller or workload writer is opened. This checkpoint adds the journal and
+validation/monotonic-time API seams only. It does not compose a production O1
+endpoint, and lifecycle effects remain denied.
+
+The 14 focused `o1_capacity_link` tests passed, covering retry identity,
+cross-journal crash cuts, fencing and release preconditions, ambiguous writes,
+request validation, corruption, competing writers, and link-file symlink and
+hard-link rejection. `scripts/preflight.sh` passed. These are local model and
+journal tests; reopen tests use one same-boot clock source and do not establish
+process or power-loss recovery. A supervisor restart can change the runtime
+monotonic clock epoch, so the journal must fail closed pending an explicit
+clock/reconciliation owner. Fresh signed-capacity delivery, shared accounting
+for app/system cgroup occupants, production membership and grant authority,
+and backend-bound cleanup proof remain unresolved. The journal does not
+establish capacity enforcement or O1 / P2 completion.
+
+Follow-up: `begin_fence` now obtains time from the local admission journal's
+checked monotonic clock instead of accepting a caller timestamp. The focused
+capacity-link suite passes 15/15, including denial when that clock regresses
+before and during a fence retry, exact command replay after restoring the
+clock, and rejection of an earlier graph time. Fence retries also consult the
+checked admission clock and confirm the exact graph command matches the
+persisted intent. `scripts/preflight.sh` and `CI=true scripts/check.sh` both
+passed on this worktree. The full check covered workspace tests, 26 SQLite
+tests, Clippy, release/musl builds, and feature-gated helper builds; helpers
+were build-only. This closes the caller-selected clock seam only; restart
+epoch reconciliation remains unresolved, so restart recovery still fails
+closed and no lifecycle effect is enabled.
+
+Signed-observation clock alignment now verifies the signed Unix timestamp and
+freshness against `SystemTime`, then projects the accepted observation age into
+the paired process-monotonic epoch before committing it to the graph. This
+fixes the prior Unix-vs-monotonic mismatch that made real signed observations
+look future-dated to placement. The resource-observation suite passed 3/3 and
+the joined same-graph observation/admission replay passed 1/1 with a realistic
+Unix observation time and a 100 ms monotonic sample. Stale, future and
+monotonic-underflow cases fail closed. This does not resolve durable graph
+reopen across a changed monotonic epoch: prior observations can remain
+future-dated and block new admission. No boot epoch, trusted clock recovery,
+production O1 composition or live resource pressure was added. After this
+change, `CI=true scripts/check.sh` passed on the same worktree: workspace
+tests, 26 SQLite tests, Clippy, release/musl builds, and feature-gated helper
+builds. The helpers were build-only.
+
+### CI run-state reconciliation and local integrated checkpoint (2026-12-17)
+
+Read back the exact hosted runs after the earlier job audit. O1 run
+`49975609313` at `bb94e76d5c9741b9c657db1d1e4a5ef651064f12` is terminal
+success with all 17 jobs successful, including the macOS SDK job
+`154132224210`; the earlier package-feed HTTP 403 was recovered by rerunning
+only Core local conformance job `154132150367`. 2C run `49968692472` at
+`8ef3f9f62d9ecfea5deeab449cf44978468f1f1d` is also terminal success with all
+17 jobs successful, including macOS job `154138084963`. An earlier canceled
+macOS attempt is superseded by that successful job. These are runner/retry
+events, not remaining test failures. The initial O1 QEMU fixture denial at
+`4a741d6` remains a code failure; its correction at `d5c6030` and integrated
+O1 QEMU rerun are recorded above.
+
+On the current local main worktree based at `2333d55` (including uncommitted
+O1 capacity-link and signed-observation clock changes plus the GE12 replay),
+`scripts/preflight.sh` passed and `CI=true scripts/check.sh` passed. The full
+check covered preflight, workspace and SQLite tests, Clippy, release and musl
+builds, and feature-gated helper builds; helpers were build-only. This local
+result does not create hosted evidence for `2333d55` or the worktree changes.
+No workflow was active when inspected. The 2C and O1 qualifications remain
+bounded to their recorded candidates; O1 production lifecycle trust,
+restart-domain reconciliation, and joined controller P2 remain open.
