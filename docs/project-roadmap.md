@@ -8567,3 +8567,21 @@ remains development-only evidence: report says `production_endpoint=false`,
 restart readmission unsupported, synthetic peer policy, and A4 grant not wired;
 qualification is none. Joined controller P2 is not closed. No hosted run,
 publication, merge, tag or pin change.
+
+### A4 owner-side provider effect gate revalidation (2026-12-18)
+
+On committed local HEAD `526b22a965be327a47debbb1208331eaeca507d0`,
+`cargo test -p ozmad --lib provider_effect_gate::tests -- --test-threads=1`
+passed 6/6 and `cargo check -p ozmad` passed. The real OzmaFS `put` test
+requires both controller route authorization and a separate provider grant; it
+proves denial before storage mutation when either is missing, one committed
+revision with exact retry replay, and denial after provider grant revocation
+or worker launch revocation. The APIs compile for the normal production
+`ozmad` build.
+
+This does not install an adapter into `BrokerServices` or the O1 lifecycle
+owner. Production manifest catalog, provider-owned current policy/time source,
+route grant resolver, and trusted A4 grant delivery are still absent. The
+QEMU P2 transport therefore still reports A4 grant enforcement as unwired;
+joined P2 and A4 pilot closure remain open. No hosted run or approval/pin
+change.
