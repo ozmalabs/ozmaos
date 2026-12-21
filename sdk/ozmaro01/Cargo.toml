@@ -1,0 +1,10 @@
+[package]
+name = "ozmaro01-readonly-provider"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+ozmapack-boot = { path = "../../../ozma-sdk/rust/crates/ozmapack-boot", features = ["deflate"] }
+ozmad = { path = "../../core/ozmad" }
