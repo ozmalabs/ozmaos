@@ -39,6 +39,70 @@ impl<D: Device> ReadOnlyObjectOrigin for Origin<'_, '_, D> {
 
 pub const PAGE_SIZE: usize = 4096;
 
+/// Host-owned allowlist. A session grant alone cannot select an arbitrary image binding.
+pub struct Apertures<'a, 'd, D> {
+    pub provider: &'a Provider<'d, D>,
+    pub grants: std::collections::BTreeMap<(String, String, String, String), (String, [u8; 32])>,
+}
+use ozmad::{
+    app_session::{AppSessionContext, SessionAuthority},
+    broker::{self, BrokerFault, BrokerRequest, Operation, RequestHandler},
+};
+impl<D: Device> RequestHandler<AppSessionContext> for Apertures<'_, '_, D> {
+    fn handle(
+        &mut self,
+        ctx: &AppSessionContext,
+        req: &BrokerRequest,
+    ) -> Result<serde_json::Value, BrokerFault> {
+        if req.operation != Operation::OzmaFsRead {
+            return Err(BrokerFault::Denied);
+        }
+        let payload = &req.payload.0;
+        let key = payload["key"].as_str().ok_or(BrokerFault::InvalidRequest)?;
+        let offset = payload["offset"]
+            .as_u64()
+            .ok_or(BrokerFault::InvalidRequest)?;
+        let length = payload["length"]
+            .as_u64()
+            .filter(|n| *n <= 4096)
+            .ok_or(BrokerFault::InvalidRequest)?;
+        let (name, point) = self
+            .grants
+            .get(&(
+                ctx.owner.clone(),
+                ctx.session.clone(),
+                ctx.app_instance.clone(),
+                key.into(),
+            ))
+            .ok_or(BrokerFault::Denied)?;
+        let mut page = [0; PAGE_SIZE];
+        let r = self
+            .provider
+            .resolve(name, "native", Some(*point), &mut page)
+            .map_err(|_| BrokerFault::NotFound)?;
+        let mut data = vec![0; length as usize];
+        let n = self.provider.image.block_size();
+        r.read_range(
+            offset,
+            &mut data,
+            &mut page,
+            &mut vec![0; n],
+            &mut vec![0; n],
+        )
+        .map_err(|_| BrokerFault::InvalidRequest)?;
+        Ok(serde_json::json!({"bytes":data,"revision":r.revision(),"generation":point}))
+    }
+}
+impl<D: Device> Apertures<'_, '_, D> {
+    pub fn serve_one(
+        &mut self,
+        stream: &mut std::os::unix::net::UnixStream,
+        authority: &mut SessionAuthority,
+    ) -> std::io::Result<()> {
+        broker::serve_one_with_timeout(stream, std::time::Duration::from_secs(5), authority, self)
+    }
+}
+
 /// A resource resolved against a pinned image and generation. Fields remain
 /// private so callers cannot forge an aperture for `read_range`.
 pub struct PinnedResource<'i, 'd, D> {

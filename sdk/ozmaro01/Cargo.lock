@@ -547,7 +547,9 @@ name = "ozmaro01-readonly-provider"
 version = "0.1.0"
 dependencies = [
  "ozmad",
+ "ozmaos-unix-peer-credentials",
  "ozmapack-boot",
+ "serde_json",
 ]
 
 [[package]]

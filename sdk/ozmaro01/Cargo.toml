@@ -8,3 +8,7 @@ edition = "2021"
 [dependencies]
 ozmapack-boot = { path = "../../../ozma-sdk/rust/crates/ozmapack-boot", features = ["deflate"] }
 ozmad = { path = "../../core/ozmad" }
+serde_json = "1"
+
+[dev-dependencies]
+ozmaos-unix-peer-credentials = {path="../../platform/unix-peer-credentials"}
