@@ -63,6 +63,8 @@ printf '%s' "$cpu" >> "$HOME/ozma-state"
             def check_both():
                 state = catalog_api['budget'](root)
                 self.assertEqual((state['used'], state['memory_mib'], state['cpu_millis']), (2, 1280, 3000))
+                shared = catalog_api['pool']()
+                self.assertEqual((shared['used'], shared['memory_mib'], shared['cpu_millis']), (2, 1280, 3000))
                 self.assertEqual({row['id'] for row in state['guests']}, set(installations))
             gate = threading.Barrier(2, action=check_both)
 
@@ -80,10 +82,14 @@ printf '%s' "$cpu" >> "$HOME/ozma-state"
                     return result
                 return spawn(args, **kwargs)
 
-            with patch('subprocess.run', side_effect=wait_then_spawn):
+            admission = work / 'pool'
+            admission.mkdir(mode=0o700)
+            with patch.dict(os.environ, OZMA_ADMISSION_ROOT=str(admission)), patch('subprocess.run', side_effect=wait_then_spawn):
+                subprocess.check_output(command + ['set-pool', '0', '1280', '3'])
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     results = list(pool.map(
                         lambda key: catalog_api['launch'](root, key, 1, *inputs), installations))
+                self.assertEqual(catalog_api['pool']()['used'], 0)
             self.assertEqual(len(results), 2)
             self.assertEqual(catalog_api['budget'](root)['used'], 0)
             with catalog_api['catalog'](root) as db:

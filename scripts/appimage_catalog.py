@@ -19,6 +19,75 @@ from contextlib import contextmanager
 from ozma_sdk import Package
 from ozma_sdk.ozmapack_appimage import stage_guest_image
 
+sample_pressure = runpy.run_path(str(Path(__file__).with_name('appimage_pressure.py')))['sample']
+
+
+def pool_path():
+    root = Path(os.environ.get('OZMA_ADMISSION_ROOT', ''))
+    if not root.is_absolute():
+        raise ValueError('set OZMA_ADMISSION_ROOT to an absolute private directory')
+    st = root.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise PermissionError('unsafe admission directory')
+    path = root.resolve() / 'admission.sqlite'
+    if path.is_symlink():
+        raise PermissionError('unsafe admission database')
+    return path
+
+
+def pool_state(db, *, attached=False):
+    schema = 'ledger' if attached else 'main'
+    row = db.execute(f'SELECT identity,epoch,memory_mib,vcpus FROM {schema}.policy WHERE singleton=1').fetchone()
+    if not row:
+        raise RuntimeError('unconfigured admission pool')
+    used, memory, cpu = db.execute(f'SELECT count(*),coalesce(sum(memory_mib),0),coalesce(sum(vcpus),0) FROM {schema}.claims').fetchone()
+    return dict(identity=row[0], epoch=row[1], max_memory_mib=row[2], max_cpu_millis=row[3]*1000,
+                used=used, memory_mib=memory, cpu_millis=cpu*1000)
+
+
+def pool():
+    with sqlite3.connect(pool_path().as_uri() + '?mode=rw', uri=True) as db:
+        db.execute('BEGIN')
+        return pool_state(db)
+
+
+def set_pool(epoch, memory_mib, vcpus):
+    if not 512 <= memory_mib <= 1048576 or not 1 <= vcpus <= 1024:
+        raise ValueError('invalid pool capacity')
+    with sqlite3.connect(pool_path()) as db:
+        db.execute('PRAGMA synchronous=FULL')
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('''CREATE TABLE IF NOT EXISTS policy(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                      identity TEXT NOT NULL, epoch INTEGER NOT NULL, memory_mib INTEGER NOT NULL, vcpus INTEGER NOT NULL)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS claims(catalog TEXT NOT NULL, token TEXT PRIMARY KEY,
+                      installation TEXT NOT NULL, memory_mib INTEGER NOT NULL, vcpus INTEGER NOT NULL,
+                      UNIQUE(catalog,installation))''')
+        db.execute('INSERT OR IGNORE INTO policy VALUES(1,?,0,?,?)', (secrets.token_hex(16), memory_mib, vcpus))
+        state = pool_state(db)
+        if state['epoch'] != epoch:
+            raise ValueError('stale pool epoch')
+        if state['used']:
+            raise RuntimeError('admission pool busy')
+        db.execute('UPDATE policy SET epoch=epoch+1,memory_mib=?,vcpus=?', (memory_mib, vcpus))
+        return pool_state(db)
+
+
+def bind_pool(db, attached):
+    binding = db.execute('SELECT identity,catalog FROM pool_binding').fetchone()
+    if not attached:
+        if binding:
+            raise RuntimeError('catalog requires OZMA_ADMISSION_ROOT')
+        return None
+    identity = db.execute('SELECT identity FROM ledger.policy WHERE singleton=1').fetchone()[0]
+    if not binding:
+        if db.execute('SELECT 1 FROM running').fetchone():
+            raise RuntimeError('recover unpooled guests before joining pool')
+        db.execute('INSERT INTO pool_binding VALUES (1,?,?)', (identity, secrets.token_hex(16)))
+        binding = db.execute('SELECT identity,catalog FROM pool_binding').fetchone()
+    if binding[0] != identity:
+        raise RuntimeError('wrong admission pool')
+    return binding[1]
+
 
 class CatalogConnection(sqlite3.Connection):
     cipher = None
@@ -127,7 +196,7 @@ def encrypt_catalog(root, rotate=False):
 
 
 @contextmanager
-def catalog(root):
+def catalog(root, *, admission=False):
     root.mkdir(mode=0o700, exist_ok=True)
     st = root.lstat()
     if root.is_symlink() or st.st_uid != os.geteuid() or st.st_mode & 0o077:
@@ -135,6 +204,16 @@ def catalog(root):
     db = sqlite3.connect(root / 'catalog.sqlite', timeout=3, factory=CatalogConnection)
     db.row_factory = sqlite3.Row
     try:
+        attached = admission and 'OZMA_ADMISSION_ROOT' in os.environ
+        if attached:
+            path = pool_path()
+            if not path.is_file():
+                raise RuntimeError('initialize admission pool first')
+            db.execute('ATTACH DATABASE ? AS ledger', (str(path),))
+            for schema in ('main', 'ledger'):
+                if db.execute(f'PRAGMA {schema}.journal_mode').fetchone()[0] != 'delete':
+                    raise RuntimeError('shared admission requires SQLite DELETE journals')
+            db.execute('PRAGMA ledger.synchronous=FULL')
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA secure_delete=ON')
         db.execute('BEGIN IMMEDIATE')
@@ -160,6 +239,9 @@ def catalog(root):
             seq INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER, action TEXT,
             grant_id TEXT, owner TEXT, recipient TEXT, file_version INTEGER)''')
         db.execute('CREATE TABLE IF NOT EXISTS pending_share (request TEXT PRIMARY KEY, grant_id TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS pool_binding (singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT, catalog TEXT)')
+        db.execute('''CREATE TABLE IF NOT EXISTS pressure_policy (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                      cpu INTEGER, memory INTEGER, io INTEGER, cgroup_margin INTEGER)''')
         db.execute('''CREATE TABLE IF NOT EXISTS removed_stores (
             id TEXT NOT NULL, name TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,
             PRIMARY KEY(id,name))''')
@@ -222,6 +304,7 @@ def catalog(root):
             db.commit()
             db.execute('BEGIN IMMEDIATE')
             unlock(db, root)
+        db.pool_id = bind_pool(db, attached) if admission else None
         yield db
         db.commit()
     finally:
@@ -1025,7 +1108,38 @@ def host_available_mib():
     return int(match[1]) // 1024 if match else None
 
 
+def set_pressure(root, epoch, cpu=None, memory=None, io=None, cgroup_margin=None):
+    for value in (cpu, memory, io):
+        if value is not None and (type(value) is not int or not 0 <= value <= 10000):
+            raise ValueError('invalid pressure limit')
+    if cgroup_margin is not None and (type(cgroup_margin) is not int or not 0 <= cgroup_margin < 2**31):
+        raise ValueError('invalid cgroup margin')
+    with catalog(root) as db:
+        state = budget_state(db)
+        if epoch != state['epoch']:
+            raise ValueError('stale budget epoch')
+        if state['used']:
+            raise RuntimeError('catalog busy')
+        db.execute('INSERT OR REPLACE INTO pressure_policy VALUES(1,?,?,?,?)', (cpu, memory, io, cgroup_margin))
+        db.execute('UPDATE guest_budget SET epoch=epoch+1')
+        return budget_state(db)
+
+
+def check_pressure(state, memory_mib):
+    limits, sample = state['pressure_limits'], state['pressure']
+    for name in ('cpu', 'memory', 'io'):
+        value = sample[name + '_some_bp']
+        if limits.get(name) is not None and (value is None or value > limits[name]):
+            raise RuntimeError(f'excessive or unknown {name} pressure')
+    margin = limits.get('cgroup_margin')
+    if margin is not None and sample['cgroup_status'] != 'unlimited':
+        available = sample['cgroup_available_mib']
+        if available is None or available < state['memory_mib'] + memory_mib + margin:
+            raise RuntimeError('insufficient or unknown cgroup memory')
+
+
 def budget_state(db):
+    limits = db.execute('SELECT cpu,memory,io,cgroup_margin FROM pressure_policy').fetchone()
     epoch, slots, headroom = db.execute('SELECT epoch,slots,headroom_mib FROM guest_budget WHERE singleton=1').fetchone()
     held = [dict(row) for row in db.execute('SELECT slot,id,revision FROM running ORDER BY slot')]
     used = len(held)
@@ -1033,6 +1147,7 @@ def budget_state(db):
     profiles = [resource_profile(db, row['id']) for row in held]
     return dict(epoch=epoch, slots=slots, used=used, available=slots-used, guests=held,
                 headroom_mib=headroom, host_available_mib=host_available_mib(),
+                pressure_limits=dict(limits) if limits else {}, pressure=sample_pressure(),
                 memory_mib=sum(p['memory_mib'] for p in profiles), cpu_millis=sum(p['vcpus']*1000 for p in profiles),
                 max_memory_mib=512*slots, max_cpu_millis=1000*slots)
 
@@ -1080,7 +1195,7 @@ def recover(root, expected_token=None):
 
 
 def recover_one(root, expected_token):
-    with catalog(root) as db:
+    with catalog(root, admission=True) as db:
         held = db.execute('SELECT * FROM running WHERE token=?', (expected_token,)).fetchone()
         if held is None:
             return 'idle'
@@ -1113,6 +1228,9 @@ def recover_one(root, expected_token):
                         raise RuntimeError('invalid stop receipt')
                     publish_documents(db, root, key, token, snapshot)
                 write_settings(db, key, value)
+        if db.pool_id and not db.execute('DELETE FROM ledger.claims WHERE catalog=? AND token=? AND installation=?',
+                                         (db.pool_id, token, key)).rowcount:
+            raise RuntimeError('missing admission claim')
         db.execute('DELETE FROM running WHERE slot=? AND token=?', (held['slot'], token))
     # Delete only after durable catalog commit; stale tokens cannot release later runs.
     path.unlink(missing_ok=True)
@@ -1343,7 +1461,7 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
         # Recheck occupancy under the write transaction below: another caller
         # may have taken the slot after recovery committed.
         recover(root)
-        with catalog(root) as db:
+        with catalog(root, admission=True) as db:
             if selected(db, key, revision) != row:
                 raise RuntimeError('installation changed')
             if backup_policy(db, key) != backup:
@@ -1376,6 +1494,14 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
                 required = state['headroom_mib'] + state['memory_mib'] + profile['memory_mib']
                 if state['host_available_mib'] is None or state['host_available_mib'] < required:
                     raise RuntimeError('insufficient or unknown host memory headroom')
+            check_pressure(state, profile['memory_mib'])
+            if db.pool_id:
+                shared = pool_state(db, attached=True)
+                if (shared['memory_mib'] + profile['memory_mib'] > shared['max_memory_mib'] or
+                        shared['cpu_millis'] + profile['vcpus'] * 1000 > shared['max_cpu_millis']):
+                    raise RuntimeError('shared admission capacity exceeded')
+                db.execute('INSERT INTO ledger.claims VALUES (?,?,?,?,?)',
+                           (db.pool_id, token, key, profile['memory_mib'], profile['vcpus']))
             db.execute('INSERT INTO running VALUES (?,?,?,?)', (slot, key, revision, token))
         return [root.resolve(), str(revision), token], release
     # A crash or uncertain manager outcome leaves the slot held. Never expire a
@@ -1413,6 +1539,14 @@ if __name__ == '__main__':
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('budget')
+    commands.add_parser('pool')
+    configure_pool = commands.add_parser('set-pool')
+    for field in ('epoch', 'memory_mib', 'vcpus'):
+        configure_pool.add_argument(field, type=int)
+    pressure = commands.add_parser('set-pressure')
+    pressure.add_argument('epoch', type=int)
+    for field in ('cpu', 'memory', 'io', 'cgroup-margin'):
+        pressure.add_argument('--' + field, type=int)
     for action in ('resources', 'set-resources'):
         cmd = commands.add_parser(action)
         cmd.add_argument('key')
@@ -1502,7 +1636,12 @@ if __name__ == '__main__':
                  'grant': grant, 'shares': shares, 'revoke': revoke, 'share-log': share_log,
                  'retained': retained, 'collect-removed': collect_removed, 'uninstall': uninstall,
                  'purge': purge, 'reinstall': reinstall}
-    if action in lifecycle:
+    if action in ('pool', 'set-pool'):
+        args.pop('root')
+        print(json.dumps(pool() if action == 'pool' else set_pool(**args)))
+    elif action == 'set-pressure':
+        print(json.dumps(set_pressure(**args)))
+    elif action in lifecycle:
         print(json.dumps(lifecycle[action](**args)))
     elif action in ('usage', 'set-quota'):
         print(json.dumps(storage_usage(**args)))

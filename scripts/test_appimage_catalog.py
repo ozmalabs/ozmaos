@@ -646,6 +646,111 @@ class Catalog(unittest.TestCase):
         self.assertEqual(api['budget'](self.root)['used'], 0)
         self.assertEqual(api['set_budget'](self.root, 1, 4)['slots'], 4)
 
+    def test_cooperative_multi_catalog_admission(self):
+        # A shared admission directory lets independent catalog databases
+        # coordinate one aggregate resource budget.
+        peer_root = self.work / 'peer-catalog'
+        peer_key = select(peer_root, **self.first)['id']
+        admission = self.work / 'admission'
+        admission.mkdir(mode=0o700)
+        admission.chmod(0o700)
+        held = {}
+
+        def reserve_runner(*args, installation, reserve, **kwargs):
+            held[installation] = reserve()
+
+        with patch.dict(os.environ, OZMA_ADMISSION_ROOT=str(admission)):
+            self.assertEqual(api['set_pool'](0, 512, 1)['epoch'], 1)
+            self.assertEqual(api['pool']()['used'], 0)
+            with patch('runpy.run_path', return_value={'run': reserve_runner}):
+                launch(self.root, self.key, 1, None, None)
+                # The first admission consumes the only CPU and memory budget.
+                with self.assertRaisesRegex(RuntimeError, 'capacity|budget|resource|CPU|memory'):
+                    launch(peer_root, peer_key, 1, None, None)
+
+            token = held[self.key][0][2]
+            state = api['pool']()
+            self.assertEqual((state['used'], state['memory_mib'], state['cpu_millis']), (1, 512, 1000))
+            receipt = self.root / (token + '.stopped')
+            receipt.write_text(f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n')
+            receipt.chmod(0o600)
+            with patch.dict(os.environ):
+                del os.environ['OZMA_ADMISSION_ROOT']
+                with self.assertRaisesRegex(RuntimeError, 'requires OZMA'):
+                    api['recover'](self.root)
+                wrong = self.work / 'wrong'
+                wrong.mkdir(mode=0o700)
+                os.environ['OZMA_ADMISSION_ROOT'] = str(wrong)
+                api['set_pool'](0, 512, 1)
+                with self.assertRaisesRegex(RuntimeError, 'wrong admission'):
+                    api['recover'](self.root)
+            self.assertTrue(receipt.exists())
+            self.assertEqual(api['recover'](self.root), 'released')
+            self.assertEqual(api['pool']()['used'], 0)
+
+            with patch('runpy.run_path', return_value={'run': reserve_runner}):
+                launch(peer_root, peer_key, 1, None, None)
+                with self.assertRaisesRegex(RuntimeError, 'busy'):
+                    api['set_pool'](1, 1024, 2)
+
+    def test_pool_serializes_competing_catalogs(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        peer = self.work / 'peer'
+        other = select(peer, **self.first)['id']
+        directory = self.work / 'pool'
+        directory.mkdir(mode=0o700)
+        gate = Barrier(2, timeout=10)
+        def stage(*args, reserve, **kw):
+            gate.wait()
+            reserve()
+        def compete(pair):
+            try:
+                launch(*pair, 1, None, None)
+                return 'reserved'
+            except RuntimeError as error:
+                return str(error)
+        with patch.dict(os.environ, OZMA_ADMISSION_ROOT=str(directory)), patch('runpy.run_path', return_value={'run': stage}):
+            api['set_pool'](0, 1024, 1)
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                results = list(executor.map(compete, [(self.root, self.key), (peer, other)]))
+            self.assertCountEqual(results, ['reserved', 'shared admission capacity exceeded'])
+            self.assertEqual(api['pool']()['used'], 1)
+            self.assertEqual(sum(api['budget'](root)['used'] for root in (self.root, peer)), 1)
+
+    def test_pressure_samples_and_ancestor_limits(self):
+        proc, cg = self.work / 'proc', self.work / 'cg'
+        (proc / 'pressure').mkdir(parents=True)
+        (proc / 'self').mkdir()
+        membership = proc / 'self/cgroup'
+        membership.write_text('0::/parent/child\n')
+        (proc / 'pressure/cpu').write_text('some avg10=12.34 avg60=0.00\n')
+        (proc / 'pressure/io').write_text('some avg10=nan\n')
+        (cg / 'parent/child').mkdir(parents=True)
+        (cg / 'cgroup.controllers').touch()
+        for path, size in [('parent', 800), ('parent/child', 1024)]:
+            (cg / path / 'memory.max').write_text(str(size * 1024**2))
+            (cg / path / 'memory.current').write_text(str(128 * 1024**2))
+        sample = api['sample_pressure'](proc, cg)
+        self.assertEqual(sample, dict(cpu_some_bp=1234, memory_some_bp=None, io_some_bp=None,
+                                      cgroup_available_mib=672, cgroup_status='known'))
+        membership.write_text('0::/../unsafe')
+        self.assertEqual(api['sample_pressure'](proc, cg)['cgroup_status'], 'unknown')
+
+    def test_pressure_admission(self):
+        api['set_pressure'](self.root, 0, cpu=100, memory=100, io=100, cgroup_margin=128)
+        readings = dict(cpu_some_bp=100, memory_some_bp=100, io_some_bp=100,
+                        cgroup_available_mib=640, cgroup_status='known')
+        with patch('runpy.run_path', return_value={'run': lambda *args, reserve, **kw: reserve()}), \
+                patch.dict(launch.__globals__, sample_pressure=lambda: readings):
+            for field, value in [('cpu_some_bp', 101), ('memory_some_bp', None), ('io_some_bp', 101),
+                                 ('cgroup_available_mib', 639), ('cgroup_available_mib', None)]:
+                with patch.dict(readings, {field: value}), self.assertRaisesRegex(RuntimeError, 'pressure|cgroup'):
+                    launch(self.root, self.key, 1, None, None)
+            self.assertEqual(api['budget'](self.root)['used'], 0)
+            launch(self.root, self.key, 1, None, None)
+            self.assertEqual(api['budget'](self.root)['used'], 1)
+
     def test_recovery_requires_exact_private_receipt(self):
         token = 'a' * 32
         with api['catalog'](self.root) as db:

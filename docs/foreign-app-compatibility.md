@@ -699,6 +699,50 @@ the option preserves the previous setting. This conservative check can count
 resident guest RAM twice. It samples host memory after staging and does not
 measure cgroup limits, prevent races across catalogs or enforce CPU time.
 
+### Share a budget across catalogs
+
+Use a private directory on durable local storage owned by the launcher account.
+Configure the pool once, then export the same absolute path for every participating
+launcher and recovery command. The CLI still takes a catalog argument; `pool`
+and `set-pool` operate on the directory selected by the environment.
+
+```sh
+export OZMA_ADMISSION_ROOT="$HOME/.ozma-admission"
+mkdir -m 700 "$OZMA_ADMISSION_ROOT"
+python3 scripts/appimage_catalog.py "$CATALOG" set-pool 0 2048 4
+python3 scripts/appimage_catalog.py "$CATALOG" pool
+```
+
+The example allows 2,048 MiB and four vCPUs across participants. Changes
+require the pool epoch and zero claims. Finish any unpooled guests before
+joining. **The first successful pooled reservation permanently binds this
+catalog to that pool identity.** Keep the pool database; there is no detach
+command. Missing or different pools block subsequent reservations and stop
+recovery. Preserve both databases together and avoid copying active catalogs.
+SQLite updates the claim and local hold in one attached transaction using
+DELETE journals and FULL synchronization. Missing receipts retain both.
+Only participating catalogs coordinate. Direct launches and other users are
+outside this cooperative limit. No cgroup settings are changed.
+
+### Linux pressure and cgroup memory admission
+
+`budget` reports system PSI `some` averages over ten seconds in basis points
+(100 means 1%), plus the smallest visible cgroup v2 memory margin across
+the launcher and its ancestors. `unlimited` means no visible finite ceiling;
+`unknown` indicates missing or unsupported readings. To replace the entire
+policy while idle, use the current catalog budget epoch:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" set-pressure "$BUDGET_EPOCH" --cpu 2500 --memory 500 --io 1000 --cgroup-margin 128
+```
+
+Omitted checks are disabled. A configured PSI check rejects readings above
+the threshold or unavailable samples. The cgroup check requires finite
+remaining MiB to cover all local held RAM, new RAM and the margin; it rejects
+unknown readings and accepts unlimited hierarchies. Zero margin still checks
+capacity. These launch-time samples can double-count resident guests, miss
+hidden ancestors and change after admission. They do not throttle running VMs.
+
 ### Slot recovery
 
 SQLite serializes selection and reserves a free guest slot after staging.
