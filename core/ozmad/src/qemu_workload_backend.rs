@@ -373,7 +373,7 @@ impl MonotonicClock for GuestClock {
 // This budget is for one development invocation, not observed host capacity.
 struct DisposableAdmission(LocalAdmissionController<GuestClock>);
 impl DisposableAdmission {
-    fn open(root: &Path) -> Result<Self, WorkloadError> {
+    fn open(root: &Path, catalog_guest: bool) -> Result<Self, WorkloadError> {
         use ResourceDimension::*;
         let enforcement = BTreeMap::from([
             (MemoryBytes, EnforcementStrength::ObserveOnly),
@@ -386,12 +386,20 @@ impl DisposableAdmission {
         )
         .map_err(guest_error)?;
         let unknown = CapacityObservation::Unknown(UnknownCapacityReason::NotObserved);
+        let (memory_mib, cpu_millis) = if catalog_guest {
+            (1024, 2000)
+        } else {
+            (512, 1000)
+        };
         controller
             .update_observations(
                 0,
                 BTreeMap::from([
-                    (MemoryBytes, CapacityObservation::Known(512 * 1024 * 1024)),
-                    (CpuMillis, CapacityObservation::Known(1000)),
+                    (
+                        MemoryBytes,
+                        CapacityObservation::Known(memory_mib * 1024 * 1024),
+                    ),
+                    (CpuMillis, CapacityObservation::Known(cpu_millis)),
                     (StorageBytes, unknown),
                     (ProcessCount, unknown),
                 ]),
@@ -485,7 +493,7 @@ pub fn reconcile_installation(
     }
     backend.disposable = true;
     backend.capabilities().check_requirements(&requirements)?;
-    let mut admission = DisposableAdmission::open(&root)?;
+    let mut admission = DisposableAdmission::open(&root, installation.is_some())?;
     let owner = admission.reserve(
         &mut store,
         &id,
@@ -719,7 +727,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ozma-app-hold-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut admission = DisposableAdmission::open(&root).unwrap();
+        let mut admission = DisposableAdmission::open(&root, false).unwrap();
         let mut store = LocalWorkloadStore::open(root.join("desired.json")).unwrap();
         let id = WorkloadId::parse("appimage").unwrap();
         let digest = "a".repeat(64);

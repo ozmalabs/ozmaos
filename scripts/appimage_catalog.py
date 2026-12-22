@@ -166,6 +166,11 @@ def catalog(root):
         db.execute('''CREATE TABLE IF NOT EXISTS guest_budget (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch INTEGER NOT NULL,
             slots INTEGER NOT NULL CHECK(slots BETWEEN 1 AND 4))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS resource_profiles (
+            id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, memory_mib INTEGER NOT NULL CHECK(memory_mib IN (512,768,1024)),
+            vcpus INTEGER NOT NULL CHECK(vcpus IN (1,2)))''')
+        if 'headroom_mib' not in {r['name'] for r in db.execute('PRAGMA table_info(guest_budget)')}:
+            db.execute('ALTER TABLE guest_budget ADD COLUMN headroom_mib INTEGER NOT NULL DEFAULT 0')
         if not db.execute('SELECT 1 FROM guest_budget').fetchone():
             # Rebuild the legacy CHECK(slot=1) table in the same transaction.
             db.execute('''CREATE TABLE new_running (
@@ -175,7 +180,7 @@ def catalog(root):
                 db.execute('INSERT INTO new_running SELECT slot,id,revision,token FROM running')
                 db.execute('DROP TABLE running')
             db.execute('ALTER TABLE new_running RENAME TO running')
-            db.execute('INSERT INTO guest_budget VALUES (1,0,1)')
+            db.execute('INSERT INTO guest_budget(singleton,epoch,slots) VALUES (1,0,1)')
         db.execute('''CREATE TABLE IF NOT EXISTS settings (
             id TEXT PRIMARY KEY, version INTEGER NOT NULL,
             value BLOB NOT NULL CHECK(length(value) <= 4096))''')
@@ -287,7 +292,7 @@ def queue_removal(db, root, key):
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or path.is_mount():
             raise RuntimeError('unsafe removal target')
         db.execute('INSERT INTO removed_stores VALUES (?,?,?,?)', (key, name, st.st_dev, st.st_ino))
-    for table in ('settings', 'documents', 'quotas', 'document_keys', 'document_builds', 'document_epochs',
+    for table in ('settings', 'documents', 'quotas', 'resource_profiles', 'document_keys', 'document_builds', 'document_epochs',
                   'document_heads', 'retention', 'retired_stores', 'backups', 'backup_policy', 'backup_pins'):
         db.execute(f'DELETE FROM {table} WHERE id=?', (key,))
 
@@ -987,12 +992,48 @@ def save_live(root, key, revision, token, snapshot, settings=None):
                 finish_save(db, root, key, token)
 
 
+def resource_profile(db, key):
+    row = db.execute('SELECT epoch,memory_mib,vcpus FROM resource_profiles WHERE id=?', (key,)).fetchone()
+    return dict(row) if row else dict(epoch=0, memory_mib=512, vcpus=1)
+
+
+def resources(root, key, revision):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        return resource_profile(db, key)
+
+
+def set_resources(root, key, revision, epoch, memory_mib, vcpus):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        if epoch != resource_profile(db, key)['epoch']:
+            raise ValueError('stale resource epoch')
+        if type(memory_mib) is not int or memory_mib not in (512, 768, 1024) or type(vcpus) is not int or vcpus not in (1, 2):
+            raise ValueError('invalid resource profile')
+        if db.execute('SELECT 1 FROM running WHERE id=?', (key,)).fetchone():
+            raise RuntimeError('installation in use')
+        db.execute('INSERT OR REPLACE INTO resource_profiles VALUES (?,?,?,?)', (key, epoch+1, memory_mib, vcpus))
+        return resource_profile(db, key)
+
+
+def host_available_mib():
+    try:
+        text = Path('/proc/meminfo').read_text(encoding='ascii')
+    except (OSError, UnicodeError):
+        return None
+    match = re.search(r'^MemAvailable:[ \t]+([0-9]+)[ \t]+kB$', text, re.MULTILINE)
+    return int(match[1]) // 1024 if match else None
+
+
 def budget_state(db):
-    epoch, slots = db.execute('SELECT epoch,slots FROM guest_budget WHERE singleton=1').fetchone()
+    epoch, slots, headroom = db.execute('SELECT epoch,slots,headroom_mib FROM guest_budget WHERE singleton=1').fetchone()
     held = [dict(row) for row in db.execute('SELECT slot,id,revision FROM running ORDER BY slot')]
     used = len(held)
+    # Active profiles are immutable until exact stop recovery releases the hold.
+    profiles = [resource_profile(db, row['id']) for row in held]
     return dict(epoch=epoch, slots=slots, used=used, available=slots-used, guests=held,
-                memory_mib=512*used, cpu_millis=1000*used,
+                headroom_mib=headroom, host_available_mib=host_available_mib(),
+                memory_mib=sum(p['memory_mib'] for p in profiles), cpu_millis=sum(p['vcpus']*1000 for p in profiles),
                 max_memory_mib=512*slots, max_cpu_millis=1000*slots)
 
 
@@ -1001,7 +1042,7 @@ def budget(root):
         return budget_state(db)
 
 
-def set_budget(root, epoch, slots):
+def set_budget(root, epoch, slots, headroom_mib=None):
     with catalog(root) as db:
         state = budget_state(db)
         if epoch != state['epoch']:
@@ -1010,7 +1051,11 @@ def set_budget(root, epoch, slots):
             raise ValueError('guest budget requires 1 to 4 slots')
         if state['used'] or db.execute('SELECT 1 FROM pending_save').fetchone():
             raise RuntimeError('catalog busy')
-        db.execute('UPDATE guest_budget SET epoch=epoch+1, slots=?', (slots,))
+        if headroom_mib is None:
+            headroom_mib = state['headroom_mib']
+        if type(headroom_mib) is not int or not 0 <= headroom_mib < 2**31:
+            raise ValueError('invalid host memory headroom')
+        db.execute('UPDATE guest_budget SET epoch=epoch+1, slots=?, headroom_mib=?', (slots, headroom_mib))
         return budget_state(db)
 
 
@@ -1281,6 +1326,7 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
         row = selected(db, key, revision)
         snapshot = private_settings(db, key)
         admission_epoch = budget_state(db)['epoch']
+        profile = resource_profile(db, key)
         sharing = resolve_shares(db, root, key, revision) if live_mount else None
         document_selection = document_state(db, key)
         quota = quota_policy(db, key)
@@ -1313,12 +1359,23 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
             state = budget_state(db)
             if state['epoch'] != admission_epoch:
                 raise RuntimeError('guest budget changed during staging')
+            if resource_profile(db, key) != profile:
+                raise RuntimeError('resource profile changed during staging')
             if any(guest['id'] == key for guest in state['guests']):
                 raise RuntimeError('installation in use; catalog guest budget occupied')
             occupied = {guest['slot'] for guest in state['guests']}
             slot = next((n for n in range(1, state['slots'] + 1) if n not in occupied), None)
             if slot is None:
                 raise RuntimeError('catalog guest budget occupied')
+            if state['memory_mib'] + profile['memory_mib'] > state['max_memory_mib']:
+                raise RuntimeError('catalog memory budget exceeded')
+            if state['cpu_millis'] + profile['vcpus'] * 1000 > state['max_cpu_millis']:
+                raise RuntimeError('catalog CPU budget exceeded')
+            if state['headroom_mib']:
+                # Include held guests that may not yet have faulted in their RAM.
+                required = state['headroom_mib'] + state['memory_mib'] + profile['memory_mib']
+                if state['host_available_mib'] is None or state['host_available_mib'] < required:
+                    raise RuntimeError('insufficient or unknown host memory headroom')
             db.execute('INSERT INTO running VALUES (?,?,?,?)', (slot, key, revision, token))
         return [root.resolve(), str(revision), token], release
     # A crash or uncertain manager outcome leaves the slot held. Never expire a
@@ -1345,6 +1402,7 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
     runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
            kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
            checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
+           **({'memory_mib': profile['memory_mib'], 'vcpus': profile['vcpus']} if profile['epoch'] else {}),
            **({'live_mount': True, 'metadata': metadata, 'backup_source': backup['source'],
                'quota': quota[1], 'shared': sharing[1], 'writable': writers,
                'shared_commit': commit_shared, 'shared_refresh': refresh} if live_mount else {}))
@@ -1355,9 +1413,18 @@ if __name__ == '__main__':
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('budget')
+    for action in ('resources', 'set-resources'):
+        cmd = commands.add_parser(action)
+        cmd.add_argument('key')
+        cmd.add_argument('revision', type=int)
+        if action == 'set-resources':
+            cmd.add_argument('epoch', type=int)
+            cmd.add_argument('memory_mib', type=int)
+            cmd.add_argument('vcpus', type=int)
     configure_budget = commands.add_parser('set-budget')
     configure_budget.add_argument('epoch', type=int)
     configure_budget.add_argument('slots', type=int)
+    configure_budget.add_argument('--headroom-mib', type=int)
     for action in ('grant', 'shares', 'revoke', 'share-log'):
         cmd = commands.add_parser(action)
         cmd.add_argument('key')
@@ -1431,6 +1498,7 @@ if __name__ == '__main__':
     args = vars(parser.parse_args())
     action = args.pop('action')
     lifecycle = {'budget': budget, 'set-budget': set_budget,
+                 'resources': resources, 'set-resources': set_resources,
                  'grant': grant, 'shares': shares, 'revoke': revoke, 'share-log': share_log,
                  'retained': retained, 'collect-removed': collect_removed, 'uninstall': uninstall,
                  'purge': purge, 'reinstall': reinstall}

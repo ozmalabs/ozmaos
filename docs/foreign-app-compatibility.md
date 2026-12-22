@@ -665,14 +665,39 @@ python3 scripts/appimage_catalog.py "$CATALOG" budget
 python3 scripts/appimage_catalog.py "$CATALOG" set-budget "$EPOCH" 2
 ```
 
-Each reservation accounts for 512 MiB of configured guest RAM and 1,000
-CPU milliseconds per second. `budget` lists slot holders, available slots,
+Each slot contributes 512 MiB of guest RAM and 1,000 CPU milliseconds per
+second to the aggregate budget. `budget` lists slot holders, available slots,
 reserved totals and configured maxima. These are cooperative catalog limits;
 they exclude host overhead, staging work, other catalogs and direct launches.
 They do not enforce machine-wide resources. Only one guest may run per
 installation. Existing catalogs migrate the original slot and any active
 hold. Do not mix old and new catalog writers. Automatic document compaction
 is deferred while other guests are held.
+
+### Installation resource profiles and host memory checks
+
+Rebuild the release bridge before using custom profiles. Each installation
+defaults to 512 MiB and one vCPU. Select 512, 768 or 1024 MiB and one or two
+vCPUs. Use the separate `epoch` values from `resources` and `budget`:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" resources "$ID" "$INSTALL_REVISION"
+python3 scripts/appimage_catalog.py "$CATALOG" set-resources "$ID" "$INSTALL_REVISION" "$PROFILE_EPOCH" 768 2
+python3 scripts/appimage_catalog.py "$CATALOG" set-budget "$BUDGET_EPOCH" 3 --headroom-mib 512
+```
+
+The profile follows updates and retained reinstall. Change it while the
+installation is idle. A free slot alone does not guarantee admission. The
+catalog also checks total memory and CPU claims, at 1,000 CPU milliseconds
+per vCPU. A 768 MiB, two-vCPU guest and a default guest need three budget
+slots even though they use only two concurrent guest positions.
+
+`--headroom-mib` optionally requires Linux `MemAvailable` to cover the new
+guest, all held RAM claims and the requested margin. An unavailable reading
+denies admission when enabled. Zero disables this check (default); omitting
+the option preserves the previous setting. This conservative check can count
+resident guest RAM twice. It samples host memory after staging and does not
+measure cgroup limits, prevent races across catalogs or enforce CPU time.
 
 ### Slot recovery
 
@@ -716,7 +741,7 @@ or provide a stable identity across updates.
 
 `AdmittedWorkloadCoordinator` links a CPU and memory reservation to an
 owner-scoped `Running` mutation in a fresh `LocalWorkloadStore`. The per-run
-budget is 512 MiB of configured guest RAM and 1,000 CPU milliseconds for
+default budget is 512 MiB of configured guest RAM and 1,000 CPU milliseconds for
 one vCPU. Oversized claims are denied before VM startup. Both dimensions use
 `ObserveOnly`: separate invocations do not share capacity accounting and
 there is no host cgroup enforcement or accounting for emulator overhead.
@@ -743,7 +768,7 @@ python3 scripts/qemu-appimage-dev.py viewer.pack "$GENERATION" "$APPROVED_DIGEST
 ```
 
 The SDK stages at most 64 MiB. The ephemeral initramfs contains no host
-directories or data disks. QEMU runs TCG with 512 MiB RAM, seccomp sandbox
+directories or data disks. QEMU runs TCG with 512 MiB RAM by default, seccomp sandbox
 options, no NIC and no display. Guest init runs `--appimage-extract-and-run`
 as UID 65534 with no new privileges, private temporary storage and no application
 stdio. The guest watchdog allows eight seconds; the workload runner allows 60

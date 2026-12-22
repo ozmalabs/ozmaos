@@ -348,7 +348,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     }
-    let [qemu, kernel, initramfs, state_root, rest @ ..] = args.as_slice() else {
+    let mut memory_mib = 512;
+    let mut vcpus = 1;
+    let args = if args.first().is_some_and(|arg| arg == "--memory-mib") {
+        if args.len() < 4 || args[2] != "--vcpus" {
+            return Err("expected --memory-mib VALUE --vcpus VALUE before guest arguments".into());
+        }
+        memory_mib = args[1].to_str().ok_or("invalid memory")?.parse::<u32>()?;
+        vcpus = args[3].to_str().ok_or("invalid vcpus")?.parse::<u8>()?;
+        if !matches!(memory_mib, 512 | 768 | 1024) || !matches!(vcpus, 1 | 2) {
+            return Err("unsupported guest profile".into());
+        }
+        &args[4..]
+    } else {
+        args.as_slice()
+    };
+    let [qemu, kernel, initramfs, state_root, rest @ ..] = args else {
         return Err(
             "expected QEMU KERNEL INITRAMFS PRIVATE_STATE [INSTALLATION CATALOG REVISION TOKEN]"
                 .into(),
@@ -379,6 +394,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => return Err("unexpected arguments".into()),
     };
+    if catalog.is_none() && (memory_mib != 512 || vcpus != 1) {
+        return Err("custom guest profile requires a catalog reservation".into());
+    }
     let artifact = QemuVmArtifact::new(QemuGuestConfig {
         id: "appimage".into(),
         qemu: qemu.into(),
@@ -386,8 +404,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         initramfs: initramfs.into(),
         state_root: state_root.into(),
         kernel_cmdline: "console=ttyS0 quiet panic=-1 rdinit=/init".into(),
-        memory_mib: 512,
-        vcpus: 1,
+        memory_mib,
+        vcpus,
     })?;
     let serial = reconcile_installation(artifact, Default::default(), catalog.map(|c| c.0))?;
     if let Some((key, root, revision, token)) = catalog {

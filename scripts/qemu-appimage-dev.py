@@ -441,7 +441,14 @@ def staging_parent():
     return parent
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1):
+    if type(memory_mib) is not int or memory_mib not in (512, 768, 1024):
+        raise ValueError('memory_mib must be 512, 768, or 1024')
+    if type(vcpus) is not int or vcpus not in (1, 2):
+        raise ValueError('vcpus must be 1 or 2')
+    custom_profile = memory_mib != 512 or vcpus != 1
+    if custom_profile and (checkpoint is None or settings is None or reserve is None or not installation):
+        raise ValueError('custom guest profiles require catalog state')
     if os.geteuid() == 0:
         raise PermissionError('run QEMU as an unprivileged user')
     if shared is not None:
@@ -539,6 +546,8 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         local_kernel.chmod(0o400)
         archive.chmod(0o400)
         command = [manager, local_qemu, local_kernel, archive, tmp]
+        if custom_profile:
+            command[1:1] = ['--memory-mib', str(memory_mib), '--vcpus', str(vcpus)]
         if installation is not None:
             command.append(installation)
         with save_channel(tmp, checkpoint, live_mount, documents, settings, metadata, quota), share_channel(tmp, writable, shared_commit, shared_refresh):

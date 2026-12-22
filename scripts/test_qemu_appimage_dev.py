@@ -26,7 +26,18 @@ class Guest(unittest.TestCase):
             tree = work / 'AppDir'
             tree.mkdir()
             script = tree / 'AppRun'
-            script.write_text('#!/bin/sh\nset -eu\nprintf x >> "$HOME/ozma-state"\n')
+            script.write_text('''#!/bin/sh
+set -eu
+bb=/bin/busybox
+cpu=$($bb grep -c '^processor' /proc/cpuinfo)
+ram=$($bb awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+if test "$cpu" = 2; then
+    test "$ram" -gt 600000
+else
+    test "$cpu" = 1 && test "$ram" -lt 530000 || exit 45
+fi
+printf '%s' "$cpu" >> "$HOME/ozma-state"
+''')
             script.chmod(0o755)
             subprocess.run(['mksquashfs', tree, work / 'fs', '-quiet', '-no-progress',
                             '-processors', '1'], check=True)
@@ -41,7 +52,9 @@ class Guest(unittest.TestCase):
             second = catalog_api['select'](root, source=pack, generation=generation, digest=digest)
             installations = (first['id'], second['id'])
             self.assertNotEqual(*installations)
-            catalog_api['set_budget'](root, 0, 2)
+            catalog_api['set_budget'](root, 0, 3)
+            command = ['python3', Path(__file__).with_name('appimage_catalog.py'), root]
+            subprocess.check_output(command + ['set-resources', first['id'], '1', '0', '768', '2'])
             with catalog_api['catalog'](root) as db:
                 for key in installations:
                     catalog_api['write_settings'](db, key, key.encode())
@@ -49,13 +62,22 @@ class Guest(unittest.TestCase):
             spawn = subprocess.run
             def check_both():
                 state = catalog_api['budget'](root)
-                self.assertEqual((state['used'], state['memory_mib'], state['cpu_millis']), (2, 1024, 2000))
+                self.assertEqual((state['used'], state['memory_mib'], state['cpu_millis']), (2, 1280, 3000))
                 self.assertEqual({row['id'] for row in state['guests']}, set(installations))
             gate = threading.Barrier(2, action=check_both)
 
             def wait_then_spawn(args, **kwargs):
                 if Path(args[0]).name == 'appimage-guest' and args[1] not in ('documents', 'sealed-documents'):
                     gate.wait(timeout=60)
+                    result = spawn(args, **kwargs)
+                    custom = args[1] == '--memory-mib'
+                    state = Path(args[8 if custom else 4])
+                    reservation, = json.loads((state / 'admission.json').read_bytes())['reservations']
+                    claims = reservation['claims']
+                    self.assertEqual(claims['memory_bytes']['units'], (768 if custom else 512) * 1024**2)
+                    self.assertEqual(claims['cpu_millis']['units'], 2000 if custom else 1000)
+                    self.assertEqual(reservation['state'], 'released')
+                    return result
                 return spawn(args, **kwargs)
 
             with patch('subprocess.run', side_effect=wait_then_spawn):
@@ -66,7 +88,8 @@ class Guest(unittest.TestCase):
             self.assertEqual(catalog_api['budget'](root)['used'], 0)
             with catalog_api['catalog'](root) as db:
                 for key in installations:
-                    self.assertEqual(catalog_api['private_settings'](db, key), (2, key.encode() + b'x'))
+                    expected = b'2' if key == first['id'] else b'1'
+                    self.assertEqual(catalog_api['private_settings'](db, key), (2, key.encode() + expected))
 
     @unittest.skipUnless(os.getenv('SQLITE_AMALGAMATION'), 'requires trusted sqlite3.c and sqlite3.h')
     def test_sqlite_rollback_journal(self):

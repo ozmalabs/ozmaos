@@ -518,6 +518,103 @@ class Catalog(unittest.TestCase):
         stop(other)
         self.assertEqual(api['budget'](self.root)['used'], 0)
 
+    def test_installation_resources_defaults_validation_and_stale_epoch(self):
+        resources = api['resources']
+        set_resources = api['set_resources']
+        self.assertEqual(resources(self.root, self.key, 1), {
+            'epoch': 0, 'memory_mib': 512, 'vcpus': 1,
+        })
+        updated = set_resources(self.root, self.key, 1, 0, 768, 2)
+        self.assertEqual(updated, {'epoch': 1, 'memory_mib': 768, 'vcpus': 2})
+        self.assertEqual(resources(self.root, self.key, 1), updated)
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            set_resources(self.root, self.key, 1, 0, 1024, 1)
+        for memory_mib, vcpus in [(256, 1), (1536, 1), (512, 0), (512, 3)]:
+            with self.subTest(memory_mib=memory_mib, vcpus=vcpus):
+                with self.assertRaisesRegex(ValueError, 'resource|memory|CPU|vCPU|invalid'):
+                    set_resources(self.root, self.key, 1, 1, memory_mib, vcpus)
+
+    def test_profile_staging_and_retained_reinstallation(self):
+        args = self.root, self.key, 1
+        def stale(*unused, reserve, **kwargs):
+            api['set_resources'](*args, 0, 768, 1)
+            reserve()
+        with patch('runpy.run_path', return_value={'run': stale}):
+            with self.assertRaisesRegex(RuntimeError, 'profile changed'):
+                launch(*args, None, None)
+        api['uninstall'](*args)
+        api['reinstall'](self.root, self.key, 2, **self.first)
+        self.assertEqual(api['resources'](self.root, self.key, 3)['memory_mib'], 768)
+        api['uninstall'](self.root, self.key, 3, delete_data=True)
+        with api['catalog'](self.root) as db:
+            self.assertEqual(api['resource_profile'](db, self.key)['epoch'], 0)
+
+    def test_memory_headroom_denial_and_exact_boundary(self):
+        api['set_budget'](self.root, 0, 2, headroom_mib=256)
+        def stage(*unused, reserve, **kwargs):
+            reserve()
+        with patch('runpy.run_path', return_value={'run': stage}):
+            for available in (None, 767):
+                with patch.dict(launch.__globals__, host_available_mib=lambda: available):
+                    with self.assertRaisesRegex(RuntimeError, 'headroom'):
+                        launch(self.root, self.key, 1, None, None)
+                    self.assertEqual(api['budget'](self.root)['used'], 0)
+            with patch.dict(launch.__globals__, host_available_mib=lambda: 768):
+                launch(self.root, self.key, 1, None, None)
+                other = select(self.root, **self.second)['id']
+                with self.assertRaisesRegex(RuntimeError, 'headroom'):
+                    launch(self.root, other, 1, None, None)
+                self.assertEqual(api['budget'](self.root)['used'], 1)
+
+    def test_resource_changes_require_idle_installation(self):
+        held = {}
+
+        def reserve_runner(*args, installation, reserve, **kwargs):
+            held[installation] = reserve()
+
+        with patch('runpy.run_path', return_value={'run': reserve_runner}):
+            launch(self.root, self.key, 1, None, None)
+            with self.assertRaisesRegex(RuntimeError, 'in use|busy|running'):
+                api['set_resources'](self.root, self.key, 1, 0, 768, 2)
+        token = held[self.key][0][2]
+        receipt = self.root / (token + '.stopped')
+        receipt.write_text(f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n')
+        receipt.chmod(0o600)
+        self.assertEqual(api['recover'](self.root), 'released')
+        self.assertEqual(api['set_resources'](self.root, self.key, 1, 0, 768, 2), {
+            'epoch': 1, 'memory_mib': 768, 'vcpus': 2,
+        })
+
+    def test_resource_admission_enforces_aggregate_cpu_and_memory(self):
+        other = select(self.root, **self.second)['id']
+        api['set_budget'](self.root, 0, 2)
+        held = {}
+
+        def reserve_runner(*args, installation, reserve, **kwargs):
+            held[installation] = reserve()
+
+        with patch('runpy.run_path', return_value={'run': reserve_runner}):
+            # Two CPUs fill the aggregate CPU budget; the free second slot must
+            # not permit another default guest.
+            api['set_resources'](self.root, self.key, 1, 0, 512, 2)
+            launch(self.root, self.key, 1, None, None)
+            with self.assertRaisesRegex(RuntimeError, 'capacity|budget|resource|CPU'):
+                launch(self.root, other, 1, None, None)
+
+        token = held[self.key][0][2]
+        receipt = self.root / (token + '.stopped')
+        receipt.write_text(f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n')
+        receipt.chmod(0o600)
+        api['recover'](self.root)
+        held.clear()
+
+        with patch('runpy.run_path', return_value={'run': reserve_runner}):
+            # 1024 MiB exactly fills memory; CPU and a slot remain available.
+            api['set_resources'](self.root, self.key, 1, 1, 1024, 1)
+            launch(self.root, self.key, 1, None, None)
+            with self.assertRaisesRegex(RuntimeError, 'capacity|budget|resource|memory'):
+                launch(self.root, other, 1, None, None)
+
     def test_guest_budget_change_requires_idle_and_token_recovery(self):
         other = select(self.root, **self.second)['id']
         held = {}
