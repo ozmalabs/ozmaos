@@ -37,12 +37,17 @@ and embedded updaters. Type 1 is unsupported.
 ## Disposable x86-64 AppImage guest experiment
 
 Only use trusted development fixtures. This standalone script exercises the
-upstream Type 2 runtime inside QEMU, independently of inventory review. It
-does not change `ozmad` policy. Supply an independently approved digest,
+upstream Type 2 runtime inside QEMU, independently of inventory review.
+Python stages the pinned image and builds the initramfs. The Rust example
+uses `ozmad`'s `QemuGuestManager` to own the QEMU child, check QMP startup,
+journal process identity and input hashes, and reap the child on poweroff or
+failure. The journal lives in the disposable directory. The Core Supervisor
+does not admit or automatically start these workloads. Supply an independently approved digest,
 generation, development Linux kernel and static BusyBox, as a non-root user:
 
 ```sh
 export PYTHONPATH=../ozma-sdk/python
+cargo build --locked --release -p ozmad --example appimage-guest
 python3 scripts/qemu-appimage-dev.py viewer.pack "$GENERATION" "$APPROVED_DIGEST" \
   "$OZMA_KERNEL" "$OZMA_BUSYBOX" --approve-dev-guest
 ```
@@ -52,7 +57,8 @@ directories or data disks. QEMU runs TCG with 512 MiB RAM, seccomp sandbox
 options, no NIC and no display. Guest init runs `--appimage-extract-and-run`
 as UID 65534 with no new privileges, private temporary storage and no application
 stdio. The guest watchdog allows eight seconds; the host bounds QEMU to 30
-seconds. Serial status is diagnostic only. A zero exit cannot authorize a
+seconds. The manager checks the serial file against a 256 KiB limit and
+rejects excess output. Serial status is diagnostic only. A zero exit cannot authorize a
 grant, update or subsequent launch. There is no GUI, persistence, FUSE or
 desktop integration. Dynamic dependencies beyond BusyBox are unavailable.
 

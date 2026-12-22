@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -121,6 +121,27 @@ pub struct QemuGuestManager {
 impl QemuGuestManager {
     /// Start a generic Linux guest with bounded TCG resources and a private QMP socket.
     pub fn start(config: QemuGuestConfig) -> Result<Self, GuestError> {
+        Self::start_profile(config, false)
+    }
+
+    /// Run one development fixture to poweroff. Serial bytes are untrusted
+    /// diagnostics, never a health appraisal or permission to promote a slot.
+    pub fn run_disposable(config: QemuGuestConfig) -> Result<Vec<u8>, GuestError> {
+        if unsafe { libc::geteuid() } == 0 {
+            return Err(GuestError::InvalidConfig(
+                "disposable guest requires non-root host",
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut guest = Self::start_profile(config, true)?;
+        let log = guest.serial_log_path();
+        let child = guest.child.as_mut().ok_or(GuestError::IdentityMismatch)?;
+        let result = reap_disposable(child, &log, deadline);
+        guest.set_phase(GuestPhase::Stopped)?;
+        result
+    }
+
+    fn start_profile(config: QemuGuestConfig, disposable: bool) -> Result<Self, GuestError> {
         let paths = validate_config(&config)?;
         let run_dir = paths.state_root.join(&config.id);
         match fs::create_dir(&run_dir) {
@@ -141,7 +162,26 @@ impl QemuGuestManager {
             .mode(0o600)
             .open(&stderr_path)?;
         let qmp_arg = format!("unix:{},server=on,wait=off", qmp_socket.display());
-        let mut child = Command::new(&paths.qemu)
+        let mut command = Command::new(&paths.qemu);
+        if disposable {
+            if paths
+                .state_root
+                .as_os_str()
+                .as_encoded_bytes()
+                .contains(&b',')
+            {
+                return Err(GuestError::InvalidConfig(
+                    "QEMU option delimiter in state path",
+                ));
+            }
+            command.current_dir(&run_dir).args([
+                "-nic",
+                "none",
+                "-sandbox",
+                "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+            ]);
+        }
+        let mut child = command
             .arg("-no-user-config")
             .arg("-nodefaults")
             .arg("-machine")
@@ -369,6 +409,50 @@ impl QemuGuestManager {
         self.record.phase = phase;
         persist_record(&self.journal_path, &self.record)
             .map_err(|_| GuestError::CommitOutcomeUnknown)
+    }
+}
+
+fn reap_disposable(
+    child: &mut Child,
+    log: &Path,
+    deadline: Instant,
+) -> Result<Vec<u8>, GuestError> {
+    let result = wait_disposable(child, log, deadline);
+    if result.is_err() {
+        // Only the directly owned child may be killed; never signal a journal PID.
+        let _ = child.kill();
+        child.wait()?;
+    }
+    result
+}
+
+fn wait_disposable(
+    child: &mut Child,
+    log: &Path,
+    deadline: Instant,
+) -> Result<Vec<u8>, GuestError> {
+    const MAX_SERIAL: u64 = 256 * 1024;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(GuestError::Timeout("disposable guest poweroff"));
+        }
+        if fs::metadata(log)?.len() > MAX_SERIAL {
+            return Err(GuestError::InvalidConfig("guest serial budget exceeded"));
+        }
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(GuestError::Qmp(format!("QEMU exited: {status}")));
+            }
+            let mut bytes = Vec::new();
+            File::open(log)?
+                .take(MAX_SERIAL + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_SERIAL {
+                return Err(GuestError::InvalidConfig("guest serial budget exceeded"));
+            }
+            return Ok(bytes);
+        }
+        thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -635,6 +719,27 @@ impl Qmp {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn disposable_deadline_and_log_overflow_reap_owned_process() {
+        let path = std::env::temp_dir().join(format!("ozma-serial-{}", std::process::id()));
+        let file = File::create_new(&path).unwrap();
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        assert!(matches!(
+            reap_disposable(&mut child, &path, Instant::now()),
+            Err(GuestError::Timeout(_))
+        ));
+        assert!(child.try_wait().unwrap().is_some());
+        file.set_len(256 * 1024 + 1).unwrap();
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(matches!(
+            reap_disposable(&mut child, &path, deadline),
+            Err(GuestError::InvalidConfig("guest serial budget exceeded"))
+        ));
+        assert!(child.try_wait().unwrap().is_some());
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn qmp_handshake_events_and_response_ids_are_checked() {

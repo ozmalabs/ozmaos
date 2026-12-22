@@ -55,14 +55,12 @@ def run(pack_path, generation, sha256, kernel, busybox):
         with archive.open('xb') as out:
             subprocess.run(['cpio', '--quiet', '-o', '-H', 'newc', '--owner=0:0'],
                            input=('\n'.join(names) + '\n').encode(), cwd=root, stdout=out, check=True)
-        result = subprocess.run([
-            'qemu-system-x86_64', '-no-user-config', '-nodefaults', '-machine', 'q35,accel=tcg',
-            '-m', '512', '-cpu', 'max', '-nic', 'none', '-display', 'none', '-monitor', 'none',
-            '-serial', 'stdio', '-no-reboot', '-sandbox',
-            'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny',
-            '-kernel', str(Path(kernel).resolve()), '-initrd', str(archive),
-            '-append', 'console=ttyS0 quiet panic=-1 rdinit=/init'],
-            cwd=tmp, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True, timeout=30)
+        manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
+        qemu = shutil.which('qemu-system-x86_64')
+        if not qemu or not manager.is_file():
+            raise RuntimeError('requires QEMU and cargo build --release -p ozmad --example appimage-guest')
+        result = subprocess.run([manager, Path(qemu).resolve(), Path(kernel).resolve(), archive, tmp],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
         markers = [line for line in result.stdout.splitlines() if line.startswith(b'ozma-guest:')]
         if markers != [b'ozma-guest: starting', b'ozma-guest: exit=0']:
             raise RuntimeError(f'guest did not report success: {markers[:2]!r}')
