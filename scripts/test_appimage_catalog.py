@@ -70,6 +70,38 @@ class Catalog(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'in use'):
             select(self.root, key=self.key, revision=1, **self.second)
 
+    def test_recovery_requires_exact_private_receipt(self):
+        token = 'a' * 32
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, token))
+        path = self.root / (token + '.stopped')
+        exact = f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n'
+        pending = self.root / ('.' + token + '.pending')
+        pending.write_text(exact)
+        self.assertEqual(api['recover'](self.root), 'held')
+        path.symlink_to(pending)
+        with self.assertRaises(OSError):
+            api['recover'](self.root)
+        path.unlink()
+        for data in (exact.replace(self.key, 'other'), exact.replace(' 1 ', ' 2 '),
+                     exact.replace(token, 'b' * 32), exact[:-1], exact + 'extra'):
+            path.write_text(data)
+            path.chmod(0o600)
+            with self.assertRaisesRegex(RuntimeError, 'invalid stop receipt'):
+                api['recover'](self.root)
+        path.write_text(exact)
+        path.chmod(0o644)
+        with self.assertRaisesRegex(RuntimeError, 'invalid stop receipt'):
+            api['recover'](self.root)
+        path.chmod(0o600)
+        self.assertEqual(api['recover'](self.root), 'released')
+        self.assertEqual(api['recover'](self.root), 'idle')
+        # A replay after catalog commit cannot release a fresh run.
+        path.write_text(exact)
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, 'c' * 32))
+        self.assertEqual(api['recover'](self.root), 'held')
+
     def test_update_during_preparation(self):
         def stale(*args, reserve, **kwargs):
             select(self.root, key=self.key, revision=1, **self.second)
@@ -78,3 +110,24 @@ class Catalog(unittest.TestCase):
         with patch('runpy.run_path', return_value={'run': stale}):
             with self.assertRaisesRegex(ValueError, 'stale revision'):
                 launch(self.root, self.key, 1, None, None)
+
+    def test_next_launch_consumes_only_confirmed_prior_run(self):
+        other = select(self.root, **self.second)['id']
+        tokens = []
+
+        def stopped(*args, installation, reserve):
+            (root, revision, token), release = reserve()
+            tokens.append(token)
+            path = root / (token + '.stopped')
+            path.write_text(f'ozma-appimage-stopped-v1 {installation} {revision} {token}\n')
+            path.chmod(0o600)
+            if len(tokens) == 1:
+                raise ConnectionError('lost reply')
+            release()
+
+        with patch('runpy.run_path', return_value={'run': stopped}):
+            with self.assertRaises(ConnectionError):
+                launch(self.root, self.key, 1, None, None)
+            launch(self.root, other, 1, None, None)
+        self.assertEqual(len(set(tokens)), 2)
+        self.assertEqual(api['recover'](self.root), 'idle')

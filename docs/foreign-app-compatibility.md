@@ -59,10 +59,25 @@ disk; there is no garbage collection or persistent guest home yet.
 
 SQLite serializes selection and reserves one guest slot per catalog after
 staging. Launch rechecks selection before taking that slot. The holder cannot
-be updated during execution. The slot is released on successful manager return
-after observed stop, even when AppRun failed. A crash or manager error leaves
-the catalog blocked (`held=1`); preserve state for operator investigation.
-There is no automatic stale-slot recovery. This cooperative limit does not
+be updated during execution. After observed stop and reservation release, the
+Rust bridge syncs a private receipt for the installation, revision and random
+run token before returning diagnostics. The catalog removes the matching hold
+transactionally and deletes the receipt after commit. A receipt confirms
+termination even when AppRun failed; it makes no claim about application health.
+
+If the launcher loses the reply, the next launch checks for that receipt.
+To reconcile without launching, including before an update, run:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" recover
+```
+
+`released` means the exact receipt was consumed, `idle` means no slot was held,
+and `held` means no final receipt was found. A missing, partial or mismatched
+receipt cannot free the slot. Preserve the catalog for operator investigation
+if the manager stopped before publishing evidence. No elapsed-time or PID
+heuristic is used. This trusts the local catalog owner and a private local
+filesystem; the receipt is not signed. The cooperative limit does not
 cover direct fixture invocations or independent catalogs. Exercise the catalog
 with `APPIMAGE_TEST_RUNTIME` set and `python3 -m unittest scripts/test_appimage_catalog.py`.
 

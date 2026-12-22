@@ -8,6 +8,7 @@ import re
 import runpy
 import secrets
 import sqlite3
+import stat
 import tempfile
 from contextlib import contextmanager
 
@@ -95,6 +96,35 @@ def select(root, *, source=None, generation=None, digest=None, key=None, revisio
         return dict(db.execute('SELECT * FROM installs WHERE id=?', (key,)).fetchone())
 
 
+def recover(root, expected_token=None):
+    """Release exactly one confirmed stop. Missing evidence never frees a slot."""
+    with catalog(root) as db:
+        held = db.execute('SELECT * FROM running WHERE slot=1').fetchone()
+        if held is None:
+            return 'idle'
+        key, revision, token = held['id'], held['revision'], held['token']
+        if expected_token is not None and token != expected_token:
+            raise RuntimeError('guest ownership changed')
+        selected(db, key, revision)
+        if not re.fullmatch('[0-9a-f]{32}', token):
+            raise RuntimeError('invalid run token')
+        path = root / (token + '.stopped')
+        expected = f'ozma-appimage-stopped-v1 {key} {revision} {token}\n'.encode()
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return 'held'
+        with os.fdopen(fd, 'rb') as stream:
+            st = os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077
+                    or stream.read(len(expected) + 1) != expected):
+                raise RuntimeError('invalid stop receipt')
+        db.execute('DELETE FROM running WHERE slot=1 AND token=?', (token,))
+    # Delete only after durable catalog commit; stale tokens cannot release later runs.
+    path.unlink(missing_ok=True)
+    return 'released'
+
+
 def launch(root, key, revision, kernel, busybox):
     runner = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))['run']
     token = secrets.token_hex(16)
@@ -102,19 +132,22 @@ def launch(root, key, revision, kernel, busybox):
         row = selected(db, key, revision)
 
     def reserve():
+        # Reconcile a lost completion reply before competing for the slot.
+        # Recheck occupancy under the write transaction below: another caller
+        # may have taken the slot after recovery committed.
+        recover(root)
         with catalog(root) as db:
             if selected(db, key, revision) != row:
                 raise RuntimeError('installation changed')
             if db.execute('SELECT 1 FROM running').fetchone():
                 raise RuntimeError('catalog guest budget occupied')
             db.execute('INSERT INTO running VALUES (1,?,?,?)', (key, revision, token))
-        return release
+        return [root.resolve(), str(revision), token], release
     # A crash or uncertain manager outcome leaves the slot held. Never expire a
     # potentially live guest merely because the launcher is gone.
     def release():
-        with catalog(root) as db:
-            if db.execute('DELETE FROM running WHERE slot=1 AND token=?', (token,)).rowcount != 1:
-                raise RuntimeError('guest ownership changed')
+        if recover(root, token) == 'held':
+            raise RuntimeError('missing stop receipt')
     runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
            kernel, busybox, installation=key, reserve=reserve)
 
@@ -123,7 +156,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
-    for action in ('install', 'update', 'rollback', 'run', 'list'):
+    for action in ('install', 'update', 'rollback', 'run', 'list', 'recover'):
         cmd = commands.add_parser(action)
         if action in ('update', 'rollback', 'run'):
             cmd.add_argument('key')
@@ -143,6 +176,8 @@ if __name__ == '__main__':
         with catalog(args['root']) as db:
             print(json.dumps([dict(row) for row in db.execute('''SELECT installs.*, running.slot IS NOT NULL AS held
                 FROM installs LEFT JOIN running USING(id) ORDER BY installs.id''')]))
+    elif action == 'recover':
+        print(json.dumps({'status': recover(args['root'])}))
     elif action == 'run':
         del args['approve_dev_guest']
         launch(**args)

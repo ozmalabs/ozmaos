@@ -78,10 +78,15 @@ echo ok > "$HOME/test"
                         self.assertEqual(vm['revision'], record['observed']['applied_revision'])
                         self.assertEqual(vm['artifact_digest'], record['desired']['artifact_digest'])
                         completed.append(vm['guest_id'])
+                        token = args[-1]
+                        receipt = catalog / (token + '.stopped')
+                        self.assertEqual(receipt.read_text(),
+                                         f"ozma-appimage-stopped-v1 {installed['id']} 1 {token}\n")
                         if status == 0:
                             retry = execute(args, capture_output=True)
                             self.assertNotEqual(retry.returncode, 0)
                             self.assertIn(b'disposable state already used', retry.stderr)
+                            raise ConnectionError('lost manager reply')
                     return result
 
                 with patch('subprocess.run', side_effect=check_journal):
@@ -90,7 +95,12 @@ echo ok > "$HOME/test"
                         with self.assertRaisesRegex(RuntimeError, f'exit={expected}'):
                             catalog_api['launch'](catalog, installed['id'], 1, *inputs)
                     else:
-                        catalog_api['launch'](catalog, installed['id'], 1, *inputs)
+                        with self.assertRaisesRegex(ConnectionError, 'lost manager reply'):
+                            catalog_api['launch'](catalog, installed['id'], 1, *inputs)
+                        recovered = execute(['python3', Path(__file__).with_name('appimage_catalog.py'),
+                                             catalog, 'recover'], check=True, capture_output=True)
+                        self.assertEqual(json.loads(recovered.stdout), {'status': 'released'})
+                        self.assertEqual(catalog_api['recover'](catalog), 'idle')
                 self.assertEqual(len(completed), 1)
                 with catalog_api['catalog'](catalog) as db:
                     self.assertIsNone(db.execute('SELECT * FROM running').fetchone())

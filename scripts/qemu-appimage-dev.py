@@ -70,9 +70,11 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         command = [manager, local_qemu, local_kernel, archive, tmp]
         if installation is not None:
             command.append(installation)
-        on_stopped = reserve() if reserve is not None else None
+        if reserve is not None:
+            receipt_args, on_stopped = reserve()
+            command.extend(receipt_args)
         result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
-        if on_stopped is not None:
+        if reserve is not None:
             on_stopped()
         markers = [line for line in result.stdout.splitlines() if line.startswith(b'ozma-guest:')]
         if markers != [b'ozma-guest: starting', b'ozma-guest: exit=0']:
