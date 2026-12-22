@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import re
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -20,12 +21,54 @@ def read_metadata(path):
         return metadata['validate'](stream.read(metadata['MAX_SIDECAR'] + 1))
 
 
+def preferences_path():
+    return Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config')) / 'ozmaos' / 'appimage-manager.json'
+
+
+def load_preferences():
+    """Load only harmless presentation settings; this file can never grant access."""
+    path = preferences_path()
+    try:
+        if (path.parent.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077
+                or path.stat().st_uid != os.geteuid() or path.stat().st_size > 4096):
+            return {}
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):
+            return {}
+        result = {}
+        geometry = data.get('geometry')
+        if isinstance(geometry, str) and len(geometry) <= 40 and re.fullmatch(r'\d{3,5}x\d{3,5}(?:[+-]\d{1,5}){0,2}', geometry):
+            result['geometry'] = geometry
+        if data.get('view') in ('list', 'grid'):
+            result['view'] = data['view']
+        return result
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def save_preferences(data):
+    path = preferences_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.parent.is_symlink() or path.parent.stat().st_uid != os.geteuid() or path.parent.stat().st_mode & 0o077:
+        raise PermissionError('preferences require a private configuration directory')
+    safe = {'geometry': data.get('geometry', ''), 'view': data.get('view', 'list')}
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        pending = Path(tmp)/'preferences'
+        with pending.open('x', encoding='utf-8') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(safe, stream)
+        os.replace(pending, path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('catalog', type=Path)
     args = parser.parse_args()
     cli = [sys.executable, Path(__file__).with_name('appimage_catalog.py'), args.catalog]
     window = tk.Tk()
+    prefs = load_preferences()
+    if prefs.get('geometry'):
+        window.geometry(prefs['geometry'])
     window.title('OzmaOS · Applications')
     columns = ('revision', 'service', 'phase', 'health', 'memory')
     table = ttk.Treeview(window, columns=columns, selectmode='browse', height=12)
@@ -40,6 +83,9 @@ def main():
     active = {}
     gui_runs = {}
     icons = {}
+    grid = None
+    grid_items = {}
+    view = prefs.get('view', 'list')
 
     def command(*parts):
         reply = subprocess.run(cli + list(map(str, parts)), capture_output=True, text=True, timeout=10)
@@ -80,9 +126,18 @@ def main():
                         table.item(key, image=icons[key])
                     except (tk.TclError, IndexError):
                         pass
+                if grid is not None and grid.winfo_exists():
+                    tile = grid_items.get(key)
+                    if tile is None:
+                        tile = ttk.Button(grid, text=label, command=lambda k=key: open_tile(k))
+                        tile.grid(row=len(grid_items)//4, column=len(grid_items)%4, padx=6, pady=6, sticky='nsew')
+                        grid_items[key] = tile
+                    tile.configure(text=label, image=icons.get(key), compound='top')
                 table.item(key, values=values)
             for key in set(table.get_children()) - {r['id'] for r in installs}:
                 table.delete(key)
+                if key in grid_items and grid_items[key].winfo_exists():
+                    grid_items.pop(key).destroy()
             active.clear()
             active.update(runs)
             for key, run in list(gui_runs.items()):
@@ -143,6 +198,48 @@ def main():
                     command('revoke', key, rev, grants[n-1]['grant_id'])
         except Exception as error:
             messagebox.showerror('Application manager', str(error))
+
+    def select_item(key):
+        if table.exists(key):
+            table.selection_set(key)
+            table.focus(key)
+
+    def open_tile(key):
+        if table.exists(key):
+            select_item(key)
+            graphical_run()
+
+    def show_grid():
+        nonlocal grid, view
+        if grid is not None and grid.winfo_exists():
+            grid.lift()
+            return
+        grid = tk.Toplevel(window)
+        view = 'grid'
+        def hide_grid():
+            nonlocal view
+            view = 'list'
+            grid_items.clear()
+            grid.destroy()
+        grid.protocol('WM_DELETE_WINDOW', hide_grid)
+        grid.title('Applications · icon grid')
+        grid_items.clear()
+        window.after_cancel(window.refresh_timer)
+        refresh()
+
+    def switcher():
+        running = [(key, run) for key, run in gui_runs.items() if run[0].poll() is None]
+        if not running:
+            messagebox.showinfo('Running applications', 'No graphical applications are running')
+            return
+        chooser = tk.Toplevel(window)
+        chooser.title('Running applications')
+        for key, _ in running:
+            def choose(k=key):
+                chooser.destroy()
+                select_item(k)
+                graphical_run()
+            ttk.Button(chooser, text=key, command=choose).pack(fill='x', padx=8, pady=4)
 
     def graphical_run():
         if not table.selection():
@@ -336,10 +433,14 @@ def main():
         ttk.Button(window, text=title, command=lambda a=action: act(a)).pack(side='left', padx=4, pady=8)
     ttk.Button(window, text='Policies', command=edit_policy).pack(side='left', padx=4, pady=8)
     ttk.Button(window, text='Run graphically', command=graphical_run).pack(side='left', padx=4, pady=8)
+    ttk.Button(window, text='Icon grid', command=show_grid).pack(side='left', padx=4, pady=8)
+    ttk.Button(window, text='Running apps', command=switcher).pack(side='left', padx=4, pady=8)
     ttk.Button(window, text='Switch to app', command=graphical_run).pack(side='left', padx=4, pady=8)
     ttk.Button(window, text='Import document', command=lambda: document_exchange()).pack(side='left', padx=4, pady=8)
     ttk.Button(window, text='Export document', command=lambda: document_exchange(True)).pack(side='left', padx=4, pady=8)
     refresh()
+    if view == 'grid':
+        show_grid()
     def cancel_refresh(event):
         if event.widget is window:
             window.after_cancel(window.refresh_timer)
@@ -348,6 +449,10 @@ def main():
         if any(process.poll() is None for process, _, _ in gui_runs.values()):
             messagebox.showinfo('Running applications', 'Close active applications with Alt+F4 in their viewers before exiting.')
             return
+        try:
+            save_preferences({'geometry': window.geometry(), 'view': view})
+        except OSError:
+            pass
         window.destroy()
     window.protocol('WM_DELETE_WINDOW', close_manager)
     window.mainloop()

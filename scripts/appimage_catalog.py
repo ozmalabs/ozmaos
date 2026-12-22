@@ -154,9 +154,17 @@ def unseal(db, data, *context):
         raise ValueError('catalog authentication failed') from exc
 
 
+def trial_epoch(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_trials'").fetchone():
+        return 0
+    if db.execute("SELECT 1 FROM core_trials WHERE state='frozen'").fetchone():
+        raise RuntimeError('Core trial: catalog frozen')
+    return db.execute('SELECT count(*) FROM core_trials').fetchone()[0]
+
 def encrypt_catalog(root, rotate=False):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     with catalog(root) as db:
+        trial_epoch(db)
         if rotate != bool(db.cipher):
             raise ValueError('unexpected catalog encryption state')
         if any(db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
@@ -466,6 +474,11 @@ def uninstall(root, key, revision, *, delete_data=False):
     with catalog(root) as db:
         row = selected(db, key, revision)
         require_idle(db, key)
+        if os.getenv('OZMA_NATIVE_INSTALL') == '1' and not delete_data:
+            db.commit()
+            manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
+            return json.loads(subprocess.check_output(
+                [manager, 'lifecycle', root, 'uninstall-retain', key, str(revision), row['generation'], row['digest']], timeout=10))
         db.execute('DELETE FROM managed_apps WHERE id=?', (key,))
         if delete_data:
             queue_removal(db, root, key)
@@ -497,6 +510,7 @@ def reinstall(root, key, revision, source, generation, digest):
 def select(root, *, source=None, generation=None, digest=None, key=None, revision=None, reattach=False, metadata=None):
     """Install, update or explicitly reapprove the retained previous generation."""
     with catalog(root) as db, tempfile.TemporaryDirectory(dir=root) as tmp:
+        trial_epoch(db)
         if metadata is not None:
             if key or reattach:
                 raise ValueError('metadata requires fresh install')
@@ -545,6 +559,16 @@ def select(root, *, source=None, generation=None, digest=None, key=None, revisio
             os.fsync(fd)
         finally:
             os.close(fd)
+        if (reattach or prior) and os.getenv('OZMA_NATIVE_INSTALL') == '1':
+            if prior and generation == prior['generation']:
+                raise ValueError('already selected')
+            # Publish only the verified pack here. All grant and selection changes
+            # belong to the same Rust transaction, including the audit events.
+            db.commit()
+            manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
+            operation = 'reinstall' if reattach else ('rollback' if source is None else 'update')
+            return json.loads(subprocess.check_output(
+                [manager, 'lifecycle', root, operation, key, str(revision), generation, digest], timeout=10))
         if reattach:
             db.execute('INSERT INTO installs VALUES (?,?,?,?,NULL,NULL)', (key, revision + 1, generation, digest))
             db.execute('DELETE FROM retained_installs WHERE id=?', (key,))
@@ -576,6 +600,8 @@ def select(root, *, source=None, generation=None, digest=None, key=None, revisio
 
 def collect_packages(root, apply=False):
     with catalog(root) as db:
+        if apply:
+            trial_epoch(db)
         if apply and db.execute('SELECT 1 FROM running').fetchone():
             raise RuntimeError('catalog busy')
         candidates = db.execute('''SELECT * FROM managed_packs AS p WHERE NOT EXISTS (
@@ -1931,6 +1957,10 @@ def reconcile_boot(root, identity):
 
 
 def claim_service(root, identity, busy=()):
+    with catalog(root) as db:
+        if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_trials'").fetchone()
+                and db.execute("SELECT 1 FROM core_trials WHERE state='frozen'").fetchone()):
+            return None
     if os.environ.get('OZMA_NATIVE_SCHEDULER') == '1':
         manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
         return json.loads(subprocess.check_output([manager, 'scheduler-claim', root, identity[1], *busy], timeout=6))
@@ -2060,13 +2090,14 @@ def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=F
             policy = current
 
 
-def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, stream_input=False, stream_output=False):
+def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, stream_input=False, stream_output=False, revoke_path=None):
     module = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))
     runner = module['run']
     execution_id = supervision[1] if supervision else secrets.token_hex(16)
     token = secrets.token_hex(16)
     recover(root)
     with catalog(root) as db:
+        original_epoch = trial_epoch(db)
         base, keep = policy(db, key)
         compact = (keep and document_state(db, key)['latest'] - base > keep
                    and not db.execute('SELECT 1 FROM running').fetchone())
@@ -2109,6 +2140,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
         # may have taken the slot after recovery committed.
         recover(root)
         with catalog(root, admission=True) as db:
+            if trial_epoch(db) != original_epoch:
+                raise RuntimeError('Core trial during guest staging')
             if selected(db, key, revision) != row:
                 raise RuntimeError('installation changed')
             if supervision and restart_state(db, key) != supervision[0]:
@@ -2200,7 +2233,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
         runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
                kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
                **({k:v for k,v in dict(session_seconds=session_seconds, microphone=microphone, speaker=speaker).items() if v is not None}),
-               **({'stream_input': stream_input, 'stream_output': stream_output} if stream_input or stream_output else {}),
+               **({'stream_input': stream_input, 'stream_output': stream_output, 'revoke_path': revoke_path}
+                  if stream_input or stream_output else {}),
                **({'wayland_clipboard': True} if wayland_clipboard else {}),
                **({'paste_file': paste_file} if paste_file is not None else {}),
                **({'copy_to': copy_to} if copy_to is not None else {}),
@@ -2374,9 +2408,9 @@ if __name__ == '__main__':
                 cmd.add_argument('--wayland-clipboard', action='store_true')
                 cmd.add_argument('--microphone', type=Path)
                 cmd.add_argument('--speaker', type=Path)
-                streaming = cmd.add_mutually_exclusive_group()
-                streaming.add_argument('--stream-input', action='store_true', help='grant live PipeWire microphone for up to 60s')
-                streaming.add_argument('--stream-output', action='store_true', help='grant live PipeWire playback for up to 60s')
+                cmd.add_argument('--stream-input', action='store_true', help='grant live PipeWire microphone for up to 60s')
+                cmd.add_argument('--stream-output', action='store_true', help='grant live PipeWire playback for up to 60s')
+                cmd.add_argument('--revoke-path', type=Path, help='create this file to revoke the live streams')
                 cmd.add_argument('--record-microphone-seconds', type=int)
                 cmd.add_argument('--play-on-speakers', action='store_true')
                 cmd.add_argument('--paste-file', type=Path)
@@ -2460,6 +2494,7 @@ if __name__ == '__main__':
         del args['approve_dev_guest']
         audio = runpy.run_path(str(Path(__file__).with_name('appimage_audio.py')))
         with catalog(args['root']) as db:
+            trial_epoch(db)
             selected(db, args['key'], args['revision'])
         with audio['devices'](args.pop('microphone'), args.pop('speaker'),
                               args.pop('record_microphone_seconds'), args.pop('play_on_speakers')) as (mic, out):

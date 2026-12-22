@@ -23,6 +23,26 @@ catalog_api = runpy.run_path(str(Path(__file__).with_name('appimage_catalog.py')
 @unittest.skipUnless(all(os.getenv(k) for k in ('APPIMAGE_TEST_RUNTIME', 'OZMA_KERNEL', 'OZMA_BUSYBOX')),
                      'requires trusted x86-64 kernel, static BusyBox and AppImage runtime')
 class Guest(unittest.TestCase):
+    def test_runtime_cache_requires_exact_pins(self):
+        pins = run.__globals__['runtime_pins']
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = Path(tmp)/'runtime-cache'/('a'*64)
+            obj.parent.mkdir(mode=0o700)
+            obj.write_bytes(b'fixture')
+            env = {'OZMA_RUNTIME_'+key:value for key,value in dict(UPDATER='/trusted/sdk',REPO='/repo',ROOT='/root',
+                STATE=tmp,HEAD='f'*64,KEY='/key',VERSION='1',PROFILE='all').items()}
+            receipt = dict(version='1',path=str(obj),sha256=obj.name,length=7)
+            with patch.dict(os.environ, env, clear=True), patch.object(subprocess,'check_output') as fetch:
+                fetch.return_value = json.dumps(receipt)
+                self.assertEqual(pins()[0],obj)
+                for changed in (dict(version='2'),dict(path='/other'),dict(length=1)):
+                    fetch.return_value = json.dumps(dict(receipt,**changed))
+                    with self.assertRaises(ValueError):
+                        pins()
+                os.environ['OZMA_RUNTIME_PACK'] = 'fallback'
+                with self.assertRaises(ValueError):
+                    pins()
+
     def test_stream_port(self):
         # Substitute only pw-cat; exercise both QEMU port directions with real pipes.
         with tempfile.TemporaryDirectory() as tmp:
@@ -32,7 +52,9 @@ class Guest(unittest.TestCase):
             script = tree / 'AppRun'
             script.write_text('''#!/bin/sh
 set -eu
-if test -x /bin/ozma-stream-play; then
+if test -x /bin/ozma-stream-play && test -x /bin/ozma-stream-record; then
+    /bin/ozma-stream-record | /bin/busybox head -c 4 | /bin/ozma-stream-play
+elif test -x /bin/ozma-stream-play; then
     printf "abcd" | /bin/ozma-stream-play
 else
     test "$(/bin/ozma-stream-record | /bin/busybox head -c 4)" = abcd
@@ -58,7 +80,12 @@ fi
                 for incoming in (True, False):
                     run(pack, head, digest, os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'],
                         stream_input=incoming, stream_output=not incoming)
-            self.assertEqual(calls, ['--record', '--playback'])
+                self.assertEqual(calls, ['--record', '--playback'])
+                self.assertEqual((work/'output').read_bytes(), b'abcd')
+                (work/'output').unlink()
+                run(pack, head, digest, os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'],
+                    stream_input=True, stream_output=True)
+            self.assertCountEqual(calls[2:], ['--record', '--playback'])
             self.assertEqual((work/'output').read_bytes(), b'abcd')
 
     @unittest.skipUnless(os.getenv('OZMA_WAYLAND_CLIENT'), 'requires unmodified weston-simple-shm')
@@ -156,7 +183,9 @@ wait "$pid"
                 if grab:
                     script.write_text(script.read_text().rstrip() + ' grab\n')
             if toolkit == 'extended':
-                script.write_text(script.read_text().replace('sleep 4','sleep 28'))
+                duration = int(os.getenv('OZMA_ENDURANCE_SECONDS', '28'))
+                self.assertTrue(28 <= duration <= 3570)
+                script.write_text(script.read_text().replace('sleep 4', f'sleep {duration}'))
             elif toolkit:
                 (tree / 'sample.ui').write_text('<interface><object class="GtkWindow" id="window"><child><object class="GtkButton" id="button"><property name="label">Ozma</property><property name="visible">True</property></object></child></object></interface>')
                 args = 'preview "${0%/*}/sample.ui"' if toolkit.startswith('gtk') else ''
@@ -252,7 +281,7 @@ wait "$pid"
             options = dict(paste_file=work / 'text', copy_to=work / 'copy', wayland_clipboard=True,
                            microphone=work / 'mic.wav', speaker=work / 'output.wav',session_seconds=60) if input_test else {}
             if toolkit == 'extended':
-                options['session_seconds'] = 45
+                options['session_seconds'] = duration + 17
             replace = os.replace
             stamps = []
             phases = []
@@ -280,6 +309,8 @@ wait "$pid"
                 self.assertEqual((work / 'copy').read_bytes(), b'guest reply')
                 self.assertEqual((work / 'mic.wav').read_bytes(), (work / 'output.wav').read_bytes())
             frame = (display / 'frame.ppm').read_bytes()
+            if toolkit == 'extended':
+                self.assertGreater(stamps[-1] - stamps[0], duration - 10)
             if os.getenv('OZMA_EGL_CHECK'):
                 subprocess.run([Path(__file__).resolve().parents[1]/'target/gl-viewer',display,'--egl-check'],check=True,timeout=15)
             w,h = map(int, os.getenv('OZMA_OUTPUT','640x400').split('x'))

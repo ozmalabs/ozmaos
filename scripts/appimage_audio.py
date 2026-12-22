@@ -44,12 +44,10 @@ RECORD = r'''#!/bin/sh
 exec /bin/busybox tail -c +45 /microphone.wav
 '''
 
-# The stream socket uses the same bounded decimal-length framing in both
-# directions. STREAM_RECORD receives host microphone PCM; STREAM_PLAY sends
-# guest PCM to the explicitly enabled host playback endpoint.
+# The stream sockets use bounded decimal-length framing in both directions.
 STREAM_RECORD = r'''#!/bin/sh
 set -eu
-exec 3<>/dev/ozstream
+exec 3<>/dev/ozinput
 printf 'ready\n' >&3
 while :; do
     IFS= read -r -t 3 n <&3 || exit 0
@@ -136,8 +134,8 @@ def _read_exact(conn, size, timeout=3):
 
 
 @contextmanager
-def stream_channel(tmp, stream_input=False, stream_output=False):
-    """Expose bounded live PCM on audio-stream.sock.
+def stream_channel(tmp, stream_input=False, stream_output=False, revoke_path=None):
+    """Expose independently enabled live input/output PCM sockets.
 
     Input means host microphone -> guest; output means guest -> host speakers.
     Each direction is an explicit opt-in. `pw-cat` is spawned only for an
@@ -145,24 +143,51 @@ def stream_channel(tmp, stream_input=False, stream_output=False):
     """
     if type(stream_input) is not bool or type(stream_output) is not bool:
         raise ValueError('stream flags must be booleans')
-    if stream_input and stream_output:
-        raise ValueError('enable exactly one stream direction')
     if not (stream_input or stream_output):
         yield
         return
-    share = Path(tmp) / 'audio-stream.sock'
-    if share.exists() or share.is_symlink():
-        raise FileExistsError(share)
+    root = Path(tmp)
+    shares = {}
+    if stream_output:
+        shares['output'] = root / 'audio-stream.sock'
+    if stream_input:
+        shares['input'] = root / 'audio-input.sock'
+    for share in shares.values():
+        if share.exists() or share.is_symlink():
+            raise FileExistsError(share)
     done = threading.Event()
     failures = []
-    processes = []
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-        listener.bind(str(share))
-        share.chmod(0o600)
-        listener.listen(1)
-        listener.settimeout(.2)
+    process_groups = []
+    def revoked():
+        if revoke_path is None:
+            return False
+        try:
+            Path(revoke_path).lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return True
 
-        def broker():
+    def watch():
+        while not done.wait(.05):
+            if revoked():
+                done.set()
+                for group in process_groups:
+                    for proc in group:
+                        proc.terminate()
+                return
+    ready = {share: threading.Event() for share in shares.values()}
+    def broker(direction, share):
+        processes = []
+        process_groups.append(processes)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            listener.bind(str(share))
+            share.chmod(0o600)
+            listener.listen(1)
+            listener.settimeout(.2)
+            ready[share].set()
             conn = None
             try:
                 while not done.is_set():
@@ -190,12 +215,12 @@ def stream_channel(tmp, stream_input=False, stream_output=False):
                     conn.settimeout(3)
                     if first + _read_exact(conn, 5) != b'ready\n':
                         raise ValueError('stream guest did not send ready handshake')
-                    if done.is_set():
+                    if done.is_set() or revoked():
                         return
-                    if stream_input:
+                    if direction == 'input':
                         mic = subprocess.Popen(['/usr/bin/pw-cat', '--record', '--format', 's16', '--rate', str(RATE), '--channels', '1', '-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                         processes.append(mic)
-                    if stream_output:
+                    else:
                         out = subprocess.Popen(['/usr/bin/pw-cat', '--playback', '--format', 's16', '--rate', str(RATE), '--channels', '1', '-'], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
                         processes.append(out)
                     timer = threading.Timer(MAX_SECONDS, lambda: [p.terminate() for p in processes])
@@ -206,9 +231,11 @@ def stream_channel(tmp, stream_input=False, stream_output=False):
                     while not done.is_set():
                         if time.monotonic() >= deadline:
                             break
-                        if stream_input:
+                        if revoked():
+                            break
+                        if direction == 'input':
                             chunk = mic.stdout.read(MAX_FRAME)
-                            if not chunk:
+                            if not chunk or done.is_set() or revoked():
                                 break
                             chunk = chunk[:len(chunk) - len(chunk) % 2]
                             if not chunk:
@@ -238,6 +265,8 @@ def stream_channel(tmp, stream_input=False, stream_output=False):
                             if not 0 < length <= MAX_FRAME or length % 2 or received + length > MAX_PCM:
                                 raise ValueError('stream frame outside bounds')
                             data = _read_exact(conn, length)
+                            if done.is_set() or revoked():
+                                return
                             out.stdin.write(data); out.stdin.flush()
                             conn.sendall(b'ok\n')
                             received += length
@@ -249,18 +278,25 @@ def stream_channel(tmp, stream_input=False, stream_output=False):
                     timer.cancel()
                 for proc in processes:
                     proc.terminate()
-
-        worker = threading.Thread(target=broker, daemon=True)
-        worker.start()
-        try:
-            yield
         finally:
-            done.set()
-            # Closing the listener and subprocess pipes bounds shutdown even
-            # when a guest stops mid-frame.
-            for proc in processes:
-                proc.terminate()
-            worker.join(timeout=4)
+            listener.close()
+
+    workers = [threading.Thread(target=broker, args=(direction, share), daemon=True)
+               for direction, share in shares.items()]
+    if revoke_path is not None:
+        workers.append(threading.Thread(target=watch, daemon=True))
+    for worker in workers: worker.start()
+    try:
+        for event in ready.values():
+            if not event.wait(3):
+                raise TimeoutError('audio socket setup deadline')
+        yield
+    finally:
+        done.set()
+        for processes in process_groups:
+            for proc in processes: proc.terminate()
+        for worker in workers: worker.join(timeout=4)
+        for processes in process_groups:
             for proc in processes:
                 try: proc.wait(timeout=1)
                 except subprocess.TimeoutExpired:
@@ -269,7 +305,7 @@ def stream_channel(tmp, stream_input=False, stream_output=False):
                     if pipe:
                         try: pipe.close()
                         except (OSError, ValueError): pass
-            share.unlink(missing_ok=True)
+        for share in shares.values(): share.unlink(missing_ok=True)
     if failures:
         raise failures[0]
 

@@ -488,6 +488,219 @@ fn validate_details(v: &serde_json::Value) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+/// Native lifecycle commit. The Python front-end performs package parsing and
+/// policy checks while holding its catalog lock; this command repeats identity,
+/// revision, staged-file and current-row checks in one SQLite write transaction.
+#[cfg(feature = "sqlite-provider")]
+fn lifecycle(
+    root: &Path,
+    operation: &str,
+    id: &str,
+    revision: u64,
+    generation: &str,
+    digest: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+    if !matches!(
+        operation,
+        "update" | "rollback" | "reinstall" | "uninstall-retain"
+    ) || id.len() != 32
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || revision == 0
+        || generation.len() != 64
+        || !generation
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err("invalid lifecycle request".into());
+    }
+    let mut db = Connection::open_with_flags(
+        root.join("catalog.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(std::time::Duration::from_secs(3))?;
+    db.execute_batch("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if operation == "uninstall-retain" {
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM pending_settings UNION ALL SELECT 1 FROM pending_save UNION ALL SELECT 1 FROM pending_restore)", [], |row| row.get::<_, bool>(0))? {
+            return Err("guest recovery pending".into());
+        }
+        let saved: (i64, String, String) = tx.query_row(
+            "SELECT revision,generation,digest FROM installs WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if saved.0 as u64 != revision || saved.1 != generation || saved.2 != digest {
+            return Err("missing installation or stale revision".into());
+        }
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM running WHERE id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err("installation in use".into());
+        }
+        tx.execute("DELETE FROM managed_apps WHERE id=?1", [id])?;
+        let mut stmt = tx.prepare("SELECT grant_id,owner,recipient,file_version FROM grants WHERE owner=?1 OR recipient=?1")?;
+        let grants = stmt
+            .query_map([id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (grant_id, owner, recipient, version) in grants {
+            tx.execute("INSERT INTO share_events(timestamp,action,grant_id,owner,recipient,file_version) VALUES(unixepoch(),'invalidate',?1,?2,?3,?4)", (&grant_id,&owner,&recipient,version))?;
+        }
+        tx.execute("DELETE FROM share_events WHERE seq <= (SELECT coalesce(max(seq),0)-512 FROM share_events)", [])?;
+        tx.execute("DELETE FROM grants WHERE owner=?1 OR recipient=?1", [id])?;
+        tx.execute(
+            "INSERT INTO retained_installs VALUES (?1,?2,?3,?4)",
+            (id, revision + 1, saved.1, saved.2),
+        )?;
+        tx.execute("DELETE FROM installs WHERE id=?1", [id])?;
+        tx.commit()?;
+        return Ok(serde_json::json!({"id":id,"revision":revision+1,"retained":true}));
+    }
+    if operation == "reinstall" {
+        let saved: (i64, String, String) = tx.query_row(
+            "SELECT revision,generation,digest FROM retained_installs WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if saved.0 as u64 != revision || saved.1 != generation || saved.2 != digest {
+            return Err("reinstall approval mismatch".into());
+        }
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root.join(format!("{generation}.pack")))?;
+        let st = file.metadata()?;
+        if !st.is_file() || st.mode() & 0o222 != 0 || st.uid() != unsafe { libc::geteuid() } {
+            return Err("unsafe staged pack".into());
+        }
+        let expected: String = tx.query_row(
+            "SELECT digest FROM managed_packs WHERE generation=?1 AND device=?2 AND inode=?3",
+            (generation, st.dev(), st.ino()),
+            |r| r.get(0),
+        )?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash)?;
+        if format!("{:x}", hash.finalize()) != expected {
+            return Err("staged pack changed".into());
+        }
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM running WHERE id=?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err("installation in use".into());
+        }
+        tx.execute(
+            "INSERT INTO installs VALUES (?1,?2,?3,?4,NULL,NULL)",
+            (id, revision + 1, generation, digest),
+        )?;
+        tx.execute("DELETE FROM retained_installs WHERE id=?1", [id])?;
+        tx.commit()?;
+        return Ok(
+            serde_json::json!({"id":id,"revision":revision+1,"generation":generation,"digest":digest,
+            "previous_generation":null,"previous_digest":null}),
+        );
+    }
+    let row: Option<(i64,String,String,Option<String>,Option<String>)> = tx.query_row(
+        "SELECT revision,generation,digest,previous_generation,previous_digest FROM installs WHERE id=?1", [id],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+    let (rev, current, current_digest, previous, previous_digest) =
+        row.ok_or("missing installation")?;
+    if rev as u64 != revision {
+        return Err("missing installation or stale revision".into());
+    }
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM running WHERE id=?1)",
+        [id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err("installation in use".into());
+    }
+    let (target, target_digest) = if operation == "rollback" {
+        (
+            previous.ok_or("rollback approval mismatch")?,
+            previous_digest.ok_or("rollback approval mismatch")?,
+        )
+    } else {
+        (generation.to_owned(), digest.to_owned())
+    };
+    if target != generation
+        || target_digest != digest
+        || (operation == "update" && target == current)
+    {
+        return Err("lifecycle approval mismatch".into());
+    }
+    // Revalidate the managed package even when selecting an approved predecessor.
+    {
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root.join(format!("{generation}.pack")))?;
+        let st = file.metadata()?;
+        if !st.is_file() || st.mode() & 0o222 != 0 || st.uid() != unsafe { libc::geteuid() } {
+            return Err("unsafe staged pack".into());
+        }
+        let expected: String = tx.query_row(
+            "SELECT digest FROM managed_packs WHERE generation=?1 AND device=?2 AND inode=?3",
+            (generation, st.dev(), st.ino()),
+            |r| r.get(0),
+        )?;
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash)?;
+        if format!("{:x}", hash.finalize()) != expected {
+            return Err("staged pack changed".into());
+        }
+    }
+    tx.execute("DELETE FROM managed_apps WHERE id=?1", [id])?;
+    // Retain catalog share history semantics, including one invalidation event
+    // per grant before deleting the grants.
+    let mut stmt = tx.prepare(
+        "SELECT grant_id,owner,recipient,file_version FROM grants WHERE owner=?1 OR recipient=?1",
+    )?;
+    let grants = stmt
+        .query_map([id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for (grant_id, owner, recipient, version) in grants {
+        tx.execute("INSERT INTO share_events(timestamp,action,grant_id,owner,recipient,file_version) VALUES(unixepoch(),'invalidate',?1,?2,?3,?4)",
+            (&grant_id,&owner,&recipient,version))?;
+    }
+    tx.execute(
+        "DELETE FROM share_events WHERE seq <= (SELECT coalesce(max(seq),0)-512 FROM share_events)",
+        [],
+    )?;
+    tx.execute("DELETE FROM grants WHERE owner=?1 OR recipient=?1", [id])?;
+    tx.execute("UPDATE installs SET revision=revision+1,previous_generation=generation,previous_digest=digest,generation=?1,digest=?2 WHERE id=?3", (generation,digest,id))?;
+    tx.commit()?;
+    Ok(
+        serde_json::json!({"id":id,"revision":revision+1,"generation":generation,"digest":digest,
+        "previous_generation":current,"previous_digest":current_digest}),
+    )
+}
+
 #[cfg(feature = "sqlite-provider")]
 fn scheduler_cli(args: &[std::ffi::OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     if args.first().is_none_or(|a| a != "scheduler-claim") {
@@ -584,6 +797,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::io::stdout().lock(),
             &select_fresh(root, generation, digest, details)?,
         )?;
+        println!();
+        return Ok(());
+    }
+    #[cfg(feature = "sqlite-provider")]
+    if args.first().is_some_and(|a| a == "lifecycle") {
+        let [_, root, operation, id, revision, generation, digest] = args.as_slice() else {
+            return Err("usage: lifecycle ROOT OP ID REVISION GENERATION DIGEST".into());
+        };
+        let root = Path::new(root);
+        let meta = fs::symlink_metadata(root)?;
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+            return Err("unsafe catalog root".into());
+        }
+        let operation = operation.to_str().ok_or("invalid lifecycle argument")?;
+        let id = id.to_str().ok_or("invalid lifecycle argument")?;
+        let revision = revision
+            .to_str()
+            .ok_or("invalid lifecycle argument")?
+            .parse()?;
+        let generation = generation.to_str().ok_or("invalid lifecycle argument")?;
+        let digest = digest.to_str().ok_or("invalid lifecycle argument")?;
+        let result = lifecycle(root, operation, id, revision, generation, digest)?;
+        serde_json::to_writer(std::io::stdout().lock(), &result)?;
         println!();
         return Ok(());
     }

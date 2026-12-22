@@ -149,8 +149,25 @@ The experimental artifact digest is SHA-256 of the complete distributed
 to supported profiles), and `--runtime-profile`. Run `verify` with the plan
 ID, catalog and policy inputs immediately before a trial. Running guests,
 pending launches or changed application selections invalidate the check.
-`cancel` and `commit-marker` record plan disposition only. The check provides
-no persistent admission lock, boot authorization, migration or rollback.
+`cancel` and `commit-marker` record plan disposition only. For a coordinated
+trial, use `freeze` instead, with the same options as `verify`. A SQLite write
+transaction rechecks the plan and installs a durable admission lock covering
+Python and Rust clients. Wait for success before attempting a trial. This is
+per catalog: the operator must account for every participating catalog.
+
+Optional `--migrations-json` on preflight maps each affected installation ID
+to `{"generation":"…","digest":"…"}` for an already verified managed pack.
+Profile policy covers the resulting application selection. Once boot authority
+independently confirms promotion or rollback, run `reconcile --catalog DIR
+--plans PLAN_DIR --plan-id ID --confirmed-core GENERATION`. Supplying the
+old generation keeps existing selections. The new generation rechecks staged
+packs and atomically switches the specified revisions, retaining predecessors,
+disabling their services and invalidating grants. Failure rolls back the
+transaction and keeps the lock. Repeat the same command after a lost receipt.
+An interrupted freeze without a journal row requires confirmation of the old
+generation. User data is preserved byte-for-byte; schema conversion is outside
+this mechanism. The operator-supplied confirmation is a development boundary,
+not hardware boot evidence. This command never selects a boot slot.
 
 For slow TCG hosts the smoke runner accepts `--timeout SECONDS` (1–120 per
 case, default 14). The markers for trial, fallback and dual rejection are

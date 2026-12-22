@@ -1,5 +1,6 @@
 from pathlib import Path
 import runpy
+import os
 import tempfile
 import unittest
 import appimage_catalog
@@ -9,6 +10,83 @@ gate = runpy.run_path(str(Path(__file__).with_name('appimage_update_gate.py')))
 
 
 class UpdateGateTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('APPIMAGE_TEST_RUNTIME'), 'requires trusted AppImage runtime')
+    def test_migration_recheck_rollback_and_atomic_promotion(self):
+        import test_appimage_catalog as fixtures
+        fixture = fixtures.Catalog('test_selection')
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        root, key = fixture.root, fixture.key
+        second = appimage_catalog.select(root, **fixture.second)
+        change = {field:second[field] for field in ('generation','digest')}
+        policy = dict(approved_generations={self.a,self.b},supported_runtime_profiles={second['generation']:['all']})
+        with appimage_catalog.catalog(root) as db:
+            appimage_catalog.write_settings(db,key,b'preserve')
+            db.execute("INSERT INTO grants VALUES ('grant',?,1,?,1,'hash',12345,0,1)",(key,second['id']))
+        for confirmed in (self.a,self.b):
+            plan = gate['preflight'](root,self.plans,current_generation=self.a,target_generation=self.b,
+                                     migrations={key:change},runtime_profile='all',**policy)['plan_id']
+            gate['freeze'](root,self.plans,plan,**policy)
+            if confirmed == self.b:
+                path = root/(second['generation']+'.pack')
+                path.chmod(0o600)
+                with self.assertRaises(PermissionError):
+                    gate['reconcile'](root,self.plans,plan,confirmed_core=confirmed)
+                path.chmod(0o400)
+                with appimage_catalog.catalog(root) as db:
+                    with self.assertRaisesRegex(RuntimeError,'frozen'):
+                        appimage_catalog.trial_epoch(db)
+                    self.assertEqual(db.execute('SELECT count(*) FROM grants').fetchone()[0],1)
+            gate['reconcile'](root,self.plans,plan,confirmed_core=confirmed)
+            with appimage_catalog.catalog(root) as db:
+                row = appimage_catalog.selected(db,key,1 if confirmed==self.a else 2)
+                self.assertEqual(row['generation'],(fixture.first if confirmed==self.a else fixture.second)['generation'])
+                self.assertEqual(db.execute('SELECT count(*) FROM grants').fetchone()[0],int(confirmed==self.a))
+                self.assertEqual(appimage_catalog.private_settings(db,key)[1],b'preserve')
+        rolled = appimage_catalog.select(root,key=key,revision=2,generation=fixture.first['generation'],digest=fixture.first['digest'])
+        self.assertEqual(rolled['revision'],3)
+
+    def freeze(self, plan):
+        return gate['freeze'](self.root,self.plans,plan['plan_id'],approved_generations={self.a,self.b},
+                              supported_runtime_profiles=self.policy)
+
+    def test_freeze_blocks_late_reservation_and_mutation_across_reopen(self):
+        import sqlite3
+        plan = self.preflight()
+        self.freeze(plan)
+        self.freeze(plan)
+        with appimage_catalog.catalog(self.root) as db:
+            for sql in ("INSERT INTO running VALUES (1,'x',1,'token')",'DELETE FROM installs',
+                        "INSERT INTO managed_apps VALUES ('x',1,NULL,'launching',0)"):
+                with self.assertRaisesRegex(sqlite3.IntegrityError, 'catalog frozen'):
+                    db.execute(sql)
+        with self.assertRaises(ValueError):
+            gate['reconcile'](self.root,self.plans,plan['plan_id'],confirmed_core='9'*64)
+        for _ in range(2):
+            result = gate['reconcile'](self.root,self.plans,plan['plan_id'],confirmed_core=self.b)
+            self.assertEqual(result['state'],'promoted')
+        with appimage_catalog.catalog(self.root) as db:
+            db.execute("INSERT INTO running VALUES (1,'x',1,'token')")
+
+    def test_recovery_after_lost_release_receipt(self):
+        from unittest.mock import patch
+        plan = self.preflight()
+        self.freeze(plan)
+        reconcile = gate['reconcile']
+        with patch.dict(reconcile.__globals__, _write_plan=lambda *a: (_ for _ in ()).throw(OSError())):
+            with self.assertRaises(OSError):
+                reconcile(self.root,self.plans,plan['plan_id'],confirmed_core=self.a)
+        with self.assertRaises(RuntimeError):
+            reconcile(self.root,self.plans,plan['plan_id'],confirmed_core=self.b)
+        self.assertEqual(reconcile(self.root,self.plans,plan['plan_id'],confirmed_core=self.a)['state'],'rolled-back')
+
+    def test_changed_install_blocks_freeze(self):
+        plan = self.preflight()
+        with appimage_catalog.catalog(self.root) as db:
+            db.execute('UPDATE installs SET revision=revision+1')
+        with self.assertRaisesRegex(RuntimeError,'state changed'):
+            self.freeze(plan)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / 'catalog'

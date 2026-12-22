@@ -1,5 +1,7 @@
 """Exercise the operator console against a temporary catalog under Xvfb."""
 import os
+import json
+import tempfile
 import sys
 import unittest
 from unittest.mock import patch
@@ -10,6 +12,17 @@ import test_appimage_catalog as catalog
 
 @unittest.skipUnless(os.getenv('DISPLAY') and os.getenv('APPIMAGE_TEST_RUNTIME'), 'needs display and AppImage fixture')
 class Manager(unittest.TestCase):
+    def test_preferences_are_private_and_allowlisted(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {'XDG_CONFIG_HOME': home}):
+            manager.save_preferences({'geometry': '900x700+10+20', 'view': 'grid', 'grant': True})
+            path = manager.preferences_path()
+            self.assertEqual(manager.load_preferences(), {'geometry': '900x700+10+20', 'view': 'grid'})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            path.write_text(json.dumps({'geometry': 'bad', 'view': 'grid', 'grants': ['anything']}))
+            os.chmod(path, 0o600)
+            self.assertEqual(manager.load_preferences(), {'view': 'grid'})
+
     def test_graphical_launch_reattach_and_cleanup(self):
         fixture = catalog.Catalog('test_selection')
         self.addCleanup(fixture.doCleanups)

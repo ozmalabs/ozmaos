@@ -17,10 +17,52 @@ def wav(pcm):
 
 
 class AudioTests(unittest.TestCase):
-    def test_stream_rejects_two_directions(self):
+    def test_revoked_before_handshake_never_opens_microphone(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(audio.subprocess, 'Popen') as spawn:
+            revoke = Path(tmp)/'revoked'
+            revoke.touch()
+            with audio.stream_channel(tmp, stream_input=True, revoke_path=revoke):
+                with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+                    client.settimeout(2)
+                    client.connect(str(Path(tmp)/'audio-input.sock'))
+                    client.sendall(b'ready\n')
+                    self.assertEqual(client.recv(1),b'')
+            spawn.assert_not_called()
+
+    def test_stream_directions_have_separate_sockets_and_revoke_together(self):
+        class Pipe:
+            def __init__(self): self.data = bytearray()
+            def write(self, data): self.data.extend(data)
+            def read(self, size): return b''
+            def flush(self): pass
+            def close(self): pass
+        class Proc:
+            def __init__(self, *args, **kwargs):
+                self.stdin = Pipe() if kwargs.get('stdin') is not None else None
+                self.stdout = Pipe() if kwargs.get('stdout') is not None else None
+            def terminate(self): pass
+            def wait(self, **kwargs): return 0
         with tempfile.TemporaryDirectory() as td:
-            with self.assertRaises(ValueError):
-                with audio.stream_channel(td, True, True): pass
+            revoke = Path(td) / 'revoke'
+            with patch.object(audio.subprocess, 'Popen', side_effect=Proc) as spawn:
+                with audio.stream_channel(td, True, True, revoke_path=revoke):
+                    output = Path(td) / 'audio-stream.sock'
+                    input_ = Path(td) / 'audio-input.sock'
+                    self.assertTrue(output.exists() and input_.exists())
+                    clients = []
+                    for path in (output, input_):
+                        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        client.settimeout(3); client.connect(str(path)); client.sendall(b'ready\n')
+                        clients.append(client)
+                    import time
+                    deadline = time.monotonic() + 3
+                    while spawn.call_count != 2 and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    self.assertEqual(spawn.call_count, 2)
+                    revoke.touch()
+                    for client in clients: client.close()
+                self.assertFalse(output.exists() or input_.exists())
+                self.assertEqual({c.args[0][1] for c in spawn.call_args_list}, {'--record', '--playback'})
 
     def test_stream_output_is_opt_in_bounded_and_uses_pw_cat(self):
         class Pipe:

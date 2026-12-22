@@ -1111,6 +1111,8 @@ tests check rendering. The separate `test_mousepad_edit_reopen` and
 They inspect the published document after each VM exits: Mousepad saves twice
 across two boots, and Thunar renames the file while preserving its bytes.
 Set `OZMA_EXTENDED_TEST=1` to run Weston for 28 seconds with a 45-second policy.
+`OZMA_ENDURANCE_SECONDS=120` extends the same fixture to two minutes. It
+checks continuing frame publication, with a ten-second startup allowance.
 
 ### Optional OpenGL presentation
 
@@ -1131,6 +1133,21 @@ the EGL integration tests. The separate QMP probe initializes a paused, empty
 VM and checks the PCI device. Application VMs still receive no host render
 node or accelerated command channel. Guest buffer allocation, fencing and
 renderer isolation require separate qualification before that can change.
+
+For a **trusted benchmark VM only**, supply a matching kernel and module tree
+extracted from trusted Ubuntu packages, with module dependency indexes, and a
+static BusyBox. `MODULE_ROOT` contains `lib/modules/RELEASE`. The probe uses
+`modprobe --show-depends` to locate compressed guest modules, copies the host
+Mesa libraries and compiles `sdk/virgl-readback.c`. Nothing loads a host module.
+
+```sh
+python3 scripts/virtio_gpu_probe.py /dev/dri/renderD129 --trusted-guest \
+  "$IMAGE/boot/vmlinuz-6.8.0-155-generic" "$MODULE_ROOT" "$BUSYBOX"
+```
+
+The probe requires a virgl renderer and checks 100 alternating red/green
+clears and single-pixel readbacks from a 256×256 offscreen framebuffer. The
+reported duration excludes boot and does not measure desktop frame rate.
 
 ### Explicit clipboard transfer
 
@@ -1158,10 +1175,13 @@ For actual ALSA devices, `--record-microphone-seconds N` explicitly pre-records
 plays the result with `aplay` after the run. These alternatives use temporary
 clips under `/dev/shm`. Input is captured before launch and may be recorded
 even if launch later fails. Use low output volume for untrusted content.
-For a single live direction, `run --stream-input` enables `/bin/ozma-stream-record`
+`run --stream-input` enables `/bin/ozma-stream-record`
 and `run --stream-output` enables `/bin/ozma-stream-play`. These flags permit
 the entire VM to access the corresponding default PipeWire device via `pw-cat`.
-Virtio port 4 uses a ready handshake, bounded PCM frames and acknowledgements.
+Combine both for duplex operation. Output uses virtio port 4 and input port 5,
+with separate ready handshakes, bounded PCM frames and acknowledgements.
+Pass `--revoke-path /private/session/revoked` and create that file during a
+session to stop both processes. Use a fresh path under a private directory.
 The broker starts the process on the handshake and limits it to 60 seconds.
 The guest has no PipeWire socket. Tests substitute host processes for both
 devices; the desktop's physical audio path remains unqualified.
@@ -1178,6 +1198,14 @@ at `/org/ozma/AppImage/DocumentExchange` accepts `ImportDocument` and
 `ExportDocument` with installation ID, uint64 revision and document name.
 The same-UID caller supplies no host path. Each operation prompts the user
 and opens a picker. This is a private API; no guest receives a bus connection.
+The same object implements a subset of `org.freedesktop.portal.FileChooser`.
+`OpenFile` imports one selected file. `SaveFile` creates a new, empty private
+document after consent; exporting it later requires a separate action. Both
+use `installation_id`, `installation_revision` and `document_name` options.
+The requester receives a `Request` path, can call `Close`, and receives a
+directed `Response` with a guest URI under `file:///tmp/home/Documents/`.
+These operations target idle installations. The host service is not a
+transparent guest session bus or a replacement for the system portal.
 
 The release `appimage-guest` binary now decides restart delays and exit outcomes.
 To enable native SQLite dispatch claims, build `cargo build --locked --release
@@ -1191,8 +1219,10 @@ owns migration, recovery, final admission, worker dispatch and guest policy.
 verifies and publishes the pack and validates display metadata first. Rust
 rechecks the managed file identity and SHA-256 under the catalog write lock
 and inserts metadata and installation together. A failed claim may leave an
-unreferenced managed pack eligible for collection. Updates and reattachment
-continue through Python.
+unreferenced managed pack eligible for collection. Native mode also covers
+updates, predecessor rollback, retained uninstall and exact reattachment.
+Selection changes and grant invalidation share a transaction. Explicit data
+purge and recovery orchestration still run through Python.
 
 **Run graphically** requires trusted `OZMA_KERNEL` and `OZMA_BUSYBOX` paths.
 Review the session duration and file grants before confirming. **Switch to app**
@@ -1200,6 +1230,9 @@ reattaches a viewer to the existing local launch. Alt+F4 requests that the
 front guest window close. Supervised Wayland launches report readiness on
 the first published frame and send one close request when stopped. A close
 request can open a save dialog; it does not force termination.
+**Icon grid** launches from the selected catalog entry. **Running apps**
+lists live graphical sessions managed by this console. Only geometry and
+view selection persist under `$XDG_CONFIG_HOME/ozmaos/` (default `~/.config`).
 
 To use a published runtime instead of `target/wayland-runtime`, set all of
 `OZMA_RUNTIME_PACK`, `OZMA_RUNTIME_HEAD`, `OZMA_RUNTIME_KEY` (raw public key
@@ -1207,6 +1240,12 @@ file), `OZMA_RUNTIME_VERSION` and `OZMA_RUNTIME_PROFILE`. Use independent
 operator pins. Partial configuration fails closed. The SDK verifies the
 x86-64 bundle before guest creation. `OZMA_SIGNED_RUNTIME_TEST=1` exercises
 the combined runtime with an ephemeral signing key.
+For delegated offline refresh, replace `OZMA_RUNTIME_PACK` with absolute paths
+in `OZMA_RUNTIME_UPDATER` (SDK `ozmapack-update` executable), `OZMA_RUNTIME_REPO`,
+`OZMA_RUNTIME_ROOT` (bootstrap root file) and `OZMA_RUNTIME_STATE` (private
+repository state). The selected version must match the approval exactly;
+an available newer version requires fresh pins. A failed refresh never falls
+back to an unverified local build.
 
 `python3 scripts/appimage_manager.py "$CATALOG"` opens a separate local
 console to inspect jobs, health and memory, queue or disable snapshot-mode
@@ -1374,12 +1413,19 @@ It permits guest-local Unix sockets for Wayland. Signed application and runtime
 scripts started Weston using the development profile's libraries. Explicit
 `--flatpak-extension NAME` projects a pinned direct application extension
 into a new `extensions/` subdirectory. Recursive resolution is unsupported.
+The Mousepad fixture signs separate application, runtime and extension
+commits. It puts GTKSourceView and schemas in the runtime and libmousepad in
+the extension. Other libraries still come from the development profile.
 
 For eligible Store chains, `--snap-base PACK HEAD NAME SNAP_ID ASSERTIONS`
 requires a separately pinned base with offline assertions. The guest extracts
 it into `/tmp/base` and exposes `SNAP_BASE` and library paths. This does not
-mount a system root. The paired staging test mocks the assertion helper; only
-the base-free hello-world fixture has run with real Store assertions.
+mount a system root. For the core20 snapcraft-runner subset, the guest extracts
+the x86-64 2.31 loader and libc and runs the approved binary via that loader.
+Set `OZMA_HELLO_SNAP` and `OZMA_CORE20_SNAP` to the downloaded `.snap` paths
+with sibling `.assert` files. The tested pair is GNU hello 42 and core20 3015.
+No interface connections are granted. Alternate commands with environment
+expansion are excluded. The test accepts only the pinned Store identities.
 To reproduce, set `OZMA_FOREIGN_TESTS=1` plus the SDK's Store fixture/helper
 environment variables and run `test_foreign_guest` with the normal VM fixtures.
 

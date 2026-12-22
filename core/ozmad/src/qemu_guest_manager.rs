@@ -221,10 +221,25 @@ impl QemuGuestManager {
             let clipboard = paths.state_root.join("clipboard.sock");
             let speaker = paths.state_root.join("speaker.sock");
             let stream = paths.state_root.join("audio-stream.sock");
+            let input = paths.state_root.join("audio-input.sock");
             let virtio =
                 display.try_exists()? && paths.state_root.join("display.virtio").try_exists()?;
-            if virtio || clipboard.try_exists()? || speaker.try_exists()? || stream.try_exists()? {
+            if virtio
+                || clipboard.try_exists()?
+                || speaker.try_exists()?
+                || stream.try_exists()?
+                || input.try_exists()?
+            {
                 command.args(["-device", "virtio-serial-pci,id=ozbus"]);
+            }
+            if input.try_exists()? {
+                command
+                    .arg("-chardev")
+                    .arg(format!("socket,id=ozinput,path={}", input.display()))
+                    .args([
+                        "-device",
+                        "virtserialport,bus=ozbus.0,nr=5,chardev=ozinput,name=org.ozma.input",
+                    ]);
             }
             if stream.try_exists()? {
                 command
