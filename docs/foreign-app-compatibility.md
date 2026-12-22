@@ -150,7 +150,36 @@ SQLITE_AMALGAMATION=/path/to/sqlite3.c PYTHONPATH="scripts:$PYTHONPATH" \
 The test skips without the amalgamation. The database and journal share the
 64 KiB quota. History records individual file changes, including intermediate
 transaction states. Arbitrary history revisions are not database backups.
-WAL, multi-guest locking, host crashes and power loss remain unqualified.
+Multi-guest locking, host crashes and power loss remain unqualified.
+
+### Exclusive WAL and application-created SQLite backups
+
+The live mount also supports a tested single-connection profile with SQLite
+3.50.2, 512-byte pages, `synchronous=FULL` and `locking_mode=EXCLUSIVE` set
+**before** `journal_mode=WAL` on every open. This avoids a shared-memory
+WAL index. Concurrent WAL clients and normal shared-memory WAL are untested.
+The fixture disables auto-checkpointing to exercise restart with a live WAL;
+applications must budget for WAL growth within the 64 KiB document quota.
+
+For a cooperative guest, include `sdk/appimage-sqlite-backup.h` and call
+`ozma_sqlite_backup(db)` from `$HOME/Documents` between transactions. It
+copies the main database with the SQLite backup API, switches the destination
+to DELETE journaling, checks integrity, closes it and renames `backup-stage`
+to `backup.db`. Reserve both names and their SQLite sidecars exclusively for
+the helper. Allow space for the source, WAL, previous copy, staging file and
+journals. A leftover stage blocks retries. Inspect it and its sidecars with
+all connections closed before manually clearing them. After an uncertain
+rename, check the published copy before retrying.
+
+Choose a retained document revision containing a published `backup.db`.
+Restoring that revision selects the **whole document tree**. To recover the
+saved database state, open a separate copy of `backup.db` without any old
+sidecars. The live `test.db` and WAL in the same revision may be newer. The
+backup has no separate retention pin. Never use `backup-stage` for recovery.
+
+Run `test_qemu_appimage_dev.Guest.test_sqlite_exclusive_wal` with the same
+environment as the rollback test. It checks WAL recovery after abrupt process
+exit, replacement of a backup, and restoration of the earlier published copy.
 
 ### Per-installation settings (default mode)
 

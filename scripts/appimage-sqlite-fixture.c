@@ -4,6 +4,9 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef TEST_WAL
+#include "../sdk/appimage-sqlite-backup.h"
+#endif
 
 #define REQUIRE(condition) do { if (!(condition)) _exit(__LINE__); } while (0)
 
@@ -21,6 +24,32 @@ int main(int argc, char **argv) {
     REQUIRE(chdir(getenv("HOME")) == 0 && chdir("Documents") == 0);
     int existing = access("test.db", F_OK) == 0;
     REQUIRE(sqlite3_open("test.db", &db) == SQLITE_OK);
+#ifdef TEST_WAL
+    (void)argc;
+    (void)argv;
+    expect(db, "PRAGMA locking_mode=EXCLUSIVE", "exclusive");
+    REQUIRE(sqlite3_exec(db, "PRAGMA page_size=512; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0", NULL, NULL, NULL) == SQLITE_OK);
+    expect(db, "PRAGMA journal_mode=WAL", "wal");
+    if (!existing) {
+        REQUIRE(sqlite3_exec(db, "BEGIN; CREATE TABLE state(value); INSERT INTO state VALUES('point'); COMMIT", NULL, NULL, NULL) == SQLITE_OK);
+        int rc = ozma_sqlite_backup(db);
+        if (rc != SQLITE_OK) _exit(100 + rc);
+        REQUIRE(sqlite3_exec(db, "UPDATE state SET value='later'; BEGIN IMMEDIATE; UPDATE state SET value='discard'", NULL, NULL, NULL) == SQLITE_OK);
+        REQUIRE(ozma_sqlite_backup(db) == SQLITE_BUSY);
+        REQUIRE(sqlite3_db_cacheflush(db) == SQLITE_OK);
+        _exit(91);
+    }
+    expect(db, "PRAGMA integrity_check", "ok");
+    expect(db, "SELECT value FROM state", "later");
+    // A leftover staging file must block replacement until explicitly resolved.
+    FILE *stage = fopen("backup-stage", "wx");
+    REQUIRE(stage && fclose(stage) == 0);
+    REQUIRE(ozma_sqlite_backup(db) == SQLITE_BUSY);
+    REQUIRE(unlink("backup-stage") == 0);
+    REQUIRE(ozma_sqlite_backup(db) == SQLITE_OK);
+    REQUIRE(sqlite3_close(db) == SQLITE_OK);
+    return 0;
+#else
     if (argc == 2) {
         REQUIRE(sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_BUSY);
         REQUIRE(sqlite3_close(db) == SQLITE_OK);
@@ -50,4 +79,5 @@ int main(int argc, char **argv) {
     REQUIRE(sqlite3_db_cacheflush(db) == SQLITE_OK);
     // Leave dirty database pages and a hot journal for the next guest.
     _exit(91);
+#endif
 }

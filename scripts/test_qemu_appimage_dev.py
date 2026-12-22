@@ -20,12 +20,20 @@ catalog_api = runpy.run_path(str(Path(__file__).with_name('appimage_catalog.py')
 class Guest(unittest.TestCase):
     @unittest.skipUnless(os.getenv('SQLITE_AMALGAMATION'), 'requires trusted sqlite3.c and sqlite3.h')
     def test_sqlite_rollback_journal(self):
+        self.run_sqlite(False)
+
+    @unittest.skipUnless(os.getenv("SQLITE_AMALGAMATION"), "requires trusted sqlite3.c and sqlite3.h")
+    def test_sqlite_exclusive_wal(self):
+        self.run_sqlite(True)
+
+    def run_sqlite(self, wal):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             tree = work / 'AppDir'
             tree.mkdir()
             source = Path(os.environ['SQLITE_AMALGAMATION'])
             subprocess.run(['cc', '-static', '-DSQLITE_OMIT_LOAD_EXTENSION', '-I', source.parent,
+                            *(['-DTEST_WAL'] if wal else []),
                             Path(__file__).with_name('appimage-sqlite-fixture.c'), source,
                             '-pthread', '-lm', '-o', tree / 'AppRun'], check=True)
             subprocess.run(['mksquashfs', tree, work / 'fs', '-quiet', '-no-progress', '-processors', '1'], check=True)
@@ -45,6 +53,32 @@ class Guest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'exit=91'):
                 catalog_api['launch'](*args, live_mount=True)
             dirty = documents()
+            if wal:
+                def verify_backup(files, expected):
+                    with sqlite3.connect(':memory:') as db:
+                        db.deserialize(files['backup.db'])
+                        self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+                        self.assertEqual(db.execute('SELECT value FROM state').fetchone(), (expected,))
+                self.assertEqual(set(dirty), {'test.db', 'test.db-wal', 'backup.db'})
+                self.assertIn(b'later', dirty['test.db-wal'])
+                verify_backup(dirty, 'point')
+                saved = catalog_api['history'](root, key, 1)['current']
+                catalog_api['launch'](*args, live_mount=True)
+                verify_backup(documents(), 'later')
+                history = catalog_api['history'](root, key, 1)
+                version = history['version']
+                # Even while SQLite is writing the replacement, the published
+                # backup must remain the previous, independently readable copy.
+                staged = 0
+                for rev in range(saved + 1, history['latest'] + 1):
+                    view = catalog_api['read_documents'](root, key, rev)
+                    if view.get('backup-stage'):
+                        staged += 1
+                        self.assertEqual(view['backup.db'], dirty['backup.db'])
+                self.assertGreater(staged, 0)
+                catalog_api['restore'](root, key, 1, version, saved)
+                verify_backup(documents(), 'point')
+                return
             self.assertIn(b'uncommitted', dirty['test.db'])
             self.assertIn(b'committed', dirty['test.db-journal'])
             catalog_api['launch'](*args, live_mount=True)
