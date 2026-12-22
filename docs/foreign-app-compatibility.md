@@ -995,8 +995,12 @@ python3 scripts/appimage_catalog.py "$CATALOG" disable-service "$ID" "$INSTALL_R
 ```
 
 Only approve trusted fixtures. Enabling queues a run now and once per future
-user-service boot; add `--live-mount` if required. The service runs one job
-at a time, respects retry suspension, and locks out a second service for the
+user-service boot; add `--live-mount` if required. The service dispatches up
+to four concurrent jobs within the configured catalog slot, CPU and RAM
+limits. Pending jobs count toward dispatch capacity during staging and backoff.
+Actual admission still checks the shared pool and host pressure. Jobs that
+cannot fit the local budget remain queued. A later admission failure records
+an error for operator review. The service locks out a second service for the
 catalog. Disabling cancels future runs, not the active guest. Updates, rollback
 and uninstall remove approval. Re-enable to requeue a completed or interrupted
 job on the same boot. On startup only service-owned holds with a matching
@@ -1019,18 +1023,38 @@ python3 scripts/appimage_display.py "$DISPLAY_DIR"
 python3 scripts/appimage_catalog.py "$CATALOG" run "$ID" "$INSTALL_REVISION" "$KERNEL" "$BUSYBOX" --approve-dev-guest --display-dir "$DISPLAY_DIR"
 ```
 
-Guest helpers on ttyS2 accept `/bin/ozma-frame FILE` for exactly 320×200
-packed RGB bytes (192,000 bytes) and `/bin/ozma-input` for one queued
-`key down|up KEYSYM`, `mouse X Y MASK` or `none` line. The viewer samples
-the latest frame every 100 ms at 2× scale. Input is best effort. Writable
-shares also require ttyS2 and cannot coexist with this prototype. This is
-a cooperative framebuffer interface, without Wayland, X11 or clipboard support.
+Rebuild the release `appimage-guest` bridge. The trusted kernel must support
+the PCI serial driver and at least five UARTs. Graphics use `display.sock`
+on ttyS4, leaving ttyS2 available for writable documents and ttyS3 for health.
+Use the following inside a guest with packed, row-major RGB files:
+
+```sh
+/bin/ozma-frame /tmp/small.rgb                  # 320×200 by default
+OZMA_FRAME_GZIP=1 /bin/ozma-frame /tmp/full.rgb 640 400
+/bin/ozma-frame /tmp/tile.rgb 10 20 32 16       # x, y, width, height
+/bin/ozma-input
+```
+
+Full frames select 320×200, 640×400 or 800×600. Rectangles require a prior
+frame and exactly three bytes per pixel. Gzip is optional for either form.
+The broker bounds decompression and rejects invalid rectangles before changing
+the published image. Updates reduce serial traffic; the host still writes a
+complete PPM. Input returns one queued `key down|up KEYSYM`, `mouse X Y MASK`
+or `none` line. The resizable viewer samples every 100 ms, skips unchanged
+frames and uses integer zoom from 1× to 4×. Input is best effort. The UART
+can be slow for large raw frames. This is a cooperative framebuffer interface,
+without Wayland, X11 or clipboard support.
 
 `python3 scripts/appimage_manager.py "$CATALOG"` opens a separate local
 console to inspect jobs, health and memory, queue or disable snapshot-mode
 service launches, request stops and grant or revoke document permissions.
-The console uses the same catalog CLI, local account and environment. It
-does not install applications or confer additional privileges.
+**Install** imports a trusted x86-64 AppImage using a separately obtained
+SHA-256 digest. Confirm the path and generation before installation. Installing
+does not launch the package or grant document permissions. **Policies** reads
+the selected revision's resource, isolation, restart and heartbeat settings.
+Apply one policy at a time; reopen to obtain current epochs. The console uses
+the same catalog CLI, local account and environment. It confers no additional
+privileges. The digest checks bytes, not publisher identity.
 
 ### Slot recovery
 

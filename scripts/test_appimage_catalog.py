@@ -758,6 +758,21 @@ class Catalog(unittest.TestCase):
             self.assertEqual(db.execute('SELECT health_stop FROM execution_control').fetchone()[0], 0)
         self.assertEqual([r['event'] for r in api['lifecycle_log'](*args)], ['stop-requested', 'health-stop'])
 
+    def test_pending_service_jobs_share_capacity(self):
+        keys = [self.key] + [select(self.root, **self.second)['id'] for _ in range(2)]
+        for key in keys:
+            api['manage'](self.root, key, 1, enabled=True)
+        api['set_budget'](self.root, 0, 3)
+        api['set_resources'](self.root, min(keys), 1, 0, 768, 2)
+        identity = ('host', 'first')
+        first, second = [api['claim_service'](self.root, identity) for _ in range(2)]
+        self.assertNotEqual(first['id'], second['id'])
+        self.assertIsNone(api['claim_service'](self.root, identity))
+        step = api['service_step']
+        with patch.dict(step.__globals__, supervise=lambda *a, **kw: dict(status='success')):
+            step(self.root, None, None, self.work, identity, first)
+        self.assertEqual(api['claim_service'](self.root, identity)['id'], max(keys))
+
     def test_service_boot_queue_and_invalidation(self):
         args = self.root, self.key, 1
         api['manage'](*args, enabled=True)

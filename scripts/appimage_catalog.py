@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host-local development catalog for approved OzmaPack AppImages."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import signal
 import threading
@@ -1876,6 +1877,8 @@ def manage(root, key, revision, *, enabled, live_mount=False):
         selected(db, key, revision)
         if enabled:
             require_idle(db, key)
+            if db.execute("SELECT 1 FROM managed_apps WHERE id=? AND state='launching'", (key,)).fetchone():
+                raise RuntimeError('managed launch already pending')
             db.execute('INSERT OR REPLACE INTO managed_apps VALUES (?,?,NULL,?,?)',
                        (key, revision, 'queued', live_mount))
         else:
@@ -1907,16 +1910,39 @@ def reconcile_boot(root, identity):
     recover(root)
 
 
-def service_step(root, kernel, busybox, cgroup_root, identity):
+def claim_service(root, identity, busy=()):
     boot = identity[1]
     with catalog(root) as db:
-        work = db.execute('''SELECT m.* FROM managed_apps m JOIN installs i USING(id)
+        state = budget_state(db)
+        # Include jobs staging or backing off, without counting their live holds twice.
+        pending = db.execute('''SELECT id FROM managed_apps WHERE boot=? AND state='launching'
+                                AND id NOT IN (SELECT id FROM running)''', (boot,)).fetchall()
+        if state['available'] <= len(pending):
+            return None
+        remaining_ram = state['max_memory_mib'] - state['memory_mib']
+        remaining_cpu = state['max_cpu_millis'] - state['cpu_millis']
+        for row in pending:
+            profile = resource_profile(db, row['id'])
+            remaining_ram -= profile['memory_mib']
+            remaining_cpu -= profile['vcpus'] * 1000
+        candidates = db.execute('''SELECT m.* FROM managed_apps m JOIN installs i USING(id)
                              WHERE i.revision=m.revision AND (m.boot IS NULL OR m.boot<>?)
-                             AND m.id NOT IN (SELECT id FROM running) ORDER BY m.id LIMIT 1''', (boot,)).fetchone()
-        if not work:
-            return False
-        key = work['id']
-        db.execute("UPDATE managed_apps SET boot=?,state='launching' WHERE id=?", (boot, key))
+                             AND m.id NOT IN (SELECT id FROM running) ORDER BY m.id''', (boot,))
+        for work in candidates:
+            if work['id'] in busy:
+                continue
+            profile = resource_profile(db, work['id'])
+            if profile['memory_mib'] <= remaining_ram and profile['vcpus'] * 1000 <= remaining_cpu:
+                db.execute("UPDATE managed_apps SET boot=?,state='launching' WHERE id=?", (boot, work['id']))
+                return dict(work)
+    return None
+
+
+def service_step(root, kernel, busybox, cgroup_root, identity, work=None):
+    work = work or claim_service(root, identity)
+    if not work:
+        return False
+    key, boot = work['id'], identity[1]
     try:
         result = supervise(root, key, work['revision'], kernel, busybox, cgroup_root=cgroup_root,
                            live_mount=bool(work['live']), managed_identity=identity)
@@ -1925,7 +1951,8 @@ def service_step(root, kernel, busybox, cgroup_root, identity):
         print(f'{key}: {error}', flush=True)
         state = 'error'
     with catalog(root) as db:
-        db.execute('UPDATE managed_apps SET state=? WHERE id=? AND boot=?', (state, key, boot))
+        db.execute('UPDATE managed_apps SET state=? WHERE id=? AND revision=? AND boot=?',
+                   (state, key, work['revision'], boot))
     return True
 
 
@@ -1952,9 +1979,19 @@ def serve(root, kernel, busybox, cgroup_root):
     with os.fdopen(os.open(root / 'service.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         reconcile_boot(root, identity)
-        while not done.is_set():
-            if not service_step(root, kernel, busybox, cgroup_root, identity):
-                done.wait(1)
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix='managed') as workers:
+            jobs = {}
+            while not done.is_set():
+                for future in list(jobs):
+                    if future.done():
+                        future.result()
+                        del jobs[future]
+                work = claim_service(root, identity, jobs.values()) if len(jobs) < 4 else None
+                if work:
+                    future = workers.submit(service_step, root, kernel, busybox, cgroup_root, identity, work)
+                    jobs[future] = work['id']
+                else:
+                    done.wait(0.5)
 
 
 def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=False, display_dir=None, managed_identity=None):

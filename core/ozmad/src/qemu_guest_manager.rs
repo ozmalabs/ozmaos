@@ -217,8 +217,17 @@ impl QemuGuestManager {
                     "null".to_string()
                 });
             }
-            while ports.last().is_some_and(|port| port == "null") {
-                ports.pop();
+            let display = paths.state_root.join("display.sock");
+            if display.try_exists()? {
+                // Reserve the four ISA UARTs so the PCI display port is always ttyS4.
+                command
+                    .arg("-chardev")
+                    .arg(format!("socket,id=ozdisplay,path={}", display.display()))
+                    .args(["-device", "pci-serial,chardev=ozdisplay"]);
+            } else {
+                while ports.last().is_some_and(|port| port == "null") {
+                    ports.pop();
+                }
             }
             for port in ports {
                 command.arg("-serial").arg(port);

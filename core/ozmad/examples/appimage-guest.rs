@@ -403,7 +403,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         kernel: kernel.into(),
         initramfs: initramfs.into(),
         state_root: state_root.into(),
-        kernel_cmdline: "console=ttyS0 quiet panic=-1 rdinit=/init".into(),
+        kernel_cmdline: "console=ttyS0 quiet panic=-1 rdinit=/init 8250.nr_uarts=8".into(),
         memory_mib,
         vcpus,
     })?;

@@ -471,7 +471,12 @@ if test -x /bin/ozma-save || test -x /bin/appimage-fuse || test -x /bin/ozma-sha
     $bb chmod 600 /dev/ttyS1
     if test -x /bin/ozma-save; then $bb chown 65534:65534 /dev/ttyS1; fi
 fi
-if test -x /bin/ozma-share-save || test -x /bin/ozma-frame; then
+if test -x /bin/ozma-frame; then
+    $bb stty -F /dev/ttyS4 raw -echo 115200 min 0 time 40
+    $bb chmod 600 /dev/ttyS4
+    $bb chown 65534:65534 /dev/ttyS4
+fi
+if test -x /bin/ozma-share-save; then
     $bb stty -F /dev/ttyS2 raw -echo 115200 min 0 time 40
     $bb chmod 600 /dev/ttyS2
     $bb chown 65534:65534 /dev/ttyS2
@@ -567,8 +572,6 @@ def staging_parent():
 
 
 def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None):
-    if display_dir is not None and writable:
-        raise ValueError('display and writable shares both require ttyS2')
     if type(memory_mib) is not int or memory_mib not in (512, 768, 1024):
         raise ValueError('memory_mib must be 512, 768, or 1024')
     if type(vcpus) is not int or vcpus not in (1, 2):

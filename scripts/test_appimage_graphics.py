@@ -1,4 +1,5 @@
 import importlib.util
+import gzip
 from pathlib import Path
 import socket
 import tempfile
@@ -12,6 +13,11 @@ spec.loader.exec_module(graphics)
 
 
 class GraphicsChannelTests(unittest.TestCase):
+    def connect(self, base):
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.connect(str(base / 'display.sock'))
+        return client
+
     def test_frame_and_input_round_trip(self):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)
@@ -19,11 +25,9 @@ class GraphicsChannelTests(unittest.TestCase):
             directory.mkdir(mode=0o700)
             with graphics.display_channel(base, directory):
                 rgb = bytes((i % 256 for i in range(graphics.RGB_SIZE)))
-                client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                client.connect(str(base / 'share.sock'))
+                client = self.connect(base)
                 client.sendall(b'frame\n' + rgb)
                 self.assertEqual(client.recv(3), b'ok\n')
-                client.close()
                 self.assertEqual((directory / 'frame.ppm').read_bytes(), graphics.PPM_HEADER + rgb)
 
                 sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -34,14 +38,92 @@ class GraphicsChannelTests(unittest.TestCase):
                 deadline = time.monotonic() + 1
                 response = None
                 while time.monotonic() < deadline:
-                    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    client.connect(str(base / 'share.sock'))
                     client.sendall(b'input\n')
                     response = client.recv(128)
-                    client.close()
                     if response != b'none\n':
                         break
                 self.assertEqual(response, b'key down A\n')
+                client.close()
+
+    def test_resized_frame_and_dirty_rectangle_on_persistent_connection(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            directory = base / 'private'
+            directory.mkdir(mode=0o700)
+            with graphics.display_channel(base, directory):
+                client = self.connect(base)
+                first = bytes((i % 256 for i in range(640 * 400 * 3)))
+                client.sendall(b'frame 640 400\n' + first)
+                self.assertEqual(client.recv(3), b'ok\n')
+                expected = b'P6\n640 400\n255\n' + first
+                self.assertEqual((directory / 'frame.ppm').read_bytes(), expected)
+
+                patch = bytes((255, 17, 99)) * (2 * 3)
+                client.sendall(b'rect 10 20 2 3\n' + patch)
+                self.assertEqual(client.recv(3), b'ok\n')
+                expected_pixels = bytearray(first)
+                for row in range(3):
+                    start = ((20 + row) * 640 + 10) * 3
+                    expected_pixels[start:start + 6] = patch[row * 6:(row + 1) * 6]
+                self.assertEqual((directory / 'frame.ppm').read_bytes(),
+                                 b'P6\n640 400\n255\n' + expected_pixels)
+
+                resized = b'\x12' * (800 * 600 * 3)
+                client.sendall(b'frame 800 600\n' + resized)
+                self.assertEqual(client.recv(3), b'ok\n')
+                self.assertEqual((directory / 'frame.ppm').read_bytes(),
+                                 b'P6\n800 600\n255\n' + resized)
+                client.close()
+
+    def test_invalid_rectangle_closes_without_changing_frame(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            directory = base / 'private'
+            directory.mkdir(mode=0o700)
+            with graphics.display_channel(base, directory):
+                client = self.connect(base)
+                rgb = b'\x01' * (640 * 400 * 3)
+                client.sendall(b'frame 640 400\n' + rgb)
+                self.assertEqual(client.recv(3), b'ok\n')
+                previous = (directory / 'frame.ppm').read_bytes()
+                client.sendall(b'rect 639 399 2 2\n' + b'\xff' * 12)
+                try:
+                    self.assertEqual(client.recv(1), b'')
+                except ConnectionResetError:
+                    pass  # A rejected request may have unread payload bytes.
+                self.assertEqual((directory / 'frame.ppm').read_bytes(), previous)
+                client.close()
+
+    def test_mouse_bounds_follow_latest_frame_size(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            directory = base / 'private'
+            directory.mkdir(mode=0o700)
+            with graphics.display_channel(base, directory):
+                client = self.connect(base)
+                client.sendall(b'frame 800 600\n' + b'\0' * (800 * 600 * 3))
+                self.assertEqual(client.recv(3), b'ok\n')
+                sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                sender.sendto(b'mouse 799 599 0\n', str(directory / 'input.sock'))
+                sender.close()
+                client.sendall(b'input\n')
+                self.assertEqual(client.recv(128), b'mouse 799 599 0\n')
+                client.close()
+
+    def test_compressed_patch_rejects_excess_decoded_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            directory = base / 'private'
+            directory.mkdir(mode=0o700)
+            with graphics.display_channel(base, directory), self.connect(base) as client:
+                for header, data in [(b'frame 320 200', bytes(192000)), (b'rect 0 0 1 1', b'RGB')]:
+                    payload = gzip.compress(data)
+                    client.sendall(b'gzip %d %s\n' % (len(payload), header) + payload)
+                    self.assertEqual(client.recv(3), b'ok\n')
+                payload = gzip.compress(bytes(192000))
+                client.sendall(b'gzip %d rect 0 0 1 1\n' % len(payload) + payload)
+                self.assertEqual(client.recv(1), b'')
+                self.assertEqual((directory / 'frame.ppm').read_bytes(), graphics.PPM_HEADER + b'RGB' + bytes(191997))
 
     def test_none_and_invalid_datagram(self):
         with tempfile.TemporaryDirectory() as root:
@@ -52,8 +134,7 @@ class GraphicsChannelTests(unittest.TestCase):
                 sender = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
                 sender.sendto(b'mouse 320 4 0\n', str(directory / 'input.sock'))
                 sender.close()
-                client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                client.connect(str(base / 'share.sock'))
+                client = self.connect(base)
                 client.sendall(b'input\n')
                 self.assertEqual(client.recv(128), b'none\n')
                 client.close()

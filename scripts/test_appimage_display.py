@@ -40,6 +40,21 @@ class DisplayProtocolTests(unittest.TestCase):
         self.assertEqual(display.HEADER, b'P6\n320 200\n255\n')
         self.assertEqual(display.FRAME_SIZE, len(display.HEADER) + 320 * 200 * 3)
 
+    def test_allowed_frame_headers_and_exact_lengths(self):
+        for width, height in display.DIMENSIONS:
+            header = display.HEADERS[(width, height)]
+            frame = header + bytes(width * height * 3)
+            self.assertEqual(display.parse_frame(frame), (width, height))
+            self.assertIsNone(display.parse_frame(frame[:-1]))
+            self.assertIsNone(display.parse_frame(frame + b'x'))
+        self.assertIsNone(display.parse_frame(b'P6\n320 200\n255\n#comment\n'))
+        self.assertIsNone(display.parse_frame(b'P6\n321 200\n255\n'))
+
+    def test_zoom_fits_with_integer_scale(self):
+        self.assertEqual(display.zoom_for_fit(320, 200, 900, 600), 2)
+        self.assertEqual(display.zoom_for_fit(800, 600, 4000, 3000), 4)
+        self.assertEqual(display.zoom_for_fit(800, 600, 400, 300), 1)
+
     def test_keysym_allowlist(self):
         for key in ('a', 'A', 'F12', 'underscore_', 'a' * 32):
             self.assertIsNotNone(display.KEYSYM.fullmatch(key))

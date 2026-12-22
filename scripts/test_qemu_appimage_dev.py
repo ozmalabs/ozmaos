@@ -123,18 +123,25 @@ exit 42
             if os.getenv('OZMA_TEST_SERVICE'):
                 import time
                 catalog_api['manage'](root, key, 1, enabled=True)
+                other = catalog_api['select'](root, source=pack, generation=generation, digest=digest)['id']
+                catalog_api['manage'](root, other, 1, enabled=True)
+                catalog_api['set_budget'](root, 0, 2)
+                catalog_api['set_restart'](root, other, 1, 0, 1, 1)
                 scripts = Path(__file__).resolve().parent
                 proc = subprocess.Popen([scripts.parent / 'target/release/ozmad', '--appimage-service',
                                          scripts / 'appimage_catalog.py', root, os.environ['OZMA_KERNEL'],
                                          os.environ['OZMA_BUSYBOX'], delegation])
                 try:
                     deadline = time.monotonic() + 65
+                    overlap = False
                     while time.monotonic() < deadline and proc.poll() is None:
-                        state = catalog_api['managed'](root)[0]['state']
-                        if state not in ('queued', 'launching'):
+                        states = [r['state'] for r in catalog_api['managed'](root)]
+                        overlap |= catalog_api['budget'](root)['used'] == 2
+                        if all(state not in ('queued', 'launching') for state in states):
                             break
                         time.sleep(0.25)
-                    self.assertEqual(catalog_api['managed'](root)[0]['state'], 'success')
+                    self.assertEqual(states, ['success', 'success'])
+                    self.assertTrue(overlap)
                 finally:
                     proc.terminate()
                     proc.wait(timeout=15)
@@ -518,6 +525,10 @@ for file in "$@"; do
         test "$($bb cat "$file")" = newer || exit 52
         printf published > "$file"
         /bin/ozma-share-save "${file##*/}" || exit 48
+        $bb head -c 768000 /dev/zero > /tmp/rgb
+        OZMA_FRAME_GZIP=1 /bin/ozma-frame /tmp/rgb 640 400 || exit 53
+        printf RGB > /tmp/patch
+        /bin/ozma-frame /tmp/patch 639 399 1 1 || exit 54
         printf denied > "$file"
         if /bin/ozma-share-save "${file##*/}"; then exit 49; fi
     else
@@ -569,9 +580,12 @@ exit 23
                 catalog_api['revoke'](root, owner, 1, writer['grant_id'])
                 return result
 
+            display = work / 'display'
+            display.mkdir(mode=0o700)
             with patch.dict(catalog_api['launch'].__globals__, save_shared=revoke_after_first), \
                     self.assertRaisesRegex(RuntimeError, 'exit=23'):
-                catalog_api['launch'](*args, live_mount=True)
+                catalog_api['launch'](*args, live_mount=True, display_dir=display)
+            self.assertEqual((display / 'frame.ppm').read_bytes(), b'P6\n640 400\n255\n' + bytes(767997) + b'RGB')
             self.assertEqual(attempts, [b'stale', b'published', b'denied'])
             self.assertEqual(catalog_api['read_documents'](root, owner, 3),
                              {'edit': b'published', 'note': b'approved', 'private': b'\xff'})
