@@ -1,0 +1,11 @@
+[package]
+name = "appimage-fuse"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+fuser = "0.16"
+hex = "0.4"
+libc = "0.2"

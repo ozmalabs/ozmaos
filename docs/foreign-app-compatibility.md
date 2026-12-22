@@ -58,7 +58,41 @@ operator responsibilities. Catalog copies are standalone and retained on
 disk; there is no garbage collection. Rebuild the Rust example below before
 using this catalog, including for document recovery tests.
 
-### Per-installation settings
+### Live home mount (opt-in)
+
+Use a guest kernel with built-in FUSE and a BusyBox with `stty` and `usleep`.
+From the OzmaOS checkout, with the Rust x86-64 musl target installed:
+
+```sh
+cargo build --locked --release -p ozmad --example appimage-guest
+cargo build --locked --release --manifest-path sdk/appimage-fuse/Cargo.toml --target x86_64-unknown-linux-musl
+python3 scripts/appimage_catalog.py "$CATALOG" run "$ID" "$INSTALL_REVISION" \
+  "$OZMA_KERNEL" "$OZMA_BUSYBOX" --approve-dev-guest --live-mount
+```
+
+The guest mounts a private FUSE filesystem at `$HOME` before starting AppRun.
+Mount failure stops the launch. The only writable files are `ozma-state`
+(4 KiB) and up to 32 regular files in `Documents` (64 KiB total, same naming
+rules below). Use `/tmp` for scratch space. The default runner refuses a
+selected snapshot that exceeds its smaller limits.
+
+Create, write, truncate, rename within Documents and unlink use ordinary file
+operations. Each changed operation sends the whole view over the private serial
+channel. The host records a pending request, publishes changed documents to
+OzmaFS and commits the selection and settings together before replying. The
+guest serves reads from the acknowledged view. A failed application retains
+acknowledged changes. Truncating and then writing can publish an intermediate
+empty file; for replacement, write a temporary document and rename it. A lost
+reply leaves the outcome uncertain and disables further mutations. Check
+history after stop recovery. Restoring documents leaves settings alone.
+
+This development mount has one writer and no external refresh, subdirectories,
+open-unlinked file support, persistent metadata or database compatibility
+guarantee. Large or frequent writes can exhaust the watchdog or retained
+history. The default snapshot mode described below remains available without
+FUSE.
+
+### Per-installation settings (default mode)
 
 Catalog launches provide `$HOME/ozma-state`, initially an empty regular file.
 AppRun can replace its contents with up to 4,096 bytes. Truncate the file to
@@ -82,7 +116,7 @@ store secrets. No host directory is mounted into the guest.
 
 ### Private OzmaFS documents
 
-Catalog guests can create, replace and delete up to eight regular files in
+Default catalog guests can create, replace and delete up to eight regular files in
 `$HOME/Documents`, with a combined limit of 16 KiB. Names must match
 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. No subdirectories, symlinks or special
 files are accepted. Contents are binary; modes and timestamps are not saved.
@@ -116,11 +150,12 @@ printf 'draft' > "$HOME/Documents/note.txt"
 ```
 
 The helper captures the entire directory under the same limits as exit save.
-Pause writers during capture. Call it serially, at most eight times per guest.
+Pause writers during capture. Call it serially. The watchdog and store capacity
+limit the number of saves; there is no fixed per-run count.
 A zero return confirms that the catalog selected the snapshot. Later failure
 or watchdog termination preserves this save. A successful exit can publish
 further edits. The separate settings file is still saved only on successful
-exit. There is no transparent write-through mount or live read refresh.
+exit. For ordinary write-through operations use `--live-mount` above.
 
 The host listens on a private per-run Unix socket connected to a second guest
 serial port. The guest supplies file names and bytes only. The host checks

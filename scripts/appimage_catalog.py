@@ -44,6 +44,7 @@ def catalog(root):
         db.execute('INSERT OR IGNORE INTO document_heads SELECT id,revision,revision FROM documents')
         db.execute('''CREATE TABLE IF NOT EXISTS pending_save (
             token TEXT PRIMARY KEY, request TEXT NOT NULL, snapshot BLOB NOT NULL)''')
+        db.execute('CREATE TABLE IF NOT EXISTS pending_settings (token TEXT PRIMARY KEY, value BLOB NOT NULL)')
         yield db
         db.commit()
     finally:
@@ -192,10 +193,17 @@ def finish_save(db, root, key, token):
     pending = db.execute('SELECT * FROM pending_save WHERE token=?', (token,)).fetchone()
     if pending:
         publish_documents(db, root, key, pending['request'], pending['snapshot'])
+        value = db.execute('SELECT value FROM pending_settings WHERE token=?', (token,)).fetchone()
+        if value and private_settings(db, key)[1] != value[0]:
+            db.execute('''INSERT INTO settings VALUES (?,1,?) ON CONFLICT(id)
+                          DO UPDATE SET version=version+1,value=excluded.value''', (key, value[0]))
+        db.execute('DELETE FROM pending_settings WHERE token=?', (token,))
         db.execute('DELETE FROM pending_save WHERE token=?', (token,))
 
 
-def save_live(root, key, revision, token, snapshot):
+def save_live(root, key, revision, token, snapshot, settings=None):
+    if settings is not None and len(settings) > 4096:
+        raise ValueError('settings over budget')
     # Persist the exact replay request before crossing the SQLite/OzmaFS boundary.
     for prepare in (True, False):
         with catalog(root) as db:
@@ -206,6 +214,8 @@ def save_live(root, key, revision, token, snapshot):
             if prepare:
                 db.execute('INSERT INTO pending_save VALUES (?,?,?)',
                            (token, secrets.token_hex(16), snapshot))
+                if settings is not None:
+                    db.execute('INSERT INTO pending_settings VALUES (?,?)', (token, settings))
             else:
                 finish_save(db, root, key, token)
 
@@ -239,10 +249,10 @@ def recover(root, expected_token=None):
                 if not re.fullmatch(rb'settings:(?:[a-f0-9]{2}){0,4096}\n', extra):
                     raise RuntimeError('invalid stop receipt')
                 value = bytes.fromhex(extra[9:-1].decode('ascii'))
-                trailing = stream.read(35 * 1024)
+                trailing = stream.read(136 * 1024)
                 if trailing:
                     header, newline, snapshot = trailing.partition(b'\n')
-                    if (not newline or len(trailing) >= 35 * 1024
+                    if (not newline or len(trailing) >= 136 * 1024
                             or header != f'documents:{len(snapshot)}'.encode()):
                         raise RuntimeError('invalid stop receipt')
                     publish_documents(db, root, key, token, snapshot)
@@ -259,7 +269,7 @@ def private_settings(db, key):
     return tuple(row) if row else (0, b'')
 
 
-def launch(root, key, revision, kernel, busybox):
+def launch(root, key, revision, kernel, busybox, *, live_mount=False):
     runner = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))['run']
     token = secrets.token_hex(16)
     recover(root)
@@ -290,7 +300,8 @@ def launch(root, key, revision, kernel, busybox):
             raise RuntimeError('missing stop receipt')
     runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
            kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
-           checkpoint=lambda data: save_live(root, key, revision, token, data))
+           checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
+           **({'live_mount': True} if live_mount else {}))
 
 
 if __name__ == '__main__':
@@ -313,6 +324,7 @@ if __name__ == '__main__':
             cmd.add_argument('generation')
             cmd.add_argument('digest')
         if action == 'run':
+            cmd.add_argument('--live-mount', action='store_true')
             cmd.add_argument('kernel')
             cmd.add_argument('busybox')
             cmd.add_argument('--approve-dev-guest', action='store_true', required=True)

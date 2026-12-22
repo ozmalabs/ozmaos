@@ -17,6 +17,48 @@ catalog_api = runpy.run_path(str(Path(__file__).with_name('appimage_catalog.py')
 @unittest.skipUnless(all(os.getenv(k) for k in ('APPIMAGE_TEST_RUNTIME', 'OZMA_KERNEL', 'OZMA_BUSYBOX')),
                      'requires trusted x86-64 kernel, static BusyBox and AppImage runtime')
 class Guest(unittest.TestCase):
+    def test_live_mount(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            tree = work / 'AppDir'
+            tree.mkdir()
+            script = tree / 'AppRun'
+            script.write_text('''#!/bin/sh
+set -eu
+bb=/bin/busybox
+cd "$HOME/Documents"
+if test -s ../ozma-state; then
+    test "$($bb cat ../ozma-state)" = saved
+    test "$($bb cat note)" = data
+    if $bb dd if=/dev/zero of=note bs=1 seek=65536 count=1 conv=notrunc; then exit 44; fi
+    test "$($bb cat note)" = data
+    $bb rm note
+    exit 0
+fi
+for n in 1 2 3 4 5 6 7 8 9; do printf data > "file$n"; done
+$bb mv file9 note
+printf saved > ../ozma-state
+exit 23
+''')
+            script.chmod(0o755)
+            subprocess.run(['mksquashfs', tree, work / 'fs', '-quiet', '-no-progress', '-processors', '1'], check=True)
+            image = work / 'app'
+            image.write_bytes(Path(os.environ['APPIMAGE_TEST_RUNTIME']).read_bytes() + (work / 'fs').read_bytes())
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            pack = work / 'pack'
+            generation = import_appimage(image, pack, sha256=digest, architecture='x86_64')['generation']
+            root = work / 'catalog'
+            key = catalog_api['select'](root, source=pack, generation=generation, digest=digest)['id']
+            args = (root, key, 1, os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'])
+            with self.assertRaisesRegex(RuntimeError, 'exit=23'):
+                catalog_api['launch'](*args, live_mount=True)
+            with catalog_api['catalog'](root) as db:
+                self.assertEqual(catalog_api['private_settings'](db, key)[1], b'saved')
+                head = catalog_api['document_revision'](db, key)
+                self.assertEqual(len(catalog_api['read_documents'](root, key, head)), 9)
+            catalog_api['launch'](*args, live_mount=True)
+            self.assertNotIn('note', catalog_api['read_documents'](root, key, head + 1))
+
     def test_guest(self):
         for status in (0, 23, 'timeout'):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:

@@ -38,7 +38,7 @@ fn record_stop(
     File::open(root)?.sync_all()
 }
 
-const MAX_SNAPSHOT: usize = 34 * 1024;
+const MAX_SNAPSHOT: usize = 132 * 1024;
 
 fn valid_snapshot(snapshot: &[u8]) -> bool {
     if snapshot.len() > MAX_SNAPSHOT || (!snapshot.is_empty() && !snapshot.ends_with(b"\n")) {
@@ -60,8 +60,8 @@ fn valid_snapshot(snapshot: &[u8]) -> bool {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             || !names.insert(name)
-            || names.len() > 8
-            || total > 32768
+            || names.len() > 32
+            || total > 131072
             || data.len() % 2 != 0
             || !data
                 .bytes()
@@ -170,7 +170,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     };
-    let catalog = match rest {
+    let live = rest.len() == 5 && rest[4] == "live-mount";
+    let catalog = match if live { &rest[..4] } else { rest } {
         [] => None,
         [key, root, revision, token] => {
             let key = key.to_str().ok_or("invalid installation ID")?;
@@ -206,10 +207,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let serial = reconcile_installation(artifact, Default::default(), catalog.map(|c| c.0))?;
     if let Some((key, root, revision, token)) = catalog {
-        let snapshot = documents(&serial);
+        let snapshot = if live { None } else { documents(&serial) };
         let frame = settings(&serial).filter(|_| snapshot.is_some());
         record_stop(root, key, revision, token, frame, snapshot.as_deref())?;
-        if frame.is_none()
+        if !live
+            && frame.is_none()
             && serial
                 .split(|&b| b == b'\n')
                 .any(|line| line.starts_with(b"ozma-guest: exit=0"))
@@ -248,13 +250,13 @@ mod tests {
         ] {
             assert!(!valid_snapshot(bad.as_bytes()));
         }
-        let files = (0..9).map(|n| format!("file{n}:00\n")).collect::<String>();
+        let files = (0..33).map(|n| format!("file{n}:00\n")).collect::<String>();
         assert!(!valid_snapshot(files.as_bytes()));
         assert!(valid_snapshot(
-            format!("a:{}\n", "ff".repeat(16384)).as_bytes()
+            format!("a:{}\n", "ff".repeat(65536)).as_bytes()
         ));
         assert!(!valid_snapshot(
-            format!("a:{}\nb:ff\n", "ff".repeat(16384)).as_bytes()
+            format!("a:{}\nb:ff\n", "ff".repeat(65536)).as_bytes()
         ));
     }
 

@@ -17,6 +17,16 @@ serve_saves = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py'
 
 
 class SaveProtocol(unittest.TestCase):
+    def test_mount_frames_are_scoped_and_bounded(self):
+        for request in [b'save\n.\n', b'sync\n@a\n.\n', b'sync\n@' + b'ff' * 4097 + b'\n.\n',
+                        b'sync\n@\n' + b''.join(f'a{i}:00\n'.encode() for i in range(33)) + b'.\n']:
+            server, client = socket.socketpair()
+            with server, client:
+                client.sendall(request)
+                client.shutdown(socket.SHUT_WR)
+                with self.assertRaises(ValueError):
+                    serve_saves(server, lambda *_: self.fail('unexpected write'), True)
+
     def test_invalid_or_unscoped_input_never_commits(self):
         for request in [b'save other\n.\n', b'save\n../other:00\n.\n', b'save\na:0\n.\n',
                         b'save\na:00\na:01\n.\n', b'save\na:ff\n',
@@ -104,13 +114,17 @@ class Catalog(unittest.TestCase):
 
         with patch.dict(api['save_live'].__globals__, publish_documents=interrupt):
             with self.assertRaisesRegex(RuntimeError, 'interrupted'):
-                api['save_live'](self.root, self.key, 1, token, b'a:01\n')
+                api['save_live'](self.root, self.key, 1, token, b'a:01\n', b'live')
         self.assertEqual(api['history'](self.root, self.key, 1)['entries'], [])
+        with api['catalog'](self.root) as db:
+            self.assertEqual(api['private_settings'](db, self.key), (0, b''))
         receipt = self.root / (token + '.stopped')
         receipt.write_text(f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n')
         receipt.chmod(0o600)
         self.assertEqual(api['recover'](self.root), 'released')
         self.assertEqual(api['read_documents'](self.root, self.key, 1), {'a': b'\x01'})
+        with api['catalog'](self.root) as db:
+            self.assertEqual(api['private_settings'](db, self.key), (1, b'live'))
         self.assertEqual(api['history'](self.root, other, 1)['entries'], [])
         with self.assertRaisesRegex(RuntimeError, 'ownership changed'):
             api['save_live'](self.root, self.key, 1, token, b'a:02\n')
