@@ -72,9 +72,17 @@ python3 scripts/appimage_catalog.py "$CATALOG" run "$ID" "$INSTALL_REVISION" \
 
 The guest mounts a private FUSE filesystem at `$HOME` before starting AppRun.
 Mount failure stops the launch. The only writable files are `ozma-state`
-(4 KiB) and up to 32 regular files in `Documents` (64 KiB total, same naming
-rules below). Use `/tmp` for scratch space. The default runner refuses a
-selected snapshot that exceeds its smaller limits.
+(4 KiB) and the `Documents` tree (64 KiB total). Up to 32 files and directories
+combined may reside under `Documents`. Each relative path can contain eight
+components and at most 120 ASCII bytes including separators and the trailing
+slash stored for directories. Each component follows the filename rules below.
+Use `/tmp` for scratch space. A snapshot containing directories requires
+`--live-mount`. Rebuild both Rust binaries before using nested paths.
+
+`mkdir` and `rmdir` preserve empty directories and reject removal of nonempty
+ones. Files and directories can move between parents inside `Documents`.
+Renaming a directory updates its whole subtree in one revision. Restoring or
+compacting a snapshot preserves that structure. Symlinks remain unsupported.
 
 Create, write, truncate, rename within Documents and unlink use ordinary file
 operations. Rebuild the guest helper and update the launcher together: the
@@ -90,7 +98,7 @@ empty file; for replacement, write a temporary document and rename it. A lost
 reply leaves the outcome uncertain and disables further mutations. Check
 history after stop recovery. Restoring documents leaves settings alone.
 
-This development mount has one writer and no external refresh, subdirectories,
+This development mount has one writer and no external refresh,
 open-unlinked file support, persistent metadata or database compatibility
 guarantee. Large or frequent writes can exhaust the watchdog or retained
 history. The host also stores compact changes when they save space, as described below.

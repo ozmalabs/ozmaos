@@ -17,6 +17,18 @@ serve_saves = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py'
 
 
 class SaveProtocol(unittest.TestCase):
+    def test_tree_mutations_preserve_structure(self):
+        apply = serve_saves.__globals__['apply_delta']
+        tree = {'a/': b'', 'a/b/': b'', 'a/b/file': b'x', 'c/': b'', 'c/f': b'z'}
+        for operation in ['delete:a/', 'rename:a/:a/b/sub/', 'rename:a/:c/',
+                          'create:a', 'create:a/../file', 'create:missing/file',
+                          'patch:a/:1:0:ff', 'rename:a/b/file:c/', 'create:a//x']:
+            with self.subTest(operation=operation), self.assertRaises(ValueError):
+                apply(f'1:{operation}\n'.encode(), 1, tree, b'')
+        moved, _ = apply(b'1:rename:a/:c/nested/\n', 1, tree, b'')
+        self.assertEqual(moved['c/nested/b/file'], b'x')
+        self.assertEqual(moved['c/f'], b'z')
+
     def test_mount_frames_are_scoped_and_bounded(self):
         for request in [b'save\n.\n', b'sync\n@a\n.\n', b'1:patch:@:4097:0:\n',
                         b'1:create:../bad\n', b'1:delete:@\n', b'1:patch:a:1:0:0\n',

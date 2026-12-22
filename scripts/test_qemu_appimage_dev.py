@@ -29,14 +29,20 @@ bb=/bin/busybox
 cd "$HOME/Documents"
 if test -s ../ozma-state; then
     test "$($bb cat ../ozma-state)" = saved
-    test "$($bb cat note)" = data
+    test -d archive/empty
+    test "$($bb cat archive/deep/note)" = data
+    $bb mv archive/deep/note note
+    $bb rmdir archive/deep archive/empty archive
     if $bb dd if=/dev/zero of=note bs=1 seek=65536 count=1 conv=notrunc; then exit 44; fi
     test "$($bb cat note)" = data
     $bb rm note
     exit 0
 fi
 for n in 1 2 3 4 5 6 7 8 9; do printf data > "file$n"; done
-$bb mv file9 note
+$bb mkdir -p drafts/deep drafts/empty
+$bb mv file9 drafts/deep/note
+if $bb rmdir drafts/deep; then exit 45; fi
+$bb mv drafts archive
 printf saved > ../ozma-state
 exit 23
 ''')
@@ -55,12 +61,15 @@ exit 23
             with catalog_api['catalog'](root) as db:
                 self.assertEqual(catalog_api['private_settings'](db, key)[1], b'saved')
                 head = catalog_api['document_revision'](db, key)
-                self.assertEqual(len(catalog_api['read_documents'](root, key, head)), 9)
+                self.assertEqual(len(catalog_api['read_documents'](root, key, head)), 12)
             policy = catalog_api['retain'](root, key, 1, head, 3)
             self.assertEqual(policy['pruned_through'], head - 3)
             self.assertFalse((root / ('documents-' + key)).exists())
             catalog_api['launch'](*args, live_mount=True)
-            self.assertNotIn('note', catalog_api['read_documents'](root, key, head + 1))
+            latest = catalog_api['history'](root, key, 1)['latest']
+            self.assertEqual(latest, head + 5)
+            self.assertEqual(set(catalog_api['read_documents'](root, key, latest)),
+                             {f'file{i}' for i in range(1, 9)})
 
     def test_guest(self):
         for status in (0, 23, 'timeout'):

@@ -43,6 +43,23 @@ test "$result" = committed
 '''
 
 
+def valid_path(name):
+    parts = name.removesuffix('/').split('/')
+    return len(name) <= 120 and len(parts) <= 8 and all(
+        re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', part) for part in parts)
+
+
+def validate_tree(files):
+    if len(files) > 32 or sum(map(len, files.values())) > 65536:
+        raise ValueError('document quota exceeded')
+    for name, data in files.items():
+        path = name.removesuffix('/')
+        parent = path[:path.rfind('/') + 1]
+        if (not valid_path(name) or (parent and parent not in files)
+                or (name.endswith('/') and (data or path in files))):
+            raise ValueError('invalid document tree')
+
+
 def apply_delta(line, sequence, documents, settings):
     if not line.endswith(b'\n'):
         raise ValueError('incomplete mutation')
@@ -51,16 +68,25 @@ def apply_delta(line, sequence, documents, settings):
         raise ValueError('unexpected mutation sequence')
     _, op, name, *args = fields
     files = documents.copy()
-    valid = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}').fullmatch
-    if not valid(name) and not (name == '@' and op == 'patch'):
+    if not valid_path(name) and not (name == '@' and op == 'patch'):
         raise ValueError('invalid mutation target')
     if op == 'create' and not args and name not in files:
         files[name] = b''
     elif op == 'delete' and not args and name in files:
         del files[name]
-    elif op == 'rename' and len(args) == 1 and valid(args[0]) and name in files:
-        files[args[0]] = files.pop(name)
-    elif op == 'patch' and len(args) == 3 and (name == '@' or name in files):
+    elif op == 'rename' and len(args) == 1 and valid_path(args[0]) and name in files:
+        target = args[0]
+        if name.endswith('/') != target.endswith('/'):
+            raise ValueError('invalid rename type')
+        if name.endswith('/'):
+            if target.startswith(name) or any(k.startswith(target) and k != target for k in files):
+                raise ValueError('invalid directory move')
+            for path in list(files):
+                if path.startswith(name):
+                    files[target + path[len(name):]] = files.pop(path)
+        else:
+            files[target] = files.pop(name)
+    elif op == 'patch' and len(args) == 3 and not name.endswith('/') and (name == '@' or name in files):
         length, offset, data = args
         if not all(re.fullmatch('[0-9]{1,5}', n) for n in (length, offset)):
             raise ValueError('invalid patch range')
@@ -77,8 +103,7 @@ def apply_delta(line, sequence, documents, settings):
             files[name] = bytes(value)
     else:
         raise ValueError('invalid mutation')
-    if len(files) > 32 or sum(map(len, files.values())) > 65536:
-        raise ValueError('document quota exceeded')
+    validate_tree(files)
     return files, settings
 
 
@@ -87,7 +112,7 @@ def serve_saves(conn, checkpoint, live_mount=False, documents=None, settings=b''
         sequence = 1
         while True:
             if live_mount:
-                line = stream.readline(2 * 65536 + 128)
+                line = stream.readline(2 * 65536 + 192)
                 if not line:
                     return
                 files, value = apply_delta(line, sequence, documents or {}, settings)
@@ -269,10 +294,14 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             (root / 'settings').chmod(0o600)
             directory = root / 'documents'
             directory.mkdir(mode=0o700)
-            for name, data in (documents or {}).items():
-                if not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}', name):
-                    raise ValueError('unsafe document name')
-                (directory / name).write_bytes(data)
+            validate_tree(documents or {})
+            for name, data in sorted((documents or {}).items()):
+                if '/' in name and not live_mount:
+                    raise ValueError('document tree requires --live-mount')
+                if name.endswith('/'):
+                    (directory / name).mkdir(mode=0o700)
+                else:
+                    (directory / name).write_bytes(data)
         (root / 'init').chmod(0o755)
         archive = Path(tmp) / 'initrd'
         names = sorted(str(p.relative_to(root)) for p in root.rglob('*'))

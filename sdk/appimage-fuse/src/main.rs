@@ -1,4 +1,4 @@
-//! Guest-only flat file provider for the AppImage development profile.
+//! Guest-only document tree provider for the AppImage development profile.
 #![forbid(unsafe_code)]
 use fuser::*;
 use std::{
@@ -44,7 +44,11 @@ fn validate(files: &Files) -> Result<(), i32> {
         if total > LIMIT || rows.len() >= 32 {
             return Err(libc::ENOSPC);
         }
-        if rows.insert(n, data).is_some() {
+        let path = n.trim_end_matches('/');
+        if n.len() > 120 || path.split('/').count() > 8 {
+            return Err(libc::ENAMETOOLONG);
+        }
+        if rows.insert(path, data).is_some() {
             return Err(libc::EEXIST);
         }
     }
@@ -55,16 +59,23 @@ fn validate(files: &Files) -> Result<(), i32> {
     Ok(())
 }
 
-// Each FUSE mutation changes one inode. Rename can also replace its destination.
+// A directory rename changes descendants too. Send only the shortest changed path.
 fn delta(before: &Files, after: &Files, seq: u64) -> Result<String, i32> {
     validate(after)?;
+    if let Some((old, new)) = after
+        .iter()
+        .filter_map(|(id, (n, _))| {
+            let old = &before.get(id)?.0;
+            (old != n).then_some((old, n))
+        })
+        .min_by_key(|(old, _)| old.len())
+    {
+        return Ok(format!("{seq}:rename:{old}:{new}\n"));
+    }
     for (&id, (n, data)) in after {
-        let Some((old_name, old)) = before.get(&id) else {
+        let Some((_, old)) = before.get(&id) else {
             return Ok(format!("{seq}:create:{n}\n"));
         };
-        if n != old_name {
-            return Ok(format!("{seq}:rename:{old_name}:{n}\n"));
-        }
         if old == data {
             continue;
         }
@@ -98,6 +109,20 @@ fn delta(before: &Files, after: &Files, seq: u64) -> Result<String, i32> {
 }
 
 impl Home {
+    fn prefix(&self, ino: u64) -> Option<&str> {
+        if ino == DOCS {
+            return Some("");
+        }
+        let path = self.files.get(&ino)?.0.as_str();
+        path.ends_with('/').then_some(path)
+    }
+    fn path(&self, parent: u64, n: &OsStr) -> Result<String, i32> {
+        Ok(format!(
+            "{}{}",
+            self.prefix(parent).ok_or(libc::EPERM)?,
+            name(n)?
+        ))
+    }
     fn commit(&mut self, files: Files) -> Result<(), i32> {
         if self.failed {
             return Err(libc::EIO);
@@ -125,16 +150,17 @@ impl Home {
         match parent {
             1 if n == "Documents" => Some(DOCS),
             1 if n == "ozma-state" => Some(SETTINGS),
-            DOCS => self
-                .files
-                .range(4..)
-                .find(|(_, (file, _))| OsStr::new(file) == n)
-                .map(|(&id, _)| id),
-            _ => None,
+            _ => {
+                let path = self.path(parent, n).ok()?;
+                self.files
+                    .range(4..)
+                    .find(|(_, (file, _))| file.trim_end_matches('/') == path)
+                    .map(|(&id, _)| id)
+            }
         }
     }
     fn attr(&self, ino: u64) -> Option<FileAttr> {
-        let dir = ino == 1 || ino == DOCS;
+        let dir = ino == 1 || self.prefix(ino).is_some();
         let size = if dir {
             0
         } else {
@@ -182,8 +208,24 @@ impl Filesystem for Home {
         let mut ids = vec![(ino, "."), (1, "..")];
         if ino == 1 {
             ids.extend([(DOCS, "Documents"), (SETTINGS, "ozma-state")]);
-        } else if ino == DOCS {
-            ids.extend(self.files.range(4..).map(|(&id, (n, _))| (id, n.as_str())));
+        } else if let Some(prefix) = self.prefix(ino) {
+            if ino != DOCS {
+                let parent =
+                    prefix
+                        .trim_end_matches('/')
+                        .rsplit_once('/')
+                        .map_or(DOCS, |(p, _)| {
+                            self.files
+                                .range(4..)
+                                .find(|(_, (n, _))| n.strip_suffix('/') == Some(p))
+                                .map_or(DOCS, |(&id, _)| id)
+                        });
+                ids[1].0 = parent;
+            }
+            ids.extend(self.files.range(4..).filter_map(|(&id, (n, _))| {
+                let child = n.strip_prefix(prefix)?.trim_end_matches('/');
+                (!child.is_empty() && !child.contains('/')).then_some((id, child))
+            }));
         } else {
             return r.error(libc::ENOTDIR);
         }
@@ -259,7 +301,7 @@ impl Filesystem for Home {
         _: Option<u32>,
         r: ReplyAttr,
     ) {
-        if mode.is_some() || uid.is_some() || gid.is_some() {
+        if self.prefix(ino).is_some() || mode.is_some() || uid.is_some() || gid.is_some() {
             return r.error(libc::EPERM);
         }
         let mut files = self.files.clone();
@@ -287,10 +329,7 @@ impl Filesystem for Home {
         _: i32,
         r: ReplyCreate,
     ) {
-        if parent != DOCS {
-            return r.error(libc::EPERM);
-        }
-        let Ok(n) = name(n) else {
+        let Ok(n) = self.path(parent, n) else {
             return r.error(libc::EINVAL);
         };
         let mut files = self.files.clone();
@@ -304,13 +343,51 @@ impl Filesystem for Home {
             Err(e) => r.error(e),
         }
     }
+    fn mkdir(&mut self, _: &Request<'_>, parent: u64, n: &OsStr, _: u32, _: u32, r: ReplyEntry) {
+        let Ok(path) = self.path(parent, n) else {
+            return r.error(libc::EINVAL);
+        };
+        let mut files = self.files.clone();
+        let id = self.next;
+        files.insert(id, (format!("{path}/"), vec![]));
+        match self.commit(files) {
+            Ok(()) => {
+                self.next += 1;
+                r.entry(&TTL, &self.attr(id).unwrap(), 0)
+            }
+            Err(e) => r.error(e),
+        }
+    }
+    fn rmdir(&mut self, _: &Request<'_>, parent: u64, n: &OsStr, r: ReplyEmpty) {
+        let Some(id) = self.find(parent, n) else {
+            return r.error(libc::ENOENT);
+        };
+        if id <= SETTINGS {
+            return r.error(libc::EPERM);
+        }
+        let Some(prefix) = self.prefix(id) else {
+            return r.error(libc::ENOTDIR);
+        };
+        let mut files = self.files.clone();
+        files.remove(&id);
+        if files.range(4..).any(|(_, (p, _))| p.starts_with(prefix)) {
+            return r.error(libc::ENOTEMPTY);
+        }
+        match self.commit(files) {
+            Ok(()) => r.ok(),
+            Err(e) => r.error(e),
+        }
+    }
     fn unlink(&mut self, _: &Request<'_>, parent: u64, n: &OsStr, r: ReplyEmpty) {
-        if parent != DOCS {
+        if self.prefix(parent).is_none() {
             return r.error(libc::EPERM);
         }
         let Some(ino) = self.find(parent, n) else {
             return r.error(libc::ENOENT);
         };
+        if self.prefix(ino).is_some() {
+            return r.error(libc::EISDIR);
+        }
         let mut files = self.files.clone();
         files.remove(&ino);
         match self.commit(files) {
@@ -328,21 +405,45 @@ impl Filesystem for Home {
         flags: u32,
         r: ReplyEmpty,
     ) {
-        if parent != DOCS || newparent != DOCS || flags != 0 {
+        if self.prefix(parent).is_none() || flags != 0 {
             return r.error(libc::EINVAL);
         }
         let Some(id) = self.find(parent, n) else {
             return r.error(libc::ENOENT);
         };
-        let Ok(target) = name(new) else {
+        let Ok(mut target) = self.path(newparent, new) else {
             return r.error(libc::EINVAL);
         };
         let mut files = self.files.clone();
-        if let Some(old) = self.find(parent, new) {
+        let dir = self.prefix(id);
+        if dir.is_some() {
+            target.push('/');
+        }
+        if let Some(old) = self.find(newparent, new) {
             if old == id {
                 return r.ok();
             }
             files.remove(&old);
+            if self.prefix(old).is_some() != dir.is_some() {
+                return r.error(if dir.is_some() {
+                    libc::ENOTDIR
+                } else {
+                    libc::EISDIR
+                });
+            }
+            if dir.is_some() && files.range(4..).any(|(_, (p, _))| p.starts_with(&target)) {
+                return r.error(libc::ENOTEMPTY);
+            }
+        }
+        if let Some(prefix) = dir {
+            if target.starts_with(prefix) {
+                return r.error(libc::EINVAL);
+            }
+            for (path, _) in files.values_mut() {
+                if let Some(rest) = path.strip_prefix(prefix) {
+                    *path = format!("{target}{rest}");
+                }
+            }
         }
         files.get_mut(&id).unwrap().0 = target;
         match self.commit(files) {
@@ -359,16 +460,27 @@ impl Filesystem for Home {
     }
 }
 
+fn load(files: &mut Files, prefix: &str) -> std::io::Result<()> {
+    for entry in fs::read_dir(format!("/documents/{prefix}"))? {
+        let entry = entry?;
+        let n = name(&entry.file_name()).map_err(std::io::Error::from_raw_os_error)?;
+        let id = files.len() as u64 + 3;
+        if entry.file_type()?.is_dir() {
+            let path = format!("{prefix}{n}/");
+            files.insert(id, (path.clone(), vec![]));
+            load(files, &path)?;
+        } else {
+            files.insert(id, (format!("{prefix}{n}"), fs::read(entry.path())?));
+        }
+    }
+    Ok(())
+}
+
 fn main() -> std::io::Result<()> {
     let mut files = BTreeMap::new();
     files.insert(SETTINGS, ("ozma-state".into(), fs::read("/settings")?));
-    let mut next = 4;
-    for entry in fs::read_dir("/documents")? {
-        let entry = entry?;
-        let n = name(&entry.file_name()).map_err(std::io::Error::from_raw_os_error)?;
-        files.insert(next, (n, fs::read(entry.path())?));
-        next += 1;
-    }
+    load(&mut files, "")?;
+    let next = files.len() as u64 + 3;
     validate(&files).map_err(std::io::Error::from_raw_os_error)?;
     let channel = OpenOptions::new()
         .read(true)

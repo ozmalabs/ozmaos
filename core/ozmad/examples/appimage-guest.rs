@@ -55,11 +55,17 @@ fn valid_snapshot(snapshot: &[u8]) -> bool {
             return false;
         };
         total += data.len();
-        if !(1..=64).contains(&name.len())
-            || !name.as_bytes()[0].is_ascii_alphanumeric()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        let path = name.strip_suffix('/').unwrap_or(name);
+        if name.len() > 120
+            || (name.ends_with('/') && !data.is_empty())
+            || path.split('/').count() > 8
+            || path.split('/').any(|part| {
+                !(1..=64).contains(&part.len())
+                    || !part.as_bytes()[0].is_ascii_alphanumeric()
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
             || !names.insert(name)
             || names.len() > 32
             || total > 131072
@@ -71,7 +77,11 @@ fn valid_snapshot(snapshot: &[u8]) -> bool {
             return false;
         }
     }
-    true
+    names.iter().all(|name| {
+        let path = name.strip_suffix('/').unwrap_or(name);
+        !(name.ends_with('/') && names.contains(path))
+            && path.rfind('/').is_none_or(|i| names.contains(&path[..=i]))
+    })
 }
 
 fn documents(serial: &[u8]) -> Option<Vec<u8>> {
@@ -325,7 +335,12 @@ mod tests {
     fn document_snapshot_limits() {
         assert!(valid_snapshot(b""));
         assert!(valid_snapshot(b"a.txt:00ff\nb:\n"));
+        assert!(valid_snapshot(b"a/:\na/b/:\na/b/c:00ff\na/empty/:\n"));
         for bad in [
+            "a/:00\n",
+            "a:ff\na/:\n",
+            "a/:\na/../x:ff\n",
+            "a/:\na//:ff\n",
             "../x:00\n",
             "a/b:00\n",
             ".env:00\n",
