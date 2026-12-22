@@ -1,3 +1,4 @@
+import json
 import runpy
 import tempfile
 import unittest
@@ -6,9 +7,28 @@ from pathlib import Path
 from ozma_sdk.ozmapack_compat import capture
 
 review = runpy.run_path(str(Path(__file__).with_name('review-compat-pack.py')))['review']
+import_approved = runpy.run_path(str(Path(__file__).with_name('import-flatpak.py')))['import_approved']
 
 
 class CompatibilityReview(unittest.TestCase):
+    def test_approval_rejects_missing_ambiguous_and_changed_keyring(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source = work / 'repo'
+            source.mkdir()
+            approval = work / 'approval'
+            keyring = work / 'keyring'
+            keyring.write_bytes(b'wrong')
+            dest = work / 'dest'
+            pins = dict(ref='app/org.example.Editor/x86_64/stable', commit='0' * 64,
+                        keyring_sha256='1' * 64)
+            for data, error in [('{}', 'exact source'), ('{"ref":"a","ref":"b"}', 'duplicate'),
+                                (json.dumps(pins), 'keyring changed')]:
+                approval.write_text(data)
+                with self.assertRaisesRegex(ValueError, error):
+                    import_approved(source, dest, approval, keyring)
+                self.assertFalse(dest.exists())
+
     def test_inventory_never_launches(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'snap'

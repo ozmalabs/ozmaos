@@ -17,6 +17,25 @@ Every report has `launch=false` and empty grants. Missing flags never imply
 safety. There is no archive extraction, installation, author authentication,
 dependency resolver or application launcher here.
 
+## Host-approved offline Flatpak inventory
+
+For a local Flatpak archive repository, provide a trusted host approval file
+with exactly three string fields: `ref` (full application ref), `commit`
+(pinned OSTree SHA-256) and `keyring_sha256` (digest of the enrolled public
+key file). Protect the approval independently from the repository. The host
+is responsible for its currency and revocation. Never accept approval from
+the removable media supplying the application.
+
+```sh
+PYTHONPATH=../ozma-sdk/python python3 scripts/import-flatpak.py REPO NEW.pack approval.json enrolled.gpg
+```
+
+Use the SDK's offline worker restrictions and `ostree` dependency. The report
+binds the checked repository ref and commit to the resulting pack generation
+for operator review. It grants no launch rights. A later generic inventory
+review cannot reconstruct source verification from the pack alone. The runtime
+and extension closure is still unresolved.
+
 ## Provider design and research
 
 Keep [ozmad](ozmad.md) as the only host supervisor. Start execution research
