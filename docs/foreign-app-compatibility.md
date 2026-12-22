@@ -845,6 +845,43 @@ force termination. Cooperative recovery needs a valid receipt and an empty group
 and `stop_requested_at` Unix timestamps. A timestamp does not prove that the
 application received the request or that the request caused the exit.
 
+### Report and wait for application readiness
+
+In a guest launched with `--cgroup-root`, call `/bin/ozma-ready` after
+initialization. It waits up to three seconds for the host to acknowledge
+the catalog update. Call it before `/bin/ozma-wait-stop`; both helpers use
+ttyS3 and must run serially. Existing applications can still wait for stop
+without reporting readiness.
+
+```sh
+# In AppRun, after setup:
+/bin/ozma-ready || exit 46
+/bin/ozma-wait-stop || exit 47
+```
+
+On the host, select the execution ID from `executions`:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" wait-ready "$ID" "$INSTALL_REVISION" "$EXECUTION_ID" --timeout 5
+```
+
+The command succeeds only for `ready`. It uses a monotonic timeout of 0–60
+seconds (default 10, zero for a single check). A timeout leaves the guest
+alone. An expired or replaced execution ID is rejected. Run the command
+again with the new ID after a restart.
+
+`executions` reports `starting` until the application signals readiness,
+`ready` after that signal, and `stopping` once a stop is requested, even
+if readiness arrives later. Unsupervised or legacy holds without a readiness
+channel report `running` until shutdown is requested. A held reservation can
+still await recovery. Readiness is a one-time application claim; it does not
+guarantee ongoing health or responsiveness. The existing watchdog still applies.
+
+`started_at` is the reservation time and `ready_at` is the first accepted
+signal, both in Unix seconds. Repeated reports preserve the first timestamp.
+Recovered constrained runs retain both fields in `telemetry-history`.
+Unavailable timestamps, including pre-migration history, are null.
+
 ### Escalate an overdue stop
 
 ```sh

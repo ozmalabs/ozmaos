@@ -33,6 +33,7 @@ set -eu
 marker="$HOME/Documents/restart-marker"
 if test -e "$marker"; then
     test "$(/bin/busybox cat "$marker")" = retry
+    /bin/ozma-ready
     exit 0
 fi
 printf retry > "$marker"
@@ -62,6 +63,8 @@ exit 42
             self.assertEqual(len(execution_ids), 2)
             self.assertEqual(len(set(execution_ids)), 2)
             self.assertEqual([entry['exit_code'] for entry in history], [0, 42])
+            self.assertIsNone(history[1]['ready_at'])
+            self.assertGreaterEqual(history[0]['ready_at'], history[0]['started_at'])
             self.assertEqual(catalog_api['recover'](root), 'idle')
 
     @unittest.skipUnless(os.getenv('OZMA_TEST_CGROUP_ROOT'),
@@ -77,6 +80,7 @@ set -eu
 printf committed > "$HOME/Documents/note"
 /bin/ozma-save
 printf unsaved > "$HOME/Documents/note"
+/bin/ozma-ready
 exec /bin/busybox sleep 6
 ''')
             script.chmod(0o755)
@@ -125,6 +129,9 @@ exec /bin/busybox sleep 6
                             break
                         time.sleep(.05)
                     self.assertIsNotNone(execution_id, 'guest did not publish its checkpoint')
+                    result = spawn(['python3', Path(__file__).with_name('appimage_catalog.py'), root, 'wait-ready',
+                                    key, '1', execution_id, '--timeout', '4'], check=True, stdout=subprocess.PIPE)
+                    self.assertEqual(json.loads(result.stdout)['status'], 'ready')
                     with self.assertRaisesRegex(RuntimeError, 'deadline'):
                         catalog_api['force_stop'](root, key, 1, execution_id)
                     catalog_api['request_stop'](root, key, 1, execution_id, grace_seconds=1)
@@ -184,6 +191,7 @@ ram=$($bb awk '/^MemTotal:/ {print $2}' /proc/meminfo)
 if test "$cpu" = 2; then
     test "$ram" -gt 600000
     if test -x /bin/ozma-wait-stop; then
+        /bin/ozma-ready
         /bin/ozma-wait-stop || exit 46
         printf stopped >> "$HOME/ozma-state"
     fi

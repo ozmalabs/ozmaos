@@ -18,6 +18,33 @@ serve_saves = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py'
 
 
 class SaveProtocol(unittest.TestCase):
+    def test_readiness_then_stop_and_legacy_stop(self):
+        channel = serve_saves.__globals__['stop_channel']
+        for reports in (0, 2):
+            notifications = []
+            with tempfile.TemporaryDirectory(dir='/tmp') as tmp, channel(
+                    tmp, lambda: True, lambda: notifications.append(True)), socket.socket(socket.AF_UNIX) as guest:
+                guest.settimeout(2)
+                guest.connect(str(Path(tmp) / 'stop.sock'))
+                with guest.makefile('rb') as stream:
+                    for _ in range(reports):
+                        guest.sendall(b'app-ready\n')
+                        self.assertEqual(stream.readline(), b'accepted\n')
+                    guest.sendall(b'ready\n')
+                    self.assertEqual(stream.readline(), b'stop\n')
+                self.assertEqual(len(notifications), int(bool(reports)))
+
+    def test_readiness_rejected_without_ack(self):
+        channel = serve_saves.__globals__['stop_channel']
+        def stale():
+            raise RuntimeError('stale execution')
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp, channel(
+                tmp, lambda: False, stale), socket.socket(socket.AF_UNIX) as guest:
+            guest.settimeout(2)
+            guest.connect(str(Path(tmp) / 'stop.sock'))
+            guest.sendall(b'app-ready\n')
+            self.assertEqual(guest.recv(32), b'')
+
     def test_staging_refuses_disk_fallback(self):
         parent = serve_saves.__globals__['staging_parent']
         with patch.dict(os.environ, OZMA_GUEST_TMPFS='1'), patch.object(Path, 'read_text', return_value=''):
@@ -535,7 +562,7 @@ class Catalog(unittest.TestCase):
         row = first[0]
         self.assertEqual(set(row), {
             'id', 'revision', 'slot', 'execution_id', 'constrained', 'supervised', 'stats',
-            'stop_requested', 'deadline', 'overdue',
+            'stop_requested', 'deadline', 'overdue', 'started_at', 'ready_at', 'phase',
         })
         self.assertEqual((row['id'], row['revision'], row['slot']), (self.key, 1, 1))
         self.assertRegex(row['execution_id'], r'^[0-9a-f]{32}$')
@@ -546,6 +573,9 @@ class Catalog(unittest.TestCase):
         self.assertIs(row['stop_requested'], False)
         self.assertIsNone(row['deadline'])
         self.assertIs(row['overdue'], False)
+        self.assertIsInstance(row['started_at'], (int, float))
+        self.assertIsNone(row['ready_at'])
+        self.assertEqual(row['phase'], 'running')
         with self.assertRaisesRegex(RuntimeError, 'constrain|cgroup'):
             request_stop(self.root, self.key, 1, row['execution_id'])
 
@@ -599,6 +629,54 @@ class Catalog(unittest.TestCase):
         with patch('runpy.run_path', return_value={'run': reserve_runner}), patch.dict(
                 api['groups'], create=lambda *args: (self.work, self.work.stat().st_ino), verify=lambda *args: None):
             launch(self.root, self.key, 1, None, None, cgroup_root=self.work)
+
+    def test_execution_ready_notification_is_idempotent_and_lifecycle_bound(self):
+        now = [100]
+        held = {}
+
+        def reserve_runner(*args, installation, reserve, ready_notify, **kwargs):
+            with patch('time.time', return_value=100):
+                lease, release = reserve()
+            held[installation] = (lease, release, ready_notify)
+            row, = api['executions'](self.root)
+            self.assertEqual(row['phase'], 'starting')
+            self.assertEqual(row['started_at'], 100)
+            self.assertIsNone(row['ready_at'])
+            args = self.root, self.key, 1, row['execution_id']
+            self.assertEqual(api['wait_ready'](*args, timeout=0)['status'], 'timeout')
+            with self.assertRaisesRegex(ValueError, 'stale'):
+                api['wait_ready'](*args[:3], '0' * 32, timeout=0)
+            with patch('time.time', side_effect=lambda: now[0]):
+                ready_notify()
+                row, = api['executions'](self.root)
+                self.assertEqual((row['phase'], row['ready_at']), ('ready', 100))
+                now[0] = 101
+                ready_notify()
+                row, = api['executions'](self.root)
+                self.assertEqual((row['phase'], row['ready_at']), ('ready', 100))
+                self.assertEqual(api['wait_ready'](*args, timeout=0)['status'], 'ready')
+                api['request_stop'](self.root, self.key, 1, row['execution_id'])
+                self.assertEqual(api['executions'](self.root)[0]['phase'], 'stopping')
+                self.assertEqual(api['wait_ready'](*args, timeout=0)['status'], 'stopping')
+
+        with patch('runpy.run_path', return_value={'run': reserve_runner}), patch.dict(
+                api['groups'], create=lambda *args: (self.work, self.work.stat().st_ino), verify=lambda *args: None):
+            launch(self.root, self.key, 1, None, None, cgroup_root=self.work)
+
+        lease, release, ready_notify = held[self.key]
+        token = lease[2]
+        receipt = self.root / (token + '.stopped')
+        receipt.write_text(f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n')
+        receipt.chmod(0o600)
+        events = self.work / 'cgroup.events'
+        events.write_text('populated 0\n')
+        with patch.dict(api['groups'], verify=lambda *args: None), patch.dict(
+                api['recover'].__globals__, collect_groups=lambda root: None):
+            release()
+        sample, = api['telemetry_history'](self.root, self.key, 1)
+        self.assertEqual((sample['started_at'], sample['ready_at']), (100, 100))
+        with self.assertRaisesRegex(RuntimeError, 'released|execution|reservation'):
+            ready_notify()
 
     def test_installation_resources_defaults_validation_and_stale_epoch(self):
         resources = api['resources']

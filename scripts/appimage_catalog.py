@@ -292,6 +292,10 @@ def catalog(root, *, admission=False):
             db.execute('UPDATE execution_control SET deadline=requested+3 WHERE requested IS NOT NULL')
         if 'termination' not in {r['name'] for r in db.execute('PRAGMA table_info(guest_history)')}:
             db.execute('ALTER TABLE guest_history ADD COLUMN termination TEXT')
+        for table in ('execution_control', 'guest_history'):
+            if 'started_at' not in {r['name'] for r in db.execute(f'PRAGMA table_info({table})')}:
+                db.execute(f'ALTER TABLE {table} ADD COLUMN started_at REAL')
+                db.execute(f'ALTER TABLE {table} ADD COLUMN ready_at REAL')
         # Existing holds predate the guest stop listener. Expose them without enabling requests.
         db.execute('''INSERT INTO execution_control(token,execution_id)
                       SELECT token,lower(hex(randomblob(16))) FROM running
@@ -1243,11 +1247,11 @@ def record_sample(db, key, revision, leaf, termination='receipt'):
         except OSError:
             controls[name] = None
     db.execute('INSERT OR REPLACE INTO guest_stats VALUES (?,?,?)', (key, revision, stats))
-    control = db.execute('''SELECT execution_id,requested FROM running JOIN execution_control USING(token)
+    control = db.execute('''SELECT execution_id,requested,started_at,ready_at FROM running JOIN execution_control USING(token)
                             WHERE id=? AND revision=?''', (key, revision)).fetchone()
-    db.execute('''INSERT INTO guest_history(id,revision,recovered,stats,controls,execution_id,stop_requested_at,termination)
-                  VALUES (?,?,?,?,?,?,?,?)''',
-               (key, revision, int(time.time()), stats, json.dumps(controls), *(control or (None, None)), termination))
+    db.execute('''INSERT INTO guest_history(id,revision,recovered,stats,controls,execution_id,stop_requested_at,
+                                           started_at,ready_at,termination) VALUES (?,?,?,?,?,?,?,?,?,?)''',
+               (key, revision, int(time.time()), stats, json.dumps(controls), *(control or (None,) * 4), termination))
     db.execute('''DELETE FROM guest_history WHERE id=? AND seq IN
                   (SELECT seq FROM guest_history WHERE id=? ORDER BY seq DESC LIMIT -1 OFFSET 32)''', (key, key))
 
@@ -1257,16 +1261,72 @@ def telemetry_history(root, key, revision):
         selected(db, key, revision)
         return [dict(seq=row['seq'], revision=row['revision'], recovered=row['recovered'],
                      execution_id=row['execution_id'], stop_requested_at=row['stop_requested_at'],
+                     started_at=row['started_at'], ready_at=row['ready_at'],
                      termination=row['termination'],
                      exit_code=row['exit_code'],
                      stats=json.loads(row['stats']), controls=json.loads(row['controls']))
                 for row in db.execute('SELECT * FROM guest_history WHERE id=? ORDER BY seq DESC', (key,))]
 
 
+def execution_phase(row):
+    if row['requested'] is not None:
+        return 'stopping'
+    if row['ready_at'] is not None:
+        return 'ready'
+    return 'starting' if row['supervised'] and row['started_at'] is not None else 'running'
+
+
+def notify_ready(root, key, revision, token):
+    with catalog(root) as db:
+        changed = db.execute('''UPDATE execution_control SET ready_at=coalesce(ready_at,?)
+                                WHERE token=? AND supervised=1 AND started_at IS NOT NULL
+                                AND token IN (SELECT token FROM running WHERE id=? AND revision=?)''',
+                             (time.time(), token, key, revision))
+        if not changed.rowcount:
+            raise RuntimeError('stale execution readiness notification')
+
+
+def wait_ready(root, key, revision, execution_id, timeout=10):
+    if type(timeout) is not int or not 0 <= timeout <= 60:
+        raise ValueError('timeout must be 0 to 60 seconds')
+    deadline = time.monotonic() + timeout
+    # Read fresh snapshots without retaining a lock while the guest publishes readiness.
+    st = root.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise PermissionError('requires private locally owned catalog')
+    db = sqlite3.connect((root / 'catalog.sqlite').resolve().as_uri() + '?mode=ro', uri=True,
+                         timeout=0, factory=CatalogConnection)
+    db.row_factory = sqlite3.Row
+    try:
+        while True:
+            try:
+                db.execute('BEGIN')
+                unlock(db, root)
+                row = db.execute('''SELECT requested,supervised,started_at,ready_at FROM running
+                                    JOIN execution_control USING(token) WHERE id=? AND revision=? AND execution_id=?''',
+                                 (key, revision, execution_id)).fetchone()
+                if not row:
+                    raise ValueError('stale execution')
+                phase = execution_phase(row)
+                if phase != 'starting':
+                    return dict(execution_id=execution_id, status=phase, ready_at=row['ready_at'])
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+            finally:
+                db.rollback()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return dict(execution_id=execution_id, status='timeout', ready_at=None)
+            time.sleep(min(0.1, remaining))
+    finally:
+        db.close()
+
+
 def executions(root):
     with catalog(root) as db:
         result = []
-        for row in db.execute('''SELECT slot,id,revision,execution_id,requested,deadline,supervised,leaf,inode
+        for row in db.execute('''SELECT slot,id,revision,execution_id,requested,deadline,supervised,leaf,inode,started_at,ready_at
                                  FROM running JOIN execution_control USING(token)
                                  LEFT JOIN guest_groups USING(token) ORDER BY slot'''):
             stats = None
@@ -1281,6 +1341,7 @@ def executions(root):
             result.append(dict(id=row['id'], revision=row['revision'], slot=row['slot'],
                                execution_id=row['execution_id'], constrained=bool(row['leaf']),
                                supervised=bool(row['supervised']), stats=stats,
+                               started_at=row['started_at'], ready_at=row['ready_at'], phase=execution_phase(row),
                                deadline=row['deadline'], overdue=row['deadline'] is not None and time.time() >= row['deadline'],
                                stop_requested=row['requested'] is not None))
         return result
@@ -1826,8 +1887,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
                 db.execute('INSERT INTO ledger.claims VALUES (?,?,?,?,?)',
                            (db.pool_id, token, key, profile['memory_mib'], profile['vcpus']))
             db.execute('INSERT INTO running VALUES (?,?,?,?)', (slot, key, revision, token))
-            db.execute('INSERT INTO execution_control(token,execution_id,supervised) VALUES (?,?,?)',
-                       (token, execution_id, cgroup_root is not None))
+            db.execute('INSERT INTO execution_control(token,execution_id,supervised,started_at) VALUES (?,?,?,?)',
+                       (token, execution_id, cgroup_root is not None, time.time()))
             db.execute('INSERT OR IGNORE INTO restart_profiles(id,epoch,attempts,backoff_seconds) VALUES (?,0,0,1)', (key,))
             db.execute('UPDATE restart_profiles SET last_execution=? WHERE id=?', (execution_id, key))
             if cgroup_root is not None:
@@ -1864,7 +1925,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
         runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
                kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
                checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
-               **({'guest_group': guest_group, 'stop_requested': lambda: stop_pending(root, token)}
+               **({'guest_group': guest_group, 'stop_requested': lambda: stop_pending(root, token),
+                   'ready_notify': lambda: notify_ready(root, key, revision, token)}
                   if cgroup_root is not None else {}),
                **({'memory_mib': profile['memory_mib'], 'vcpus': profile['vcpus']} if profile['epoch'] else {}),
                **({'live_mount': True, 'metadata': metadata, 'backup_source': backup['source'],
@@ -1887,6 +1949,11 @@ if __name__ == '__main__':
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('budget')
     commands.add_parser('executions')
+    wait = commands.add_parser('wait-ready')
+    wait.add_argument('key')
+    wait.add_argument('revision', type=int)
+    wait.add_argument('execution_id')
+    wait.add_argument('--timeout', type=int, default=10)
     stop = commands.add_parser('request-stop')
     stop.add_argument('key')
     stop.add_argument('revision', type=int)
@@ -2010,7 +2077,11 @@ if __name__ == '__main__':
                  'grant': grant, 'shares': shares, 'revoke': revoke, 'share-log': share_log,
                  'retained': retained, 'collect-removed': collect_removed, 'uninstall': uninstall,
                  'purge': purge, 'reinstall': reinstall}
-    if action == 'force-stop':
+    if action == 'wait-ready':
+        result = wait_ready(**args)
+        print(json.dumps(result))
+        raise SystemExit(0 if result['status'] == 'ready' else 1)
+    elif action == 'force-stop':
         args.pop('confirm_data_loss')
         print(json.dumps(force_stop(**args)))
     elif action in ('pool', 'set-pool'):
