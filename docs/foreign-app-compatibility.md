@@ -720,7 +720,8 @@ catalog to that pool identity.** Keep the pool database; there is no detach
 command. Missing or different pools block subsequent reservations and stop
 recovery. Preserve both databases together and avoid copying active catalogs.
 SQLite updates the claim and local hold in one attached transaction using
-DELETE journals and FULL synchronization. Missing receipts retain both.
+DELETE journals and FULL synchronization. Missing receipts retain both
+unless the verified force-stop recovery procedure below applies.
 Only participating catalogs coordinate. Direct launches and other users are
 outside this cooperative limit. No cgroup settings are changed.
 
@@ -804,7 +805,7 @@ keeps the last 32 recovered constrained samples per installation, newest first,
 including the installation revision, recovery time and observed controls.
 These are plaintext metadata removed on data deletion. Older catalogs retain
 their previous `last` sample but history starts with the next recovery.
-An exact stop receipt and `populated 0` are both required before release.
+Normal release requires an exact stop receipt and `populated 0`.
 Cleanup checks the saved leaf identity and retries after a removal failure.
 An OOM kill or failed manager start without a stop receipt leaves the hold
 for investigation. An empty leaf alone cannot prove a confirmed stop.
@@ -839,10 +840,43 @@ exit 0
 The helper signals readiness over ttyS3 and blocks until the broker sends
 the request. Early requests remain queued. The existing eight-second AppRun
 watchdog still applies. The helper does not signal arbitrary processes or
-force termination. Recovery still needs a valid receipt and an empty group.
+force termination. Cooperative recovery needs a valid receipt and an empty group.
 `telemetry-history` links recovered constrained runs to their execution IDs
 and `stop_requested_at` Unix timestamps. A timestamp does not prove that the
 application received the request or that the request caused the exit.
+
+### Escalate an overdue stop
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" request-stop "$ID" "$INSTALL_REVISION" "$EXECUTION_ID" --grace-seconds 3
+python3 scripts/appimage_catalog.py "$CATALOG" executions
+```
+
+Choose 1–60 seconds (default 3). The first request sets a Unix wall-clock
+`deadline`; retries preserve it. Clock adjustments can change when `overdue`
+becomes true. The guest watchdog is independent. No automatic escalation
+occurs. After the deadline, check the execution ID and explicitly authorize
+loss of unsaved changes if the guest still needs to be stopped:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" force-stop "$ID" "$INSTALL_REVISION" "$EXECUTION_ID" --confirm-data-loss
+python3 scripts/appimage_catalog.py "$CATALOG" recover
+```
+
+Use the original pool environment for pooled guests. Force-stop requires a
+supervised execution and Linux `cgroup.kill`. The catalog verifies the exact
+populated leaf and pins its kill file before recording authorization. The
+kernel terminates the bridge and QEMU together. The launcher may report a
+subprocess failure. Unpublished changes and exit backups can be lost.
+
+Recovery keeps the reservation until the same group reports `populated 0`.
+If no receipt exists, only a recorded force intent permits this exception.
+Recovery completes pending saves and releases local and pooled claims. Retry
+`recover` if still held. History marks `forced` for a recorded kernel write,
+`force-intent` when authorization survived without a confirmed write, and
+`receipt` for ordinary receipt recovery. These describe the evidence available
+at recovery; they cannot prove the exact cause of process exit. Older samples
+have a null termination field. Unrequested receiptless OOMs remain held.
 
 ### Slot recovery
 
@@ -864,8 +898,8 @@ python3 scripts/appimage_catalog.py "$CATALOG" recover
 Recovery checks each observed token in its own transaction. `held` means at
 least one receipt was missing, even if peers were released. Otherwise `released`
 means at least one receipt was consumed and `idle` means none required action.
-Invalid receipts raise an error after peers are checked. A missing, partial or mismatched
-receipt cannot free the slot. Preserve the catalog for operator investigation
+Invalid receipts raise an error after peers are checked. Partial or mismatched
+receipts cannot free the slot. Preserve the catalog for operator investigation
 if the manager stopped before publishing evidence. No elapsed-time or PID
 heuristic is used. This trusts the local catalog owner and a private local
 filesystem; the receipt is not signed. The cooperative limit does not

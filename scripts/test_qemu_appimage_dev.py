@@ -20,6 +20,112 @@ catalog_api = runpy.run_path(str(Path(__file__).with_name('appimage_catalog.py')
 @unittest.skipUnless(all(os.getenv(k) for k in ('APPIMAGE_TEST_RUNTIME', 'OZMA_KERNEL', 'OZMA_BUSYBOX')),
                      'requires trusted x86-64 kernel, static BusyBox and AppImage runtime')
 class Guest(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('OZMA_TEST_CGROUP_ROOT'),
+                         'requires delegated cgroup-v2 root for real QEMU integration')
+    def test_forced_stop_unresponsive_guest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            tree = work / 'AppDir'
+            tree.mkdir()
+            script = tree / 'AppRun'
+            script.write_text('''#!/bin/sh
+set -eu
+printf committed > "$HOME/Documents/note"
+/bin/ozma-save
+printf unsaved > "$HOME/Documents/note"
+exec /bin/busybox sleep 6
+''')
+            script.chmod(0o755)
+            subprocess.run(['mksquashfs', tree, work / 'fs', '-quiet', '-no-progress',
+                            '-processors', '1'], check=True)
+            image = work / 'app'
+            image.write_bytes(Path(os.environ['APPIMAGE_TEST_RUNTIME']).read_bytes()
+                              + (work / 'fs').read_bytes())
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            pack = work / 'pack'
+            generation = import_appimage(image, pack, sha256=digest, architecture='x86_64')['generation']
+            root = work / 'catalog'
+            installed = catalog_api['select'](root, source=pack, generation=generation, digest=digest)
+            key = installed['id']
+            inputs = (os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'])
+            catalog_api['set_isolation'](root, key, 1, 0, 'interactive', 0)
+            spawn = subprocess.run
+            forced = threading.Event()
+            pool_root = work / 'admission'
+            pool_root.mkdir(mode=0o700)
+            environment = patch.dict(os.environ, OZMA_ADMISSION_ROOT=str(pool_root))
+            environment.start()
+            self.addCleanup(environment.stop)
+            catalog_api['set_pool'](0, 512, 1)
+
+            def control_guest(args, **kwargs):
+                bridge = args[5:] if len(args) > 5 and args[1] == '-I' else args
+                if not (Path(bridge[0]).name == 'appimage-guest' and bridge[1] not in
+                        ('documents', 'sealed-documents')):
+                    return spawn(args, **kwargs)
+                proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=kwargs.get('text', False), env=kwargs.get('env'))
+                try:
+                    import time
+                    deadline = time.monotonic() + 45
+                    execution_id = None
+                    while time.monotonic() < deadline:
+                        rows = catalog_api['executions'](root)
+                        target = next((r for r in rows if r['id'] == key), None)
+                        with catalog_api['catalog'](root) as db:
+                            saved = catalog_api['document_state'](db, key)['current']
+                        if saved and target and target['stats'] and target['stats']['pids_current'] >= 2:
+                            execution_id = target['execution_id']
+                            break
+                        if proc.poll() is not None:
+                            break
+                        time.sleep(.05)
+                    self.assertIsNotNone(execution_id, 'guest did not publish its checkpoint')
+                    with self.assertRaisesRegex(RuntimeError, 'deadline'):
+                        catalog_api['force_stop'](root, key, 1, execution_id)
+                    catalog_api['request_stop'](root, key, 1, execution_id, grace_seconds=1)
+                    with self.assertRaisesRegex(RuntimeError, 'deadline'):
+                        catalog_api['force_stop'](root, key, 1, execution_id)
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        rows = catalog_api['executions'](root)
+                        target = next((r for r in rows if r['execution_id'] == execution_id), None)
+                        if target and target.get('overdue'):
+                            break
+                        time.sleep(.05)
+                    else:
+                        self.fail('stop request did not become overdue')
+                    with self.assertRaisesRegex(ValueError, 'stale'):
+                        catalog_api['force_stop'](root, key, 1, '0' * 32)
+                    spawn(['python3', Path(__file__).with_name('appimage_catalog.py'), root, 'force-stop',
+                           key, '1', execution_id, '--confirm-data-loss'], check=True, stdout=subprocess.PIPE)
+                    forced.set()
+                    stdout, stderr = proc.communicate(timeout=15)
+                    result = subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+                    if kwargs.get('check') and result.returncode:
+                        raise subprocess.CalledProcessError(result.returncode, args, stdout, stderr)
+                    return result
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+
+            with patch('subprocess.run', side_effect=control_guest):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    catalog_api['launch'](root, key, 1, *inputs,
+                                          cgroup_root=os.environ['OZMA_TEST_CGROUP_ROOT'])
+            self.assertTrue(forced.is_set())
+            self.assertEqual(catalog_api['pool']()['used'], 1)
+            self.assertEqual(catalog_api['recover'](root), 'released')
+            self.assertEqual(catalog_api['pool']()['used'], 0)
+            self.assertEqual(catalog_api['recover'](root), 'idle')
+            self.assertEqual(catalog_api['read_documents'](root, key, 1), {'note': b'committed'})
+            history = catalog_api['telemetry_history'](root, key, 1)
+            self.assertTrue(history)
+            self.assertEqual(history[0]['termination'], 'forced')
+            self.assertEqual(catalog_api['budget'](root)['used'], 0)
+            self.assertEqual(catalog_api['executions'](root), [])
+
     def test_simultaneous_guest_launches_reserve_budget(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

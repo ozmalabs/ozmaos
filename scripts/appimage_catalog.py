@@ -279,6 +279,13 @@ def catalog(root, *, admission=False):
         db.execute('''CREATE TABLE IF NOT EXISTS execution_control(
                       token TEXT PRIMARY KEY, execution_id TEXT UNIQUE NOT NULL,
                       supervised INTEGER NOT NULL DEFAULT 0, requested INTEGER)''')
+        if 'deadline' not in {r['name'] for r in db.execute('PRAGMA table_info(execution_control)')}:
+            db.execute('ALTER TABLE execution_control ADD COLUMN deadline REAL')
+            db.execute('ALTER TABLE execution_control ADD COLUMN force_intent INTEGER')
+            db.execute('ALTER TABLE execution_control ADD COLUMN forced INTEGER')
+            db.execute('UPDATE execution_control SET deadline=requested+3 WHERE requested IS NOT NULL')
+        if 'termination' not in {r['name'] for r in db.execute('PRAGMA table_info(guest_history)')}:
+            db.execute('ALTER TABLE guest_history ADD COLUMN termination TEXT')
         # Existing holds predate the guest stop listener. Expose them without enabling requests.
         db.execute('''INSERT INTO execution_control(token,execution_id)
                       SELECT token,lower(hex(randomblob(16))) FROM running
@@ -1221,7 +1228,7 @@ def set_budget(root, epoch, slots, headroom_mib=None):
         return budget_state(db)
 
 
-def record_sample(db, key, revision, leaf):
+def record_sample(db, key, revision, leaf, termination='receipt'):
     stats = json.dumps(read_stats(leaf))
     controls = {}
     for name in ('cpu.max', 'cpu.weight', 'memory.high', 'memory.max', 'memory.swap.max', 'pids.max'):
@@ -1232,9 +1239,9 @@ def record_sample(db, key, revision, leaf):
     db.execute('INSERT OR REPLACE INTO guest_stats VALUES (?,?,?)', (key, revision, stats))
     control = db.execute('''SELECT execution_id,requested FROM running JOIN execution_control USING(token)
                             WHERE id=? AND revision=?''', (key, revision)).fetchone()
-    db.execute('''INSERT INTO guest_history(id,revision,recovered,stats,controls,execution_id,stop_requested_at)
-                  VALUES (?,?,?,?,?,?,?)''',
-               (key, revision, int(time.time()), stats, json.dumps(controls), *(control or (None, None))))
+    db.execute('''INSERT INTO guest_history(id,revision,recovered,stats,controls,execution_id,stop_requested_at,termination)
+                  VALUES (?,?,?,?,?,?,?,?)''',
+               (key, revision, int(time.time()), stats, json.dumps(controls), *(control or (None, None)), termination))
     db.execute('''DELETE FROM guest_history WHERE id=? AND seq IN
                   (SELECT seq FROM guest_history WHERE id=? ORDER BY seq DESC LIMIT -1 OFFSET 32)''', (key, key))
 
@@ -1244,6 +1251,7 @@ def telemetry_history(root, key, revision):
         selected(db, key, revision)
         return [dict(seq=row['seq'], revision=row['revision'], recovered=row['recovered'],
                      execution_id=row['execution_id'], stop_requested_at=row['stop_requested_at'],
+                     termination=row['termination'],
                      stats=json.loads(row['stats']), controls=json.loads(row['controls']))
                 for row in db.execute('SELECT * FROM guest_history WHERE id=? ORDER BY seq DESC', (key,))]
 
@@ -1251,7 +1259,7 @@ def telemetry_history(root, key, revision):
 def executions(root):
     with catalog(root) as db:
         result = []
-        for row in db.execute('''SELECT slot,id,revision,execution_id,requested,supervised,leaf,inode
+        for row in db.execute('''SELECT slot,id,revision,execution_id,requested,deadline,supervised,leaf,inode
                                  FROM running JOIN execution_control USING(token)
                                  LEFT JOIN guest_groups USING(token) ORDER BY slot'''):
             stats = None
@@ -1266,11 +1274,14 @@ def executions(root):
             result.append(dict(id=row['id'], revision=row['revision'], slot=row['slot'],
                                execution_id=row['execution_id'], constrained=bool(row['leaf']),
                                supervised=bool(row['supervised']), stats=stats,
+                               deadline=row['deadline'], overdue=row['deadline'] is not None and time.time() >= row['deadline'],
                                stop_requested=row['requested'] is not None))
         return result
 
 
-def request_stop(root, key, revision, execution_id):
+def request_stop(root, key, revision, execution_id, grace_seconds=3):
+    if type(grace_seconds) is not int or not 1 <= grace_seconds <= 60:
+        raise ValueError('grace period must be 1 to 60 seconds')
     with catalog(root) as db:
         row = db.execute('''SELECT supervised,leaf,inode FROM running JOIN execution_control USING(token)
                             LEFT JOIN guest_groups USING(token) WHERE id=? AND revision=? AND execution_id=?''',
@@ -1280,9 +1291,45 @@ def request_stop(root, key, revision, execution_id):
         if not row['supervised'] or not row['leaf']:
             raise RuntimeError('requires supervised cgroup execution')
         groups['verify'](Path(row['leaf']), row['inode'])
-        db.execute('UPDATE execution_control SET requested=coalesce(requested,?) WHERE execution_id=?',
-                   (int(time.time()), execution_id))
-        return dict(execution_id=execution_id, stop_requested=True)
+        now = time.time()
+        db.execute('''UPDATE execution_control SET requested=?,deadline=?
+                      WHERE execution_id=? AND requested IS NULL''', (int(now), now + grace_seconds, execution_id))
+        deadline = db.execute('SELECT deadline FROM execution_control WHERE execution_id=?', (execution_id,)).fetchone()[0]
+        return dict(execution_id=execution_id, stop_requested=True, deadline=deadline)
+
+
+def force_stop(root, key, revision, execution_id):
+    target = None
+    try:
+        with catalog(root, admission=True) as db:
+            row = db.execute('''SELECT token,deadline,supervised,forced,leaf,inode FROM running
+                                JOIN execution_control USING(token) LEFT JOIN guest_groups USING(token)
+                                WHERE id=? AND revision=? AND execution_id=?''', (key, revision, execution_id)).fetchone()
+            if not row:
+                raise ValueError('stale execution')
+            if not row['supervised'] or not row['leaf']:
+                raise RuntimeError('requires supervised cgroup execution')
+            if row['deadline'] is None or time.time() < row['deadline']:
+                raise RuntimeError('stop deadline has not elapsed')
+            if row['forced'] is not None:
+                return dict(execution_id=execution_id, forced=True)
+            token = row['token']
+            if (root / (token + '.stopped')).exists():
+                raise RuntimeError('stop receipt already present; recover instead')
+            target = groups['kill_target'](Path(row['leaf']), row['inode'], token)
+            # Persist authorization and evidence that the manager entered the group before
+            # the irreversible write. Recovery can distinguish a lost reply from startup.
+            db.execute('UPDATE execution_control SET force_intent=? WHERE token=?', (int(time.time()), token))
+        with catalog(root, admission=True) as db:
+            if not db.execute('SELECT 1 FROM running WHERE token=?', (token,)).fetchone():
+                raise ValueError('stale execution')
+            if os.write(target, b'1') != 1:
+                raise RuntimeError('incomplete cgroup kill')
+            db.execute('UPDATE execution_control SET forced=? WHERE token=?', (int(time.time()), token))
+        return dict(execution_id=execution_id, forced=True)
+    finally:
+        if target is not None:
+            os.close(target)
 
 
 def stop_pending(root, token):
@@ -1368,43 +1415,66 @@ def recover_one(root, expected_token):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
-            return 'held'
-        with os.fdopen(fd, 'rb') as stream:
-            st = os.fstat(fd)
-            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077
-                    or stream.read(len(expected)) != expected):
-                raise RuntimeError('invalid stop receipt')
-            group = db.execute('SELECT leaf,inode FROM guest_groups WHERE token=?', (token,)).fetchone()
-            if group:
-                leaf = Path(group['leaf'])
-                groups['verify'](leaf, group['inode'])
-                if 'populated 0' not in (leaf / 'cgroup.events').read_text().splitlines():
-                    return 'held'
-                record_sample(db, key, revision, leaf)
+            group = db.execute('''SELECT leaf,inode,forced FROM guest_groups JOIN execution_control USING(token)
+                                  WHERE token=? AND supervised=1 AND force_intent IS NOT NULL''', (token,)).fetchone()
+            if not group:
+                return 'held'
+            leaf = Path(group['leaf'])
+            groups['verify'](leaf, group['inode'])
+            if 'populated 0' not in (leaf / 'cgroup.events').read_text().splitlines():
+                return 'held'
+            if path.exists():
+                return 'held'  # The manager published a receipt during the empty check. Retry normally.
+            record_sample(db, key, revision, leaf, 'forced' if group['forced'] is not None else 'force-intent')
             finish_save(db, root, key, token)
-            extra = stream.readline(8203)
-            if extra:
-                if not re.fullmatch(rb'settings:(?:[a-f0-9]{2}){0,4096}\n', extra):
-                    raise RuntimeError('invalid stop receipt')
-                value = bytes.fromhex(extra[9:-1].decode('ascii'))
-                trailing = stream.read(136 * 1024)
-                if trailing:
-                    header, newline, snapshot = trailing.partition(b'\n')
-                    if (not newline or len(trailing) >= 136 * 1024
-                            or header != f'documents:{len(snapshot)}'.encode()):
-                        raise RuntimeError('invalid stop receipt')
-                    publish_documents(db, root, key, token, snapshot)
-                write_settings(db, key, value)
-        if db.pool_id and not db.execute('DELETE FROM ledger.claims WHERE catalog=? AND token=? AND installation=?',
-                                         (db.pool_id, token, key)).rowcount:
-            raise RuntimeError('missing admission claim')
-        db.execute('DELETE FROM running WHERE slot=? AND token=?', (held['slot'], token))
-        db.execute('DELETE FROM execution_control WHERE token=?', (token,))
-    # Delete only after durable catalog commit; stale tokens cannot release later runs.
+            fd = None
+        if fd is not None:
+            with os.fdopen(fd, 'rb') as stream:
+                if recover_receipt(db, root, key, revision, token, stream, expected) == 'held':
+                    return 'held'
+            group = db.execute('SELECT 1 FROM guest_groups WHERE token=?', (token,)).fetchone()
+        release_hold(db, held)
     path.unlink(missing_ok=True)
     if group:
         collect_groups(root)
     return 'released'
+
+
+def recover_receipt(db, root, key, revision, token, stream, expected):
+    st = os.fstat(stream.fileno())
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077
+            or stream.read(len(expected)) != expected):
+        raise RuntimeError('invalid stop receipt')
+    group = db.execute('SELECT leaf,inode FROM guest_groups WHERE token=?', (token,)).fetchone()
+    if group:
+        leaf = Path(group['leaf'])
+        groups['verify'](leaf, group['inode'])
+        if 'populated 0' not in (leaf / 'cgroup.events').read_text().splitlines():
+            return 'held'
+        record_sample(db, key, revision, leaf)
+    finish_save(db, root, key, token)
+    extra = stream.readline(8203)
+    if extra:
+        if not re.fullmatch(rb'settings:(?:[a-f0-9]{2}){0,4096}\n', extra):
+            raise RuntimeError('invalid stop receipt')
+        value = bytes.fromhex(extra[9:-1].decode('ascii'))
+        trailing = stream.read(136 * 1024)
+        if trailing:
+            header, newline, snapshot = trailing.partition(b'\n')
+            if (not newline or len(trailing) >= 136 * 1024
+                    or header != f'documents:{len(snapshot)}'.encode()):
+                raise RuntimeError('invalid stop receipt')
+            publish_documents(db, root, key, token, snapshot)
+        write_settings(db, key, value)
+
+
+def release_hold(db, held):
+    key, token = held['id'], held['token']
+    if db.pool_id and not db.execute('DELETE FROM ledger.claims WHERE catalog=? AND token=? AND installation=?',
+                                     (db.pool_id, token, key)).rowcount:
+        raise RuntimeError('missing admission claim')
+    db.execute('DELETE FROM running WHERE slot=? AND token=?', (held['slot'], token))
+    db.execute('DELETE FROM execution_control WHERE token=?', (token,))
 
 
 def private_settings(db, key):
@@ -1736,6 +1806,12 @@ if __name__ == '__main__':
     stop.add_argument('key')
     stop.add_argument('revision', type=int)
     stop.add_argument('execution_id')
+    stop.add_argument('--grace-seconds', type=int, default=3)
+    force = commands.add_parser('force-stop')
+    force.add_argument('key')
+    force.add_argument('revision', type=int)
+    force.add_argument('execution_id')
+    force.add_argument('--confirm-data-loss', action='store_true', required=True)
     stats = commands.add_parser('telemetry')
     stats.add_argument('key')
     stats.add_argument('revision', type=int)
@@ -1844,7 +1920,10 @@ if __name__ == '__main__':
                  'grant': grant, 'shares': shares, 'revoke': revoke, 'share-log': share_log,
                  'retained': retained, 'collect-removed': collect_removed, 'uninstall': uninstall,
                  'purge': purge, 'reinstall': reinstall}
-    if action in ('pool', 'set-pool'):
+    if action == 'force-stop':
+        args.pop('confirm_data_loss')
+        print(json.dumps(force_stop(**args)))
+    elif action in ('pool', 'set-pool'):
         args.pop('root')
         print(json.dumps(pool() if action == 'pool' else set_pool(**args)))
     elif action == 'set-pressure':

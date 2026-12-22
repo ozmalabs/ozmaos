@@ -44,6 +44,23 @@ def verify(leaf, inode):
         raise RuntimeError('guest cgroup identity changed')
 
 
+def kill_target(leaf, inode, token):
+    """Pin only this run's populated leaf; never target a parent or an empty startup slot."""
+    verify(leaf, inode)
+    if leaf.name != 'ozma-' + token or leaf.parent == Path('/sys/fs/cgroup'):
+        raise RuntimeError('invalid termination target')
+    directory = os.open(leaf, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        if os.fstat(directory).st_ino != inode:
+            raise RuntimeError('guest cgroup identity changed')
+        with os.fdopen(os.open('cgroup.events', os.O_RDONLY, dir_fd=directory)) as events:
+            if 'populated 1' not in events.read().splitlines():
+                raise RuntimeError('guest group is not populated')
+        return os.open('cgroup.kill', os.O_WRONLY | os.O_NOFOLLOW, dir_fd=directory)
+    finally:
+        os.close(directory)
+
+
 if __name__ == '__main__':
     # Run as a separate process: preexec_fn would deadlock with broker threads.
     leaf, inode, *command = sys.argv[1:]

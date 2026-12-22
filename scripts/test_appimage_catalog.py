@@ -534,7 +534,8 @@ class Catalog(unittest.TestCase):
         self.assertEqual(len(first), 1)
         row = first[0]
         self.assertEqual(set(row), {
-            'id', 'revision', 'slot', 'execution_id', 'constrained', 'supervised', 'stats', 'stop_requested',
+            'id', 'revision', 'slot', 'execution_id', 'constrained', 'supervised', 'stats',
+            'stop_requested', 'deadline', 'overdue',
         })
         self.assertEqual((row['id'], row['revision'], row['slot']), (self.key, 1, 1))
         self.assertRegex(row['execution_id'], r'^[0-9a-f]{32}$')
@@ -543,6 +544,8 @@ class Catalog(unittest.TestCase):
         self.assertIs(row['constrained'], False)
         self.assertIsNone(row['stats'])
         self.assertIs(row['stop_requested'], False)
+        self.assertIsNone(row['deadline'])
+        self.assertIs(row['overdue'], False)
         with self.assertRaisesRegex(RuntimeError, 'constrain|cgroup'):
             request_stop(self.root, self.key, 1, row['execution_id'])
 
@@ -563,12 +566,30 @@ class Catalog(unittest.TestCase):
             request_stop(self.root, self.key, 1, row['execution_id'])
 
     def test_constrained_execution_accepts_stop_request(self):
+        now = [100]
         def reserve_runner(*args, reserve, stop_requested, **kwargs):
             reserve()
             self.assertFalse(stop_requested())
             row, = api['executions'](self.root)
             self.assertTrue(row['constrained'] and row['supervised'])
             self.assertIsInstance(row['stats'], dict)
+            with patch('time.time', side_effect=lambda: now[0]):
+                result = api['request_stop'](self.root, self.key, 1, row['execution_id'])
+                self.assertEqual(result['deadline'], 103)
+                now[0] = 110
+                repeated = api['request_stop'](self.root, self.key, 1, row['execution_id'])
+                self.assertEqual(repeated['deadline'], 103)
+                current, = api['executions'](self.root)
+                self.assertEqual(current['deadline'], 103)
+                self.assertIs(current['overdue'], True)
+                self.assertIs(current['stop_requested'], True)
+            for invalid in (0, 61, True, 1.5, '3'):
+                with self.subTest(grace_seconds=invalid), self.assertRaises(ValueError):
+                    api['request_stop'](self.root, self.key, 1, row['execution_id'], invalid)
+            with self.assertRaisesRegex(ValueError, 'stale|execution'):
+                api['request_stop'](self.root, self.key, 1, 'f' * 32)
+            result = api['request_stop'](self.root, self.key, 1, row['execution_id'])
+            self.assertEqual(result['deadline'], 103)
             for _ in range(2):
                 result = api['request_stop'](self.root, self.key, 1, row['execution_id'])
                 self.assertTrue(result['stop_requested'])
@@ -874,6 +895,29 @@ class Catalog(unittest.TestCase):
             self.assertEqual(api['budget'](self.root)['used'], 0)
             launch(self.root, self.key, 1, None, None)
             self.assertEqual(api['budget'](self.root)['used'], 1)
+
+    def test_interrupted_force_intent_requires_empty_verified_group(self):
+        token = 'b' * 32
+        leaf = self.work / ('ozma-' + token)
+        leaf.mkdir()
+        events = leaf / 'cgroup.events'
+        events.write_text('populated 1\n')
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, token))
+            db.execute('INSERT INTO guest_groups VALUES (?,?,?)', (token, str(leaf), leaf.stat().st_ino))
+            db.execute('''INSERT INTO execution_control(token,execution_id,supervised,requested,deadline,force_intent)
+                          VALUES (?,?,1,100,101,102)''', (token, 'a' * 32))
+        with self.assertRaisesRegex(RuntimeError, 'identity changed'):
+            api['recover'](self.root)
+        with patch.dict(api['groups'], verify=lambda *args: None):
+            self.assertEqual(api['recover'](self.root), 'held')
+            events.write_text('populated 0\n')
+            with patch.dict(api['recover'].__globals__, collect_groups=lambda root: None):
+                self.assertEqual(api['recover'](self.root), 'released')
+            events.unlink()
+            self.assertEqual(api['recover'](self.root), 'idle')
+        sample, = api['telemetry_history'](self.root, self.key, 1)
+        self.assertEqual(sample['termination'], 'force-intent')
 
     def test_group_recovery_waits_for_empty_leaf(self):
         token = 'a' * 32
