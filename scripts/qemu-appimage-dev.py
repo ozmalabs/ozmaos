@@ -5,11 +5,102 @@ import os
 import re
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
+from contextlib import contextmanager
 
 from ozma_sdk import Package
 from ozma_sdk.ozmapack_appimage import stage_guest_image
+
+
+SAVE = '''#!/bin/sh
+set -eu -o pipefail
+bb=/bin/busybox
+cd /tmp/home
+test -d Documents && test ! -L Documents || exit 1
+count=0
+total=0
+exec 3<>/dev/ttyS1
+echo save >&3
+for file in Documents/* Documents/.[!.]* Documents/..?*; do
+    test -e "$file" || test -L "$file" || continue
+    test -f "$file" && test ! -L "$file" || exit 1
+    name=${file#Documents/}
+    case "$name" in [!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*) exit 1;; esac
+    count=$((count+1))
+    test "$count" -le 8 && test "${#name}" -le 64 || exit 1
+    hex=$($bb head -c 16385 "$file" | $bb od -An -v -tx1 | $bb tr -d "[:space:]")
+    total=$((total+${#hex}))
+    test "$total" -le 32768 || exit 1
+    echo "$name:$hex" >&3
+done
+echo . >&3
+read -r -t 4 result <&3
+test "$result" = committed
+'''
+
+
+def serve_saves(conn, checkpoint):
+    with conn.makefile('rb') as stream:
+        for _ in range(8):
+            start = stream.readline(6)
+            if not start:
+                return
+            if start != b'save\n':
+                raise ValueError('invalid save request')
+            rows = {}
+            size = 0
+            while True:
+                line = stream.readline(32835)
+                if line == b'.\n':
+                    break
+                match = re.fullmatch(rb'([A-Za-z0-9][A-Za-z0-9._-]{0,63}):([0-9a-f]*)\n', line)
+                if not match:
+                    raise ValueError('invalid document')
+                name, data = match.groups()
+                size += len(data)
+                if name in rows or len(rows) >= 8 or len(data) % 2 or size > 32768:
+                    raise ValueError('invalid document set')
+                rows[name] = line
+            checkpoint(b''.join(rows[k] for k in sorted(rows)))
+            conn.sendall(b'committed\n')
+
+
+@contextmanager
+def save_channel(tmp, checkpoint):
+    if checkpoint is None:
+        yield
+        return
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(Path(tmp) / 'documents.sock'))
+        listener.listen(1)
+        listener.settimeout(0.2)
+        done = threading.Event()
+
+        def broker():
+            while not done.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    conn.settimeout(65)
+                    try:
+                        serve_saves(conn, checkpoint)
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                        # Closing the channel denies the request without an acknowledgement.
+                        pass
+                return
+
+        worker = threading.Thread(target=broker, name='appimage-documents')
+        worker.start()
+        try:
+            yield
+        finally:
+            done.set()
+            worker.join()
 
 
 INIT = '''#!/bin/sh
@@ -18,6 +109,11 @@ bb=/bin/busybox
 $bb mount -t proc proc /proc
 $bb mount -t devtmpfs devtmpfs /dev
 $bb chmod 600 /dev/ttyS0 /dev/console
+if test -x /bin/ozma-save; then
+    $bb stty -F /dev/ttyS1 raw -echo 115200
+    $bb chmod 600 /dev/ttyS1
+    $bb chown 65534:65534 /dev/ttyS1
+fi
 $bb mount -t tmpfs -o size=192m,nosuid,nodev,mode=1777 tmpfs /tmp
 $bb mkdir /tmp/home
 $bb chown 65534:65534 /tmp/home
@@ -70,7 +166,7 @@ $bb poweroff -f
 '''
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None):
     if os.geteuid() == 0:
         raise PermissionError('run QEMU as an unprivileged user')
     with tempfile.TemporaryDirectory() as tmp:
@@ -87,6 +183,9 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         (root / 'etc/passwd').write_text('root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/tmp/home:/bin/sh\n')
         (root / 'etc/group').write_text('root:x:0:\nnogroup:x:65534:\n')
         (root / 'init').write_text(INIT)
+        if checkpoint is not None:
+            (root / 'bin/ozma-save').write_text(SAVE)
+            (root / 'bin/ozma-save').chmod(0o755)
         if settings is not None:
             if installation is None or len(settings) > 4096:
                 raise ValueError('invalid installation settings')
@@ -122,7 +221,8 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         if reserve is not None:
             receipt_args, on_stopped = reserve()
             command.extend(receipt_args)
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
+        with save_channel(tmp, checkpoint):
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
         if reserve is not None:
             on_stopped()
         markers = [line for line in result.stdout.splitlines() if line.startswith(b'ozma-guest:')]

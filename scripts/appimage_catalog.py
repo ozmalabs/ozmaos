@@ -42,6 +42,8 @@ def catalog(root):
         db.execute('''CREATE TABLE IF NOT EXISTS document_heads (
             id TEXT PRIMARY KEY, latest INTEGER NOT NULL, version INTEGER NOT NULL)''')
         db.execute('INSERT OR IGNORE INTO document_heads SELECT id,revision,revision FROM documents')
+        db.execute('''CREATE TABLE IF NOT EXISTS pending_save (
+            token TEXT PRIMARY KEY, request TEXT NOT NULL, snapshot BLOB NOT NULL)''')
         yield db
         db.commit()
     finally:
@@ -173,6 +175,41 @@ def read_documents(root, key, revision):
     return files
 
 
+def publish_documents(db, root, key, request, snapshot):
+    state = document_state(db, key)
+    prior = state['current']
+    previous = document_store(root, key, prior) if prior else b''
+    if snapshot != previous:
+        new = int(document_store(root, key, state['latest'], request, snapshot))
+        if new != state['latest'] + 1:
+            raise RuntimeError('unexpected document revision')
+        db.execute('INSERT OR REPLACE INTO documents VALUES (?,?)', (key, new))
+        db.execute('INSERT OR REPLACE INTO document_heads VALUES (?,?,?)',
+                   (key, new, state['version'] + 1))
+
+
+def finish_save(db, root, key, token):
+    pending = db.execute('SELECT * FROM pending_save WHERE token=?', (token,)).fetchone()
+    if pending:
+        publish_documents(db, root, key, pending['request'], pending['snapshot'])
+        db.execute('DELETE FROM pending_save WHERE token=?', (token,))
+
+
+def save_live(root, key, revision, token, snapshot):
+    # Persist the exact replay request before crossing the SQLite/OzmaFS boundary.
+    for prepare in (True, False):
+        with catalog(root) as db:
+            if not db.execute('SELECT 1 FROM running WHERE id=? AND revision=? AND token=?',
+                              (key, revision, token)).fetchone():
+                raise RuntimeError('guest ownership changed')
+            selected(db, key, revision)
+            if prepare:
+                db.execute('INSERT INTO pending_save VALUES (?,?,?)',
+                           (token, secrets.token_hex(16), snapshot))
+            else:
+                finish_save(db, root, key, token)
+
+
 def recover(root, expected_token=None):
     """Release exactly one confirmed stop. Missing evidence never frees a slot."""
     with catalog(root) as db:
@@ -196,6 +233,7 @@ def recover(root, expected_token=None):
             if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077
                     or stream.read(len(expected)) != expected):
                 raise RuntimeError('invalid stop receipt')
+            finish_save(db, root, key, token)
             extra = stream.readline(8203)
             if extra:
                 if not re.fullmatch(rb'settings:(?:[a-f0-9]{2}){0,4096}\n', extra):
@@ -207,17 +245,7 @@ def recover(root, expected_token=None):
                     if (not newline or len(trailing) >= 35 * 1024
                             or header != f'documents:{len(snapshot)}'.encode()):
                         raise RuntimeError('invalid stop receipt')
-                    state = document_state(db, key)
-                    prior = state['current']
-                    previous = document_store(root, key, prior) if prior else b''
-                    if snapshot != previous:
-                        # The same token replays a committed put after SQLite rollback.
-                        new = int(document_store(root, key, state['latest'], token, snapshot))
-                        if new != state['latest'] + 1:
-                            raise RuntimeError('unexpected document revision')
-                        db.execute('INSERT OR REPLACE INTO documents VALUES (?,?)', (key, new))
-                        db.execute('INSERT OR REPLACE INTO document_heads VALUES (?,?,?)',
-                                   (key, new, state['version'] + 1))
+                    publish_documents(db, root, key, token, snapshot)
                 db.execute('''INSERT INTO settings VALUES (?,1,?) ON CONFLICT(id)
                               DO UPDATE SET version=version+1,value=excluded.value''', (key, value))
         db.execute('DELETE FROM running WHERE slot=1 AND token=?', (token,))
@@ -261,7 +289,8 @@ def launch(root, key, revision, kernel, busybox):
         if recover(root, token) == 'held':
             raise RuntimeError('missing stop receipt')
     runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
-           kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files)
+           kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
+           checkpoint=lambda data: save_live(root, key, revision, token, data))
 
 
 if __name__ == '__main__':

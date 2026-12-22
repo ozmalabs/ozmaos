@@ -2,6 +2,7 @@ import hashlib
 import os
 from pathlib import Path
 import runpy
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +13,38 @@ from ozma_sdk.ozmapack_appimage import import_appimage
 api = runpy.run_path(str(Path(__file__).with_name('appimage_catalog.py')))
 select = api['select']
 launch = api['launch']
+serve_saves = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))['serve_saves']
+
+
+class SaveProtocol(unittest.TestCase):
+    def test_invalid_or_unscoped_input_never_commits(self):
+        for request in [b'save other\n.\n', b'save\n../other:00\n.\n', b'save\na:0\n.\n',
+                        b'save\na:00\na:01\n.\n', b'save\na:ff\n',
+                        b'save\na:' + b'ff' * 16385 + b'\n.\n']:
+            server, client = socket.socketpair()
+            with server, client:
+                client.sendall(request)
+                client.shutdown(socket.SHUT_WR)
+                with self.assertRaises(ValueError):
+                    serve_saves(server, lambda _: self.fail('unexpected write'))
+
+    def test_ack_after_commit_only(self):
+        server, client = socket.socketpair()
+        with server, client:
+            client.sendall(b'save\nb:00\na:ff\n.\nsave\n.\n')
+            client.shutdown(socket.SHUT_WR)
+            calls = []
+
+            def commit(snapshot):
+                calls.append(snapshot)
+                if not snapshot:
+                    raise RuntimeError('write denied')
+
+            with self.assertRaisesRegex(RuntimeError, 'denied'):
+                serve_saves(server, commit)
+            server.shutdown(socket.SHUT_WR)
+            self.assertEqual(client.recv(100), b'committed\n')
+            self.assertEqual(calls, [b'a:ff\nb:00\n', b''])
 
 
 @unittest.skipUnless(os.getenv('APPIMAGE_TEST_RUNTIME'), 'needs x86-64 AppImage runtime')
@@ -54,6 +87,33 @@ class Catalog(unittest.TestCase):
                           generation=self.first['generation'], digest=self.first['digest'])
         self.assertEqual((restored['id'], restored['revision'], restored['generation']),
                          (self.key, 3, self.first['generation']))
+
+    def test_interrupted_live_save_is_replayed_under_exact_hold(self):
+        token = 'e' * 32
+        other = select(self.root, **self.first)['id']
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, token))
+        for key, revision, nonce in [(other, 1, token), (self.key, 2, token), (self.key, 1, 'f' * 32)]:
+            with self.assertRaisesRegex(RuntimeError, 'ownership changed'):
+                api['save_live'](self.root, key, revision, nonce, b'a:01\n')
+        publish = api['publish_documents']
+
+        def interrupt(*args):
+            publish(*args)
+            raise RuntimeError('interrupted after put')
+
+        with patch.dict(api['save_live'].__globals__, publish_documents=interrupt):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                api['save_live'](self.root, self.key, 1, token, b'a:01\n')
+        self.assertEqual(api['history'](self.root, self.key, 1)['entries'], [])
+        receipt = self.root / (token + '.stopped')
+        receipt.write_text(f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n')
+        receipt.chmod(0o600)
+        self.assertEqual(api['recover'](self.root), 'released')
+        self.assertEqual(api['read_documents'](self.root, self.key, 1), {'a': b'\x01'})
+        self.assertEqual(api['history'](self.root, other, 1)['entries'], [])
+        with self.assertRaisesRegex(RuntimeError, 'ownership changed'):
+            api['save_live'](self.root, self.key, 1, token, b'a:02\n')
 
     def test_unknown_exit_retains_shared_budget(self):
         other = select(self.root, **self.second)['id']
@@ -115,7 +175,7 @@ class Catalog(unittest.TestCase):
         other = select(self.root, **self.second)['id']
         tokens = []
 
-        def stopped(*args, installation, reserve, settings, documents):
+        def stopped(*args, installation, reserve, settings, documents, checkpoint):
             self.assertEqual(settings, b'')
             (root, revision, token), release = reserve()
             tokens.append(token)

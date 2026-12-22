@@ -45,7 +45,9 @@ else
     printf hello > "$HOME/Documents/note.txt"
     printf saved > "$HOME/ozma-state"
 fi
-''' + ('exec /bin/busybox sleep 60\n' if status == 'timeout' else f'exit {status}\n'))
+''' + ('exec /bin/busybox sleep 60\n' if status == 'timeout' else
+       '/bin/ozma-save || exit 43\nprintf unsaved > "$HOME/Documents/note.txt"\nexit 23\n'
+       if status == 23 else 'exit 0\n'))
                 script.chmod(0o755)
                 subprocess.run(['mksquashfs', tree, work / 'fs', '-quiet', '-no-progress',
                                 '-processors', '1'], check=True)
@@ -120,6 +122,10 @@ fi
                     self.assertIsNone(db.execute('SELECT * FROM running').fetchone())
                     self.assertEqual(catalog_api['private_settings'](db, installed['id']),
                                      (1, b'saved') if status == 0 else (0, b''))
+                    if status == 23:
+                        self.assertEqual(catalog_api['document_revision'](db, installed['id']), 1)
+                        self.assertEqual(catalog_api['read_documents'](catalog, installed['id'], 1),
+                                         {'note.txt': b'hello'})
                 if status == 0:
                     # Boot again through a fresh runner and require restored data.
                     catalog_api['launch'](catalog, installed['id'], 1, *inputs)

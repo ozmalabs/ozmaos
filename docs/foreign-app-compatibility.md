@@ -86,8 +86,8 @@ Catalog guests can create, replace and delete up to eight regular files in
 `$HOME/Documents`, with a combined limit of 16 KiB. Names must match
 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. No subdirectories, symlinks or special
 files are accepted. Contents are binary; modes and timestamps are not saved.
-The guest must exit successfully and leave a valid settings file and document
-set. An invalid snapshot preserves both previous values. An empty directory
+Automatic save at exit requires success and a valid settings file and document
+set. An invalid snapshot preserves the last committed values. An empty directory
 selects an empty snapshot. Only use cooperative development applications that
 stop writing before exit; the guest filesystem is not frozen during capture.
 
@@ -104,6 +104,33 @@ from the current view, but plaintext history remains. The store also has
 finite history and receipt limits; exhausting them can block recovery. Preserve
 the catalog and store together for investigation. No host filesystem mapping,
 cross-installation sharing, encryption or automatic pruning is provided.
+
+### Save documents while the application runs
+
+Rebuild the release bridge below before using this catalog. The disposable
+x86-64 catalog guest provides `/bin/ozma-save`. For example, in `AppRun`:
+
+```sh
+printf 'draft' > "$HOME/Documents/note.txt"
+/bin/ozma-save || exit 43
+```
+
+The helper captures the entire directory under the same limits as exit save.
+Pause writers during capture. Call it serially, at most eight times per guest.
+A zero return confirms that the catalog selected the snapshot. Later failure
+or watchdog termination preserves this save. A successful exit can publish
+further edits. The separate settings file is still saved only on successful
+exit. There is no transparent write-through mount or live read refresh.
+
+The host listens on a private per-run Unix socket connected to a second guest
+serial port. The guest supplies file names and bytes only. The host checks
+the installation, revision and hold token, persists a pending request, then
+writes OzmaFS and commits the selection before acknowledging. Malformed input
+closes the channel. A missing acknowledgement is an uncertain outcome: check
+history after stop. On confirmed stop, recovery replays any pending save
+before applying final edits. A missing stop receipt still retains the slot.
+The channel and storage trust the host account. Direct fixture invocations
+without the catalog do not receive this channel.
 
 ### Inspect and restore documents
 

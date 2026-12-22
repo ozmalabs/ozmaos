@@ -188,7 +188,7 @@ impl QemuGuestManager {
                 "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
             ]);
         }
-        let mut child = command
+        command
             .arg("-no-user-config")
             .arg("-nodefaults")
             .arg("-machine")
@@ -205,7 +205,12 @@ impl QemuGuestManager {
             .arg("none")
             .arg("-no-reboot")
             .arg("-serial")
-            .arg(format!("file:{}", serial_path.display()))
+            .arg(format!("file:{}", serial_path.display()));
+        let save_socket = paths.state_root.join("documents.sock");
+        if disposable && save_socket.try_exists()? {
+            command.arg("-serial").arg(format!("unix:{}", save_socket.display()));
+        }
+        let mut child = command
             .arg("-qmp")
             .arg(qmp_arg)
             .arg("-kernel")
