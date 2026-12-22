@@ -1,4 +1,4 @@
-# Snap and Flatpak on OzmaOS
+# Snap, Flatpak and AppImage on OzmaOS
 
 ## Available: offline inventory
 
@@ -16,6 +16,24 @@ The tool recomputes inventory and flags selected declarations for review.
 Every report has `launch=false` and empty grants. Missing flags never imply
 safety. There is no archive extraction, installation, author authentication,
 dependency resolver or application launcher here.
+
+## Host-pinned AppImage inventory
+
+Provide a trusted digest and target architecture independently of the input.
+Use the same isolated worker as the SDK with `unsquashfs` on PATH.
+
+```sh
+export PYTHONPATH=../ozma-sdk/python
+python3 scripts/import-appimage.py Viewer.AppImage viewer.pack --sha256 "$APPROVED_DIGEST" --architecture x86_64
+python3 scripts/review-compat-pack.py appimage viewer.pack "$GENERATION"
+```
+
+Use the generation printed by the first command. The original Type 2 image
+is preserved. The review reports embedded runtime, missing sandbox contract,
+unverified publisher and any unresolved `AppRun` link. `launch=false` and
+empty grants apply to every image. Disable automatic desktop registration
+and embedded updaters. Future execution requires a separately qualified
+sandbox or managed guest and explicit host grants. Type 1 is unsupported.
 
 ## Host-approved offline Flatpak inventory
 

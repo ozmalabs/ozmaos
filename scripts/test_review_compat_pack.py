@@ -1,4 +1,8 @@
+import hashlib
 import json
+import os
+import shutil
+import subprocess
 import runpy
 import tempfile
 import unittest
@@ -8,9 +12,33 @@ from ozma_sdk.ozmapack_compat import capture
 
 review = runpy.run_path(str(Path(__file__).with_name('review-compat-pack.py')))['review']
 import_approved = runpy.run_path(str(Path(__file__).with_name('import-flatpak.py')))['import_approved']
+import_image = runpy.run_path(str(Path(__file__).with_name('import-appimage.py')))['import_approved']
 
 
 class CompatibilityReview(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('APPIMAGE_TEST_RUNTIME') and shutil.which('mksquashfs')
+                         and shutil.which('unsquashfs'), 'requires x86_64 runtime and squashfs-tools')
+    def test_appimage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            tree = work / 'AppDir'
+            tree.mkdir()
+            (tree / 'AppRun').symlink_to('/bin/false')
+            subprocess.run(['mksquashfs', tree, work / 'fs', '-processors', '1',
+                            '-no-progress', '-quiet'], check=True)
+            image = work / 'demo.AppImage'
+            image.write_bytes(Path(os.environ['APPIMAGE_TEST_RUNTIME']).read_bytes()
+                              + (work / 'fs').read_bytes())
+            dest = work / 'demo.pack'
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            result = import_image(image, dest, digest, 'x86_64')
+            inventory = review(dest, result['generation'], 'appimage')
+            self.assertEqual(inventory['source'], 'sha256:' + digest)
+            self.assertIn('unresolved-apprun-link', inventory['review'])
+            self.assertIn('no-sandbox-contract', inventory['review'])
+            self.assertFalse(inventory['launch'])
+            self.assertEqual(inventory['grants'], [])
+
     def test_approval_rejects_missing_ambiguous_and_changed_keyring(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

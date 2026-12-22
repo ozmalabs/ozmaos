@@ -15,7 +15,11 @@ def review(path, generation, ecosystem):
         )
     declarations = inventory['declarations']
     reasons = ['unverified-publisher', 'runtime-unavailable']
-    if ecosystem == 'snap':
+    if ecosystem == 'appimage':
+        reasons.extend(['no-sandbox-contract', 'embedded-runtime'])
+        if declarations['app_run'] == 'symlink':
+            reasons.append('unresolved-apprun-link')
+    elif ecosystem == 'snap':
         if declarations.get('confinement') != 'strict':
             reasons.append('strict-confinement-not-explicit')
         if any('daemon' in app for app in declarations['apps'].values()):
@@ -37,7 +41,7 @@ def review(path, generation, ecosystem):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('ecosystem', choices=('snap', 'flatpak'))
+    parser.add_argument('ecosystem', choices=('snap', 'flatpak', 'appimage'))
     parser.add_argument('path')
     parser.add_argument('generation')
     print(json.dumps(review(**vars(parser.parse_args())), sort_keys=True))
