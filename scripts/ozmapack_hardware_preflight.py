@@ -4,6 +4,23 @@ import argparse
 import json
 from pathlib import Path
 import stat
+import re
+
+
+def audio_inventory(pcm=Path('/proc/asound/pcm')):
+    """Inventory kernel PCM capabilities without opening capture or playback."""
+    try:
+        lines = pcm.read_text().splitlines()
+    except OSError:
+        return {'capture':None,'playback':None,'audio_qualified':False}
+    result = {'capture':[],'playback':[],'audio_qualified':False}
+    for line in lines:
+        match = re.match(r'^(\d+-\d+):',line)
+        if match:
+            for direction in ('capture','playback'):
+                if re.search(r':\s*'+direction+r'\s+[1-9][0-9]*\b',line):
+                    result[direction].append(match[1])
+    return result
 
 
 def inventory(labels, *, sys=Path('/sys'), partitions=Path('/dev/disk/by-partlabel')):
@@ -37,6 +54,10 @@ def inventory(labels, *, sys=Path('/sys'), partitions=Path('/dev/disk/by-partlab
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('labels', nargs=3, metavar='PARTLABEL')
-    report = inventory(parser.parse_args().labels)
+    parser.add_argument('--audio',action='store_true',help='include read-only ALSA PCM inventory')
+    args = parser.parse_args()
+    report = inventory(args.labels)
+    if args.audio:
+        report['audio'] = audio_inventory()
     print(json.dumps(report, sort_keys=True))
     raise SystemExit(0 if report['prerequisites_present'] else 1)

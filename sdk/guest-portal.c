@@ -12,6 +12,7 @@
 #define DEST "org.freedesktop.portal.Desktop"
 #define ROOT "/tmp/home/Documents"
 #define IFACE "org.freedesktop.portal.FileChooser"
+#define SETTINGS "org.freedesktop.portal.Settings"
 #define REQ "org.freedesktop.portal.Request"
 #define PATH "/org/freedesktop/portal/desktop"
 static GDBusConnection *bus;
@@ -23,13 +24,22 @@ typedef struct {
   gboolean cancelled;
 } Request;
 static const char *xml =
-    "<node><interface name='org.freedesktop.portal.FileChooser'><method "
+    "<node><interface name='org.freedesktop.portal.FileChooser'><property "
+    "name='version' type='u' access='read'/><method "
     "name='OpenFile'><arg type='s' direction='in'/><arg type='s' "
     "direction='in'/><arg type='a{sv}' direction='in'/><arg type='o' "
     "direction='out'/></method><method name='SaveFile'><arg type='s' "
     "direction='in'/><arg type='s' direction='in'/><arg type='a{sv}' "
     "direction='in'/><arg type='o' "
     "direction='out'/></method></interface></node>";
+static const char *settings_xml =
+    "<node><interface name='org.freedesktop.portal.Settings'>"
+    "<method name='Read'><arg type='s' direction='in'/><arg type='s' "
+    "direction='in'/>"
+    "<arg type='v' direction='out'/></method>"
+    "<method name='ReadAll'><arg type='as' direction='in'/><arg "
+    "type='a{sa{sv}}' direction='out'/></method>"
+    "</interface></node>";
 static const char *root(void) {
   const char *p = g_getenv("OZMA_GUEST_DOCUMENTS");
   return p && g_path_is_absolute(p) ? p : ROOT;
@@ -37,6 +47,62 @@ static const char *root(void) {
 static const char *reqxml =
     "<node><interface name='org.freedesktop.portal.Request'><method "
     "name='Close'/></interface></node>";
+static void settings_call(GDBusConnection *c, const char *sender,
+                          const char *object, const char *iface,
+                          const char *method, GVariant *params,
+                          GDBusMethodInvocation *inv, gpointer data) {
+  if (!strcmp(method, "Read")) {
+    const char *ns, *key;
+    g_variant_get(params, "(&s&s)", &ns, &key);
+    if (!strcmp(ns, "org.freedesktop.appearance") &&
+        !strcmp(key, "color-scheme"))
+      g_dbus_method_invocation_return_value(
+          inv, g_variant_new("(@v)",
+                             g_variant_new_variant(g_variant_new_uint32(0))));
+    else
+      g_dbus_method_invocation_return_dbus_error(
+          inv, "org.freedesktop.portal.Error.NotFound",
+          "Setting is not available");
+  } else {
+    GVariantBuilder outer, inner;
+    GVariant *namespaces;
+    g_variant_get(params, "(@as)", &namespaces);
+    gboolean all = g_variant_n_children(namespaces) == 0, requested = all;
+    for (gsize i = 0; i < g_variant_n_children(namespaces); i++) {
+      GVariant *v = g_variant_get_child_value(namespaces, i);
+      const char *pattern = g_variant_get_string(v, NULL);
+      requested |= !strcmp(pattern, "org.freedesktop.appearance") ||
+                   !strcmp(pattern, "org.freedesktop.*") ||
+                   !strcmp(pattern, "*");
+      g_variant_unref(v);
+    }
+    g_variant_builder_init(&outer, G_VARIANT_TYPE("a{sa{sv}}"));
+    if (requested) {
+      g_variant_builder_init(&inner, G_VARIANT_TYPE("a{sv}"));
+      g_variant_builder_add(&inner, "{sv}", "color-scheme",
+                            g_variant_new_uint32(0));
+      g_variant_builder_add(&outer, "{s@a{sv}}", "org.freedesktop.appearance",
+                            g_variant_builder_end(&inner));
+    }
+    g_variant_unref(namespaces);
+    g_dbus_method_invocation_return_value(
+        inv, g_variant_new("(@a{sa{sv}})", g_variant_builder_end(&outer)));
+  }
+}
+static GVariant *property_get(GDBusConnection *c, const char *sender,
+                              const char *object, const char *iface,
+                              const char *name, GError **error, gpointer data) {
+  if (!strcmp(name, "version"))
+    return g_variant_new_uint32(4);
+  return NULL;
+}
+static void chooser(GDBusConnection *, const char *, const char *, const char *,
+                    const char *, GVariant *, GDBusMethodInvocation *,
+                    gpointer);
+static const GDBusInterfaceVTable vtable = {.method_call = chooser,
+                                            .get_property = property_get};
+static const GDBusInterfaceVTable settings_vtable = {.method_call =
+                                                         settings_call};
 static gboolean basename_ok(const char *s) {
   return s && *s && strlen(s) <= 128 && strcmp(s, ".") && strcmp(s, "..") &&
          !strchr(s, '/') && !strchr(s, '\\');
@@ -111,6 +177,29 @@ static void chooser(GDBusConnection *c, const char *sender, const char *object,
   const char *parent, *title;
   GVariant *opts;
   g_variant_get(params, "(&s&s@a{sv})", &parent, &title, &opts);
+  gboolean multiple = FALSE, directory = FALSE;
+  g_variant_lookup(opts, "directory", "b", &directory);
+  g_variant_lookup(opts, "multiple", "b", &multiple);
+  if (multiple || directory) {
+    g_variant_unref(opts);
+    g_dbus_method_invocation_return_dbus_error(
+        inv, "org.freedesktop.portal.Error.NotAllowed",
+        "Multi-selection and save targets are unsupported");
+    return;
+  }
+  const char *current_name = NULL;
+  g_variant_lookup(opts, "current_name", "&s", &current_name);
+  if (!strcmp(method, "SaveFile") &&
+      ((current_name &&
+        g_strcmp0(current_name, g_getenv("OZMA_PORTAL_DOCUMENT"))) ||
+       g_variant_lookup(opts, "current_folder", "^&ay", &current_name) ||
+       g_variant_lookup(opts, "current_file", "^&ay", &current_name))) {
+    g_variant_unref(opts);
+    g_dbus_method_invocation_return_dbus_error(
+        inv, "org.freedesktop.portal.Error.NotAllowed",
+        "Save targets are unsupported");
+    return;
+  }
   const char *name = NULL;
   g_variant_lookup(opts, "document_name", "&s", &name);
   if (!name)
@@ -162,7 +251,6 @@ static void chooser(GDBusConnection *c, const char *sender, const char *object,
   }
   g_variant_unref(opts);
 }
-static const GDBusInterfaceVTable vtable = {.method_call = chooser};
 static gboolean stop(gpointer p) {
   g_main_loop_quit(p);
   return G_SOURCE_REMOVE;
@@ -190,6 +278,12 @@ int main(void) {
   guint id = g_dbus_connection_register_object(bus, PATH, n->interfaces[0],
                                                &vtable, NULL, NULL, &e);
   if (!id)
+    return 1;
+  GDBusNodeInfo *sn = g_dbus_node_info_new_for_xml(settings_xml, &e);
+  guint sid = g_dbus_connection_register_object(
+      bus, PATH, sn->interfaces[0], &settings_vtable, NULL, NULL, &e);
+  g_dbus_node_info_unref(sn);
+  if (!sid)
     return 1;
   GVariant *r = g_dbus_connection_call_sync(
       bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",

@@ -11,6 +11,56 @@ gate = runpy.run_path(str(Path(__file__).with_name('appimage_update_gate.py')))
 
 class UpdateGateTests(unittest.TestCase):
     @unittest.skipUnless((Path(__file__).resolve().parents[1]/'target/release/examples/appimage-guest').exists(),'requires Rust bridge')
+    def test_pinned_provider_rejects_replay_unsigned_and_wrong_signer(self):
+        import io, json, socket
+        from concurrent.futures import ThreadPoolExecutor
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        authority = Ed25519PrivateKey.generate()
+        plan = gate['preflight'](self.root,self.plans,current_generation=self.a,target_generation=self.b,
+              approved_generations={self.a,self.b},supported_runtime_profiles=self.policy,runtime_profile='runtime-v1',
+              authority_key=authority.public_key().public_bytes_raw().hex())
+        self.freeze(plan)
+        identity = plan['plan_id']
+        with self.assertRaises(PermissionError):
+            gate['reconcile'](self.root,self.plans,identity,confirmed_core=self.b)
+        with self.assertRaises(PermissionError):
+            gate['reconcile_readback'](self.root,self.plans,identity,io.BytesIO(b'{}'))
+        def generation(letter,index):
+            return dict(generation_id=letter*64,rollback_index=index,artifact_sha256=letter*64,boot_entry_id=letter)
+        a,b,c = [generation(k,i) for i,k in enumerate('abc',1)]
+        def floor(g):
+            return {k:v for k,v in g.items() if k!='boot_entry_id'}
+        def snapshot(rev,active,trial=None):
+            return dict(revision=rev,state=dict(active=active,trial=trial,recovery=c,trial_one_shot=False))
+        payload = json.dumps(dict(appraised=snapshot(2,a,b),old=floor(a),observed=snapshot(3,b),protected=floor(b))).encode()
+        endpoint = str(self.root/'authority.sock')
+        with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as server, ThreadPoolExecutor(1) as executor:
+            server.bind(endpoint)
+            server.listen(1)
+            server.settimeout(5)
+            def serve():
+                for i in range(3):
+                    with server.accept()[0] as peer:
+                        request = peer.recv(128)
+                        self.assertEqual(request[:-32],b'ozma-core-readback-v1\0'+bytes.fromhex(identity))
+                        if i==0:
+                            stale = authority.sign(request+payload)
+                            signature = Ed25519PrivateKey.generate().sign(request+payload)
+                        else:
+                            signature = stale if i==1 else authority.sign(request+payload)
+                        peer.sendall(signature+payload)
+            job = executor.submit(serve)
+            for _ in range(2):
+                with self.assertRaises(PermissionError):
+                    gate['reconcile_provider'](self.root,self.plans,identity,endpoint)
+                with appimage_catalog.catalog(self.root) as db, self.assertRaisesRegex(RuntimeError,'frozen'):
+                    appimage_catalog.trial_epoch(db)
+            result = gate['resume_frozen'](self.root,self.plans,endpoint)
+            self.assertEqual(result['state'],'promoted')
+            self.assertIsNone(gate['resume_frozen'](self.root,self.plans,endpoint))
+            job.result(timeout=5)
+
+    @unittest.skipUnless((Path(__file__).resolve().parents[1]/'target/release/examples/appimage-guest').exists(),'requires Rust bridge')
     def test_platform_readback_requires_floor(self):
         import io, json, subprocess
         plan = self.preflight()

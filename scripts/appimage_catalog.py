@@ -2015,7 +2015,7 @@ def service_step(root, kernel, busybox, cgroup_root, identity, work=None):
     return True
 
 
-def serve(root, kernel, busybox, cgroup_root):
+def serve(root, kernel, busybox, cgroup_root, boot_provider=None):
     if os.geteuid() == 0:
         raise PermissionError('use an unprivileged development account')
     if str(cgroup_root) == 'auto':
@@ -2037,6 +2037,9 @@ def serve(root, kernel, busybox, cgroup_root):
     signal.signal(signal.SIGTERM, lambda *_: done.set())
     with os.fdopen(os.open(root / 'service.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if boot_provider:
+            from appimage_update_gate import resume_frozen
+            resume_frozen(root,*boot_provider)
         reconcile_boot(root, identity)
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix='managed') as workers:
             jobs = {}
@@ -2096,7 +2099,7 @@ def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=F
             policy = current
 
 
-def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, stream_input=False, stream_output=False, revoke_path=None, trusted_virgl=None, portal_document=None):
+def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, stream_input=False, stream_output=False, revoke_path=None, trusted_virgl=None, portal_document=None, isolated_virgl=False, sqlite_migration=None):
     module = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))
     runner = module['run']
     execution_id = supervision[1] if supervision else secrets.token_hex(16)
@@ -2130,6 +2133,11 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
             raise RuntimeError('configured isolation requires --cgroup-root')
         sharing = resolve_shares(db, root, key, revision) if live_mount else None
         document_selection = document_state(db, key)
+        if sqlite_migration is not None:
+            if document_selection['version'] != sqlite_migration[0]:
+                raise ValueError('stale migration document version')
+            if db.execute('SELECT 1 FROM grants WHERE owner=? OR recipient=?',(key,key)).fetchone():
+                raise ValueError('revoke shares before migration')
         quota = quota_policy(db, key)
         backup = backup_policy(db, key)
         if backup['source'] and not live_mount:
@@ -2148,6 +2156,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
         with catalog(root, admission=True) as db:
             if trial_epoch(db) != original_epoch:
                 raise RuntimeError('Core trial during guest staging')
+            if sqlite_migration is not None and db.execute('SELECT 1 FROM grants WHERE owner=? OR recipient=?',(key,key)).fetchone():
+                raise ValueError('sharing changed during migration staging')
             if selected(db, key, revision) != row:
                 raise RuntimeError('installation changed')
             if supervision and restart_state(db, key) != supervision[0]:
@@ -2246,6 +2256,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
                **({'copy_to': copy_to} if copy_to is not None else {}),
                **({'wayland': True} if wayland else {}),
                **({'trusted_virgl': trusted_virgl} if trusted_virgl else {}),
+               **({'isolated_virgl': True} if isolated_virgl else {}),
+               **({'sqlite_migration': sqlite_migration} if sqlite_migration is not None else {}),
                **({'portal_document': portal_document} if portal_document else {}),
                checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
                **({'display_dir': display_dir} if display_dir is not None else {}),
@@ -2276,6 +2288,7 @@ if __name__ == '__main__':
     commands.add_parser('executions')
     commands.add_parser('managed')
     service = commands.add_parser('serve')
+    service.add_argument('--boot-provider',nargs=2,type=Path,metavar=('PLANS','SOCKET'))
     for name in ('kernel', 'busybox', 'cgroup_root'):
         service.add_argument(name, type=Path)
     for action in ('enable-service', 'disable-service'):
@@ -2375,6 +2388,19 @@ if __name__ == '__main__':
             cmd.add_argument('kib', type=int)
     commands.add_parser('collect-packages').add_argument('--apply', action='store_true')
     commands.add_parser('desktop-list')
+    migrate = commands.add_parser('migrate-sqlite',help='run an offline guest column rename on a private document')
+    migrate.add_argument('key')
+    migrate.add_argument('revision',type=int)
+    migrate.add_argument('version',type=int)
+    migrate.add_argument('database')
+    migrate.add_argument('table')
+    migrate.add_argument('before')
+    migrate.add_argument('after')
+    migrate.add_argument('base_version',type=int)
+    migrate.add_argument('direction',choices=('up','down'))
+    migrate.add_argument('kernel')
+    migrate.add_argument('busybox')
+    migrate.add_argument('--approve-dev-guest',action='store_true',required=True)
     rotate = commands.add_parser('rotate-documents')
     rotate.add_argument('key')
     rotate.add_argument('revision', type=int)
@@ -2418,6 +2444,7 @@ if __name__ == '__main__':
                 cmd.add_argument('--portal-document', help='expose an existing private basename through the guest FileChooser')
                 cmd.add_argument('--trusted-virgl', nargs=2, metavar=('RENDER_NODE','MODULE_ROOT'),
                                  help='grant this trusted development guest a virtual GPU')
+                cmd.add_argument('--isolated-virgl',action='store_true',help='require a separate renderer with --trusted-virgl')
                 cmd.add_argument('--microphone', type=Path)
                 cmd.add_argument('--speaker', type=Path)
                 cmd.add_argument('--stream-input', action='store_true', help='grant live PipeWire microphone for up to 60s')
@@ -2481,6 +2508,10 @@ if __name__ == '__main__':
             print(json.dumps([dict(row) for row in db.execute('''SELECT installs.*, running.slot IS NOT NULL AS held,
                 display_metadata.details FROM installs LEFT JOIN running USING(id)
                 LEFT JOIN display_metadata USING(id,generation) ORDER BY installs.id''')]))
+    elif action == 'migrate-sqlite':
+        del args['approve_dev_guest']
+        migration = tuple(args.pop(field) for field in ('version','database','table','before','after','base_version','direction'))
+        launch(**args,sqlite_migration=migration)
     elif action == 'desktop-list':
         with catalog(args['root']) as db:
             print(json.dumps([dict(row) for row in db.execute('SELECT id,revision FROM installs ORDER BY id LIMIT 256')]))

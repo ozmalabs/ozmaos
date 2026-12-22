@@ -1080,7 +1080,8 @@ current pointer press; an outside press dismisses it. Popup gravity, keyboard
 grabs, IMEs, GPU buffers, guest X11 and drag-and-drop remain unsupported.
 The graphical watchdog defaults to 24 seconds. On a catalog `run` or `supervise`
 with `--wayland`, `--session-seconds 900` permits a 15-minute session. Valid
-overrides are 25–3600 seconds per attempt. The Rust admission lease and QEMU
+CLI overrides are 25–3660 seconds per attempt. The graphical manager caps
+ordinary sessions at 3600 seconds. The Rust admission lease and QEMU
 deadline include another 60 seconds for boot and shutdown. Expiry can discard
 unpublished documents. Use checkpoints and cooperative stop where available.
 A 40 ms timer coalesces damage; one background
@@ -1110,9 +1111,11 @@ tests check rendering. The separate `test_mousepad_edit_reopen` and
 `test_thunar_rename` fixtures send key events and request a window close.
 They inspect the published document after each VM exits: Mousepad saves twice
 across two boots, and Thunar renames the file while preserving its bytes.
-Set `OZMA_EXTENDED_TEST=1` to run Weston for 28 seconds with a 45-second policy.
-`OZMA_ENDURANCE_SECONDS=120` extends the same fixture to two minutes. It
-checks continuing frame publication, with a ten-second startup allowance.
+Set `OZMA_EXTENDED_TEST=1` for the Weston endurance fixture. Set
+`OZMA_ENDURANCE_SECONDS` to 28–3600 seconds. The test requires that span
+between first and last frame and fails on gaps of ten seconds or longer.
+It adds ten seconds of guest warmup and requests a watchdog 60 seconds longer
+than the target measurement.
 
 ### Optional OpenGL presentation
 
@@ -1183,8 +1186,10 @@ with separate ready handshakes, bounded PCM frames and acknowledgements.
 Pass `--revoke-path /private/session/revoked` and create that file during a
 session to stop both processes. Use a fresh path under a private directory.
 The broker starts the process on the handshake and limits it to 60 seconds.
-The guest has no PipeWire socket. Tests substitute host processes for both
-devices; the desktop's physical audio path remains unqualified.
+The guest has no PipeWire socket. `test_private_pipewire` uses a private
+daemon with a dummy driver. Set `OZMA_PRIVATE_AUDIO_QEMU=1` for a synthetic
+tone through an AppImage's two virtio ports and real `pw-cat` clients.
+The desktop's physical audio path remains unqualified.
 
 The Tk manager's **Import document** picker copies one locally owned regular
 file into a new top-level private document in an idle installation. The
@@ -1237,12 +1242,25 @@ preapproved existing-file capability (it does not create or overwrite files).
 Both use standard portal Request objects; `Request.Close` cancels a pending
 response. Run `python3 scripts/test_guest_portal.py` to compile the service and
 exercise it under `dbus-run-session`.
+The Settings `Read` and `ReadAll` subset reports `org.freedesktop.appearance`
+`color-scheme` as 0 (no preference). Multi-selection, directories and other
+save targets are denied. The guest never connects to the host session bus.
 
 `--trusted-virgl /dev/dri/renderD129 MODULE_ROOT` requires a trusted AppImage,
 matching `vmlinuz-RELEASE`, virtio display, 1024 MiB profile, Wayland and an
 extended session. The node is host-specific. QEMU hosts virgl in process;
 do not enable this for untrusted applications. The fixture uses GBM with
 readback to a Wayland shared-memory buffer. Default composition remains software.
+
+Add `--isolated-virgl` to require `/usr/lib/qemu/vhost-user-gpu`. The launcher
+starts a separate renderer with a private socket, clears the host environment,
+and reaps it on exit. QEMU uses a shared memfd and `vhost-user-gpu-pci`.
+With a delegated cgroup the renderer joins the same guest leaf before QEMU
+starts. If the isolated path is unavailable the launch fails. The renderer
+runs as the launcher user, can access guest RAM and uses the host GPU driver;
+this is still restricted to trusted fixtures. Direct GL scanout is untested.
+Set `OZMA_ISOLATED_VIRGL=1`, `OZMA_VIRGL_NODE`, `OZMA_VIRGL_MODULES` and
+the matching `OZMA_KERNEL` for `Guest.test_virgl_wayland`.
 
 `scripts/appimage_data_migration.py ROOT ID REVISION DOCUMENT_VERSION PLAN [--reverse]`
 accepts JSON such as `{"from":0,"to":1,"moves":[{"op":"move","from":"a","to":"b"}]}`.
@@ -1253,11 +1271,46 @@ The SQLite-provider bridge offers `catalog-migrate ROOT` for additive catalog
 columns and `catalog-idle ROOT ID REVISION TOKEN` for exact hold checks.
 Python still applies receipts and handles destructive removal.
 
+Build `python3 scripts/build-sqlite-migrate.py --amalgamation PATH/TO/sqlite3.c`
+from trusted SQLite sources. Then run:
+
+```sh
+python3 scripts/appimage_catalog.py ROOT migrate-sqlite ID REVISION DOCUMENT_VERSION \
+  notes.db notes caption title 3 up KERNEL BUSYBOX --approve-dev-guest
+```
+
+This changes `notes.caption` to `notes.title` and `user_version` from 3 to 4.
+For the inverse use `down` with the **same** names and base version and the
+latest document version. Only the migration helper runs in this maintenance
+VM. The host treats the database as bytes. The current profile requires an
+idle installation, no shares or automatic backups, no journal/WAL/SHM sidecars,
+and at most eight flat private files totaling 16 KiB without extended metadata.
+It publishes a normal stop receipt only after successful commit and integrity
+check. No arbitrary SQL or schema scripts are accepted.
+
 `appimage_update_gate.py reconcile-readback --catalog ROOT --plans DIR --plan-id ID`
 reads up to 64 KiB of JSON with `appraised`, `old`, `observed`, `protected`
 (two boot snapshots and corresponding floors). Only feed independently
 authenticated platform readbacks. The adapter checks consistency, not origin.
 A selector change with a pending floor advance leaves the fence in place.
+
+For authenticated recovery, pin an independent Ed25519 verification key using
+`preflight --authority-key HEX` **before** freezing. Such a plan refuses manual
+confirmation and unsigned input. Pass `--boot-provider PLANS SOCKET` to `serve`
+to reconcile the frozen plan before dispatch, or run `reconcile-provider`
+with the same catalog, plans and plan ID and `--endpoint SOCKET`. The local
+Unix `SOCK_SEQPACKET` request is `ozma-core-readback-v1` followed by NUL,
+the 32-byte plan ID and 32 random bytes. The reply is a 64-byte signature
+over request plus JSON, followed by the JSON. The provider must independently
+bind the plan ID to its consumed trial and prior protected floor. Rust
+`finish_trial` performs ordered transitions after trusted appraisal and
+`signed_catalog_readback` signs terminal readbacks only. Hardware authority
+implementations and protected signing-key provisioning remain platform work.
+
+`python3 scripts/ozmapack_hardware_preflight.py --audio OZMA_A OZMA_B OZMA_RECOVERY`
+also reports ALSA PCM endpoints without opening them. `test_private_pipewire`
+uses real `pw-cat` processes and a dummy driver in a private graph to check
+440 Hz audio; this does not qualify speakers or a microphone.
 
 The release `appimage-guest` binary now decides restart delays and exit outcomes.
 To enable native SQLite dispatch claims, build `cargo build --locked --release
@@ -1464,7 +1517,8 @@ For Flatpak `--wayland-display PRIVATE_DIR`, also build the dedicated guard:
 It permits guest-local Unix sockets for Wayland. Signed application and runtime
 scripts started Weston using the development profile's libraries. Explicit
 `--flatpak-extension NAME` projects a pinned direct application extension
-into a new `extensions/` subdirectory. Recursive resolution is unsupported.
+into a new `extensions/` subdirectory. Nested dependencies require explicit
+commit pins at import and explicit names when staging their contents.
 The Mousepad fixture signs separate application, runtime and extension
 commits. It puts GTKSourceView and schemas in the runtime and libmousepad in
 the extension. Other libraries still come from the development profile.
@@ -1476,6 +1530,9 @@ mount a system root. For the core20 snapcraft-runner subset, the guest extracts
 the x86-64 2.31 loader and libc and runs the approved binary via that loader.
 Set `OZMA_HELLO_SNAP` and `OZMA_CORE20_SNAP` to the downloaded `.snap` paths
 with sibling `.assert` files. The tested pair is GNU hello 42 and core20 3015.
+For `tree` revision 68 and core22 revision 3177 use `OZMA_TREE_SNAP` and
+`OZMA_CORE22_SNAP`. The guest runs both launcher scripts with the verified
+base's Bash, loader, libc and libtinfo. No host user files are mounted.
 No interface connections are granted. Alternate commands with environment
 expansion are excluded. The test accepts only the pinned Store identities.
 To reproduce, set `OZMA_FOREIGN_TESTS=1` plus the SDK's Store fixture/helper
@@ -1484,6 +1541,10 @@ environment variables and run `test_foreign_guest` with the normal VM fixtures.
 ### Combined development regression
 
 Build `all`, the static foreign guard and the SQLite-enabled Rust bridge.
+Build the SQLite migration helper as described above. Set `OZMA_SHELL_QEMU_TEST=1`
+to launch Weston through a real catalog selection and confirmation under Xvfb.
+That case also requires XTest, `xwininfo` and ImageMagick `import` to inspect
+the private virtual display. It verifies rendered pixels and a saved receipt.
 Review the trusted inputs listed in `scripts/test-desktop-integration.py`.
 Use absolute paths in a private shell environment file, including `PYTHONPATH`
 for the SDK, `PATH` for OSTree and `SQLITE_AMALGAMATION` for the SQLite tests.

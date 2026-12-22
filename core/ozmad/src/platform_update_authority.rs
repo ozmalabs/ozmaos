@@ -501,6 +501,88 @@ mod tests {
         }
     }
 
+    #[test]
+    fn catalog_trial_restarts_after_selector_commit_and_rejects_reversed_decisions() {
+        use crate::ozmapack_ab::{finish_trial, Appraisal};
+        let a = generation(1, "a", 'a');
+        let b = generation(2, "b", 'b');
+        let old = floor(a.clone());
+        let prior = BootMetadataSnapshot {
+            revision: 1,
+            state: BootMetadataState {
+                active: a.clone(),
+                trial: Some(b.clone()),
+                trial_one_shot: false,
+                recovery: generation(3, "rescue", 'c'),
+            },
+        };
+        for decision in [Appraisal::Accept, Appraisal::Reject] {
+            let mut metadata = FakeMetadata {
+                snapshot: Some(prior.clone()),
+                current_floor: Some(old.clone()),
+                next_commit: BootMetadataCommit::Committed,
+                fail_inspect_after_stage: true,
+                ..Default::default()
+            };
+            let mut protected = FakeFloor {
+                state: Some(old.clone()),
+                ..Default::default()
+            };
+            assert_eq!(
+                finish_trial(&mut metadata, &mut protected, &prior, &old, decision),
+                Err(PlatformUpdateError::CommitOutcomeUnknown)
+            );
+            assert_eq!(protected.read_floor().unwrap(), old);
+            metadata.fail_inspect_after_stage = false;
+            protected.metadata = metadata.snapshot.clone();
+            let (observed, current) =
+                finish_trial(&mut metadata, &mut protected, &prior, &old, decision).unwrap();
+            assert_eq!(
+                observed.state.active,
+                if decision == Appraisal::Accept {
+                    b.clone()
+                } else {
+                    a.clone()
+                }
+            );
+            assert_eq!(current, floor(observed.state.active.clone()));
+            assert!(finish_trial(&mut metadata, &mut protected, &prior, &old, decision).is_ok());
+            let opposite = if decision == Appraisal::Accept {
+                Appraisal::Reject
+            } else {
+                Appraisal::Accept
+            };
+            assert!(finish_trial(&mut metadata, &mut protected, &prior, &old, opposite).is_err());
+            assert_eq!(metadata.stage_calls, 1);
+            let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+            let packet = [b"ozma-core-readback-v1\0".as_slice(), &[5; 32], &[9; 32]].concat();
+            let reply = crate::ozmapack_ab::signed_catalog_readback(
+                &mut metadata,
+                &mut protected,
+                &[5; 32],
+                &prior,
+                &old,
+                &packet,
+                &key,
+            )
+            .unwrap();
+            let sig = ed25519_dalek::Signature::from_slice(&reply[..64]).unwrap();
+            key.verifying_key()
+                .verify_strict(&[packet.as_slice(), &reply[64..]].concat(), &sig)
+                .unwrap();
+            assert!(crate::ozmapack_ab::signed_catalog_readback(
+                &mut metadata,
+                &mut protected,
+                &[6; 32],
+                &prior,
+                &old,
+                &packet,
+                &key
+            )
+            .is_err());
+        }
+    }
+
     fn metadata_state(
         active: GenerationReference,
         trial: Option<GenerationReference>,

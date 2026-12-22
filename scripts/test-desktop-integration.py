@@ -10,7 +10,8 @@ SUITES = ('test_qemu_appimage_dev', 'test_appimage_catalog', 'test_review_compat
           'test_appimage_clipboard', 'test_wayland_profiles', 'test_foreign_guest',
           'test_appimage_audio', 'test_appimage_portal', 'test_appimage_portal_bus',
           'test_native_lifecycle', 'test_appimage_update_gate', 'test_ozmapack_hardware_preflight',
-          'test_appimage_data_migration', 'test_desktop_shell', 'test_guest_portal')
+          'test_appimage_data_migration', 'test_desktop_shell', 'test_guest_portal',
+          'test_isolated_virgl', 'test_sqlite_migrate', 'test_private_pipewire')
 
 
 def main():

@@ -17,6 +17,9 @@ import tempfile
 import subprocess
 import sys
 import fcntl
+import io
+import socket
+import struct
 
 import appimage_catalog
 
@@ -81,7 +84,8 @@ def _fingerprint(snapshot, approved, target, profile_map, current_profile):
 
 
 def preflight(root, plan_dir, *, current_generation, target_generation,
-              approved_generations, supported_runtime_profiles, runtime_profile, migrations=None):
+              approved_generations, supported_runtime_profiles, runtime_profile, migrations=None,
+              authority_key=None):
     """Validate exact approvals, installed generations, profile support and idle state.
 
     Returns a durable plan identifier and fingerprint. Both current and target
@@ -126,6 +130,10 @@ def preflight(root, plan_dir, *, current_generation, target_generation,
             'target_generation': target_generation, 'approved_generations': sorted(approved),
             'runtime_profiles': profile_map, 'runtime_profile': runtime_profile,
             'catalog': snapshot, 'fingerprint': fingerprint, 'state': 'planned'}
+    if authority_key is not None:
+        if not isinstance(authority_key,str) or not _GENERATION.fullmatch(authority_key):
+            raise ValueError('expected independently pinned Ed25519 public key hex')
+        plan['authority_key'] = authority_key
     directory = _private_dir(plan_dir)
     token = hashlib.sha256(_canonical(plan)).hexdigest()
     _write_plan(directory / f'{token}.json', plan, create=True)
@@ -320,13 +328,19 @@ def freeze(root, plan_dir, plan_id, *, approved_generations, supported_runtime_p
             _write_plan(path, plan)
     return {'plan_id':plan_id, 'state':'frozen'}
 
-def reconcile(root, plan_dir, plan_id, *, confirmed_core):
+def reconcile(root, plan_dir, plan_id, *, confirmed_core=None, endpoint=None):
     """Operator supplies the independently confirmed committed Core, never a mere trial boot."""
     path, _ = _load(plan_dir, plan_id)
     with _plan_lock(path):
         _, plan = _load(plan_dir, plan_id)
         if plan.get('catalog_path') != str(Path(root).resolve()):
             raise ValueError('wrong trial catalog')
+        if 'authority_key' in plan:
+            if confirmed_core is not None or not endpoint:
+                raise PermissionError('requires authenticated platform readback')
+            confirmed_core = _query_provider(plan,plan_id,endpoint)
+        elif endpoint is not None:
+            raise PermissionError('provider requires pinned trial')
         if confirmed_core not in (plan['current_generation'], plan['target_generation']):
             raise ValueError('unrelated Core generation')
         outcome = 'promoted' if confirmed_core == plan['target_generation'] else 'rolled-back'
@@ -362,13 +376,59 @@ def reconcile(root, plan_dir, plan_id, *, confirmed_core):
 def reconcile_readback(root, plan_dir, plan_id, stream):
     """Consume trusted platform-provider output; this adapter does not authenticate stdin."""
     _,plan = _load(plan_dir,plan_id)
+    if 'authority_key' in plan:
+        raise PermissionError('unsigned readback disabled for pinned trial')
+    return reconcile(root,plan_dir,plan_id,confirmed_core=_outcome(plan,stream))
+
+def _outcome(plan,stream):
     evidence = stream.read(65537)
     if not 0 < len(evidence) <= 65536:
         raise ValueError('invalid boot evidence length')
     helper = Path(__file__).resolve().parents[1]/'target/release/examples/appimage-guest'
     core = subprocess.check_output([helper,'catalog-boot-outcome',plan['current_generation'],plan['target_generation']],
                                    input=evidence,timeout=5).decode('ascii').strip()
-    return reconcile(root,plan_dir,plan_id,confirmed_core=core)
+    return core
+
+def _verify_reply(plan,plan_id,reply,challenge):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.exceptions import InvalidSignature
+    if not isinstance(reply,bytes) or not 64 < len(reply) <= 65600:
+        raise ValueError('invalid authority reply length')
+    message = b'ozma-core-readback-v1\0'+bytes.fromhex(plan_id)+challenge+reply[64:]
+    try:
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(plan['authority_key'])).verify(reply[:64],message)
+    except InvalidSignature as exc:
+        raise PermissionError('unauthenticated platform evidence') from exc
+    return _outcome(plan,io.BytesIO(reply[64:]))
+
+def reconcile_provider(root,plan_dir,plan_id,endpoint):
+    """Request a fresh signed readback from a privileged local authority."""
+    return reconcile(root,plan_dir,plan_id,endpoint=endpoint)
+
+def resume_frozen(root,plan_dir,endpoint):
+    """Read the durable fence at service startup, before claiming any work."""
+    with appimage_catalog.catalog(Path(root)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_trials'").fetchone():
+            return None
+        row = db.execute("SELECT plan FROM core_trials WHERE state='frozen'").fetchone()
+    if row:
+        return reconcile_provider(root,plan_dir,row[0],endpoint)
+
+def _query_provider(plan,plan_id,endpoint):
+    if 'authority_key' not in plan or plan['state'] not in ('frozen','promoted','rolled-back'):
+        raise ValueError('expected pinned trial')
+    if not Path(endpoint).is_absolute():
+        raise ValueError('expected absolute authority socket')
+    challenge = os.urandom(32)
+    with socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET) as peer:
+        peer.settimeout(5)
+        peer.connect(str(endpoint))
+        _,uid,_ = struct.unpack('3i',peer.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+        if uid not in (0,os.geteuid()):
+            raise PermissionError('unexpected authority account')
+        peer.sendall(b'ozma-core-readback-v1\0'+bytes.fromhex(plan_id)+challenge)
+        reply = peer.recv(65601)
+    return _verify_reply(plan,plan_id,reply,challenge)
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -381,6 +441,7 @@ def main(argv=None):
     pre.add_argument('--approved-json', required=True, help='JSON file containing a list of approved Core generation IDs')
     pre.add_argument('--profiles-json', required=True, help='JSON mapping exact installed generation IDs to supported profile lists')
     pre.add_argument('--runtime-profile', required=True)
+    pre.add_argument('--authority-key',help='pin the platform readback public key (64 hex digits)')
     pre.add_argument('--migrations-json',help='installation ID to approved managed generation and digest')
     verify = sub.add_parser('verify')
     verify.add_argument('--catalog', required=True); verify.add_argument('--plans', required=True)
@@ -391,8 +452,11 @@ def main(argv=None):
         hold.add_argument('--' + option, required=True)
     release = sub.add_parser('reconcile')
     automatic = sub.add_parser('reconcile-readback')
+    provider = sub.add_parser('reconcile-provider')
+    provider.add_argument('--endpoint',required=True)
     for option in ('catalog','plans','plan-id'):
         automatic.add_argument('--'+option,required=True)
+        provider.add_argument('--'+option,required=True)
     for option in ('catalog','plans','plan-id','confirmed-core'):
         release.add_argument('--' + option, required=True)
     commit = sub.add_parser('commit-marker')
@@ -408,8 +472,10 @@ def main(argv=None):
         result = preflight(args.catalog, args.plans, current_generation=args.current,
                            target_generation=args.target, approved_generations=read_json(args.approved_json),
                            supported_runtime_profiles=read_json(args.profiles_json),
-                           runtime_profile=args.runtime_profile,
+                           runtime_profile=args.runtime_profile,authority_key=args.authority_key,
                            migrations=read_json(args.migrations_json) if args.migrations_json else None)
+    elif args.command == 'reconcile-provider':
+        result = reconcile_provider(args.catalog,args.plans,args.plan_id,args.endpoint)
     elif args.command == 'reconcile-readback':
         result = reconcile_readback(args.catalog,args.plans,args.plan_id,sys.stdin.buffer)
     elif args.command == 'reconcile':

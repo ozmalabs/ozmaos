@@ -14,6 +14,20 @@ run = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))['run
 
 @unittest.skipUnless(os.getenv('OZMA_FOREIGN_TESTS'), 'requires trusted development VM fixtures')
 class ForeignGuest(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('OZMA_TREE_SNAP') and os.getenv('OZMA_CORE22_SNAP'),'requires Store tree and core22')
+    def test_core22_tree(self):
+        from ozma_sdk.ozmapack_snap import import_store_base_snap
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app,base = Path(os.environ['OZMA_TREE_SNAP']),Path(os.environ['OZMA_CORE22_SNAP'])
+            pins = dict(expected_name='core22',expected_snap_id='amcUKQILKXHHTlmSa7NMdnXSx02dNeeT')
+            runtime = import_store_base_snap(base,base.with_suffix('.assert'),root/'base',**pins)
+            report = import_store_snap(app,app.with_suffix('.assert'),root/'app',expected_name='tree',
+                                       expected_snap_id='mmwg3MjkME74VeokgSp5ShniARXHvpg4')
+            pins.update(pack_path=root/'base',generation=runtime['generation'],assertions=base.with_suffix('.assert'))
+            run(root/'app',report['generation'],None,os.environ['OZMA_KERNEL'],os.environ['OZMA_BUSYBOX'],
+                foreign=('snap','bin/tree',pins))
+
     @unittest.skipUnless(os.getenv('OZMA_HELLO_SNAP') and os.getenv('OZMA_CORE20_SNAP'), 'requires Store pairs')
     def test_store_base_command_chain(self):
         from ozma_sdk.ozmapack_snap import import_store_base_snap

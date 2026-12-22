@@ -189,6 +189,30 @@ impl QemuGuestManager {
             ]);
         }
         let gpu = paths.state_root.join("trusted-virgl");
+        let isolated = paths.state_root.join("isolated-virgl");
+        let mut machine = "q35,accel=tcg";
+        if disposable && isolated.try_exists()? {
+            use std::os::unix::fs::FileTypeExt;
+            let socket = paths.state_root.join("gpu.sock");
+            if gpu.try_exists()?
+                || config.memory_mib != 1024
+                || !paths.state_root.join("display.virtio").is_file()
+                || !fs::symlink_metadata(&socket)?.file_type().is_socket()
+            {
+                return Err(GuestError::InvalidConfig(
+                    "invalid isolated virgl admission",
+                ));
+            }
+            machine = "q35,accel=tcg,memory-backend=ozram";
+            command
+                .args([
+                    "-object",
+                    "memory-backend-memfd,id=ozram,size=1024M,share=on",
+                ])
+                .arg("-chardev")
+                .arg(format!("socket,id=ozgpu,path={}", socket.display()))
+                .args(["-device", "vhost-user-gpu-pci,chardev=ozgpu"]);
+        }
         if disposable && gpu.try_exists()? {
             use std::os::unix::fs::FileTypeExt;
             let node = fs::read_to_string(gpu)?;
@@ -212,7 +236,7 @@ impl QemuGuestManager {
             .arg("-no-user-config")
             .arg("-nodefaults")
             .arg("-machine")
-            .arg("q35,accel=tcg")
+            .arg(machine)
             .arg("-cpu")
             .arg(QEMU_CPU_MODEL)
             .arg("-m")

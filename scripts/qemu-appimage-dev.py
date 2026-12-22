@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from ozma_sdk import Package
 from ozma_sdk.ozmapack_appimage import stage_guest_image
@@ -708,7 +708,8 @@ def stage_foreign(root, pack_path, generation, ecosystem, command, base=None, ex
         if ecosystem != 'snap' or extensions:
             raise ValueError('base applies only to Snap')
         from ozma_sdk.ozmapack_snap_base import stage_extended
-        argv = stage_extended(pack_path, generation, projection, command, base=base)
+        env = {}
+        argv = stage_extended(pack_path, generation, projection, command, base=base,environment=env)
         (projection / 'base/base.snap').rename(projection / 'base.snap')
         (projection / 'base').rmdir()
     else:
@@ -738,11 +739,27 @@ def stage_foreign(root, pack_path, generation, ecosystem, command, base=None, ex
                        'usr/lib/x86_64-linux-gnu/libc.so.6\n'
                        'export SNAP_BASE=/tmp/base SNAP_LIBRARY_PATH=/tmp/base/usr/lib/x86_64-linux-gnu\n')
             argv.insert(-1, '/tmp/base/usr/lib/x86_64-linux-gnu/ld-2.31.so')
+        elif base and base['expected_name']=='core22' and argv==['/tmp/snap/bin/locales-launch','/tmp/snap/bin/tree-launch','/tmp/snap/bin/tree']:
+            lib = '/tmp/base/usr/lib/x86_64-linux-gnu'
+            loader = lib+'/ld-linux-x86-64.so.2'
+            bash = [loader,'/tmp/base/usr/bin/bash']
+            argv = bash + [argv[0]] + bash + [argv[1],loader,argv[2]]
+            for name in ('mkdir','touch','date'):
+                (root/'bin'/name).symlink_to('busybox')
+            script += ('/bin/unsquashfs -strict-errors -processors 1 -no-xattrs -dest /tmp/base /base.snap '
+                       'usr/bin/bash usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 '
+                       'usr/lib/x86_64-linux-gnu/libc.so.6 usr/lib/x86_64-linux-gnu/libtinfo.so.6*\n'
+                       f'export SNAP_BASE=/tmp/base SNAP_USER_COMMON=/tmp/home LANG=C LD_LIBRARY_PATH={lib}\n')
         elif (root / 'base.snap').exists():
             script += ('/bin/unsquashfs -strict-errors -processors 1 -no-xattrs -dest /tmp/base /base.snap\n'
                        'export SNAP_BASE=/tmp/base LD_LIBRARY_PATH=/tmp/base/usr/lib/x86_64-linux-gnu:/tmp/base/lib/x86_64-linux-gnu\n')
-        script += ('/bin/unsquashfs -strict-errors -processors 1 -no-xattrs -dest /tmp/snap /image.snap\n'
+        script += ('LD_LIBRARY_PATH= /bin/unsquashfs -strict-errors -processors 1 -no-xattrs -dest /tmp/snap /image.snap\n'
                    'export SNAP=/tmp/snap SNAP_USER_DATA=/tmp/home PATH=/tmp/snap/bin:/bin\n')
+        if base:
+            import shlex
+            script += ''.join('export '+shlex.quote(k+'='+v)+'\n' for k,v in sorted(env.items()))
+            if base['expected_name']=='core22':
+                script += 'export PATH=/tmp/snap/usr/sbin:/tmp/snap/usr/bin:/tmp/snap/sbin:/tmp/snap/bin:/bin\n'
     else:
         script += 'export PATH=/app/bin:/usr/bin:/bin LD_LIBRARY_PATH=/app/lib:/usr/lib\n'
     # SDK validates every path component; quote independently at this shell boundary.
@@ -750,7 +767,7 @@ def stage_foreign(root, pack_path, generation, ecosystem, command, base=None, ex
     (root / 'image').write_text(script + 'exec ' + shlex.join(argv) + '\n')
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, foreign=None, stream_input=False, stream_output=False, revoke_path=None, trusted_virgl=None, portal_document=None):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, foreign=None, stream_input=False, stream_output=False, revoke_path=None, trusted_virgl=None, portal_document=None, isolated_virgl=False, sqlite_migration=None):
     if foreign is not None and (any(v is not None for v in (installation, reserve, settings, documents, shared,
             paste_file, copy_to, microphone, speaker, checkpoint, guest_group)) or live_mount or stream_input or stream_output
             or (display_dir is not None and (not wayland or foreign[0] != 'flatpak'))):
@@ -758,11 +775,23 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
     if portal_document is not None and (not installation or not wayland or foreign or
             not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',portal_document) or portal_document not in (documents or {})):
         raise ValueError('portal requires an existing private document')
+    if sqlite_migration is not None:
+        version, database, table, before, after, base_version, direction = sqlite_migration
+        if (not installation or not reserve or settings is None or live_mount or foreign or wayland
+                or display_dir or shared or backup_source or stream_input or stream_output or microphone or speaker
+                or paste_file or copy_to or type(version) is not int or version<1
+                or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',database)
+                or database not in (documents or {}) or any(database+s in documents for s in ('-wal','-shm','-journal'))
+                or any(not re.fullmatch('[A-Za-z_][A-Za-z0-9_]{0,63}',field) for field in (table,before,after))
+                or type(base_version) is not int or not 0<=base_version<2147483647 or direction not in ('up','down')):
+            raise ValueError('requires an offline private SQLite document and bounded rename')
+    if isolated_virgl and not trusted_virgl:
+        raise ValueError('isolated renderer requires an explicit GPU grant')
     if trusted_virgl is not None and (foreign or not installation or not wayland or memory_mib != 1024
                                       or os.getenv('OZMA_DISPLAY_TRANSPORT') != 'virtio' or not session_seconds):
         raise ValueError('trusted virgl requires installed Wayland, virtio display, 1024 MiB and extended session')
-    if session_seconds is not None and (type(session_seconds) is not int or not 25 <= session_seconds <= 3600 or not installation or not wayland):
-        raise ValueError('extended sessions require a Wayland installation and 25..3600 seconds')
+    if session_seconds is not None and (type(session_seconds) is not int or not 25 <= session_seconds <= 3660 or not installation or not wayland):
+        raise ValueError('extended sessions require a Wayland installation and 25..3660 seconds')
     if wayland_clipboard and (not wayland or (paste_file is None and copy_to is None)):
         raise ValueError('native clipboard requires Wayland and an explicit transfer grant')
     if wayland and display_dir is None:
@@ -794,7 +823,13 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         for name in ('bin', 'dev', 'etc', 'proc', 'tmp'):
             (root / name).mkdir(parents=True, mode=0o755)
             (root / name).chmod(0o755)
-        if foreign is not None:
+        if sqlite_migration is not None:
+            helper = Path(__file__).resolve().parents[1]/'target/release/sqlite-migrate'
+            shutil.copyfile(helper,root/'bin/sqlite-migrate')
+            (root/'bin/sqlite-migrate').chmod(0o755)
+            # No application code or SQL text is staged for this maintenance boot.
+            (root/'image').write_text(f'#!/bin/sh\nexec /bin/sqlite-migrate /tmp/home/Documents/{database} {table} {before} {after} {base_version} {direction}\n')
+        elif foreign is not None:
             stage_foreign(root, pack_path, generation, *foreign, graphical=wayland)
         else:
             with Package.open(pack_path) as pack:
@@ -949,12 +984,13 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         if trusted_virgl is not None:
             from virtio_gpu_probe import probe, stage_gpu
             node, modules = trusted_virgl
-            probe(node)
+            if not isolated_virgl:
+                probe(node)
             setup = stage_gpu(root, Path(kernel), Path(modules))
             # The GPU occupies virtio index zero in this device layout.
             init = init.replace('/dev/vport0p','/dev/vport1p')
             (root/'init').write_text(init.replace('$bb chmod 755 /image',setup+'$bb chmod 755 /image'))
-            (Path(tmp)/'trusted-virgl').write_text(str(node))
+            (Path(tmp)/('isolated-virgl' if isolated_virgl else 'trusted-virgl')).write_text(str(node))
         (root / 'init').chmod(0o755)
         archive = Path(tmp) / 'initrd'
         names = sorted(str(p.relative_to(root)) for p in root.rglob('*'))
@@ -982,7 +1018,11 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             command[1:1] = ['--memory-mib', str(memory_mib), '--vcpus', str(vcpus)]
         if installation is not None:
             command.append(installation)
-        with (save_channel(tmp, checkpoint, live_mount, documents, settings, metadata, quota),
+        gpu_context = nullcontext()
+        if isolated_virgl:
+            from isolated_virgl import renderer
+            gpu_context = renderer(tmp,node)
+        with (gpu_context as renderer_pid, save_channel(tmp, checkpoint, live_mount, documents, settings, metadata, quota),
               share_channel(tmp, writable, shared_commit, shared_refresh),
               graphics['display_channel'](tmp, display_dir, ready=ready_notify if wayland else None,
                                           close_requested=stop_requested if wayland else None),
@@ -996,6 +1036,12 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
                 command.append('live-mount')
             if guest_group is not None:
                 leaf, inode = guest_group
+                if renderer_pid is not None:
+                    from appimage_cgroup import verify
+                    verify(leaf,inode)
+                    (leaf/'cgroup.procs').write_text(str(renderer_pid))
+                    if str(renderer_pid) not in (leaf/'cgroup.procs').read_text().split():
+                        raise RuntimeError('renderer cgroup assignment failed')
                 command[:0] = [sys.executable, '-I', Path(__file__).with_name('appimage_cgroup.py'), leaf, str(inode)]
             with stop_channel(tmp, stop_requested, ready_notify, heartbeat_notify):
                 result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)

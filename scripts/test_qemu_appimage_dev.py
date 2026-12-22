@@ -155,7 +155,13 @@ fi
         self.wayland_fixture(Path(os.environ['OZMA_WAYLAND_CLIENT']), False, 'extended')
 
     def test_session_policy_rejects_invalid_requests(self):
-        for seconds in (0, 24, 3601, True, '60'):
+        with self.assertRaisesRegex(ValueError,'explicit GPU grant'):
+            run(None,None,None,None,None,isolated_virgl=True)
+        with self.assertRaisesRegex(ValueError,'offline private'):
+            run(None,None,None,None,None,installation='a'*32,reserve=True,settings=b'',
+                documents={'demo.db':b'db','demo.db-wal':b'pending'},
+                sqlite_migration=(1,'demo.db','items','old','new',2,'up'))
+        for seconds in (0, 24, 3661, True, '60'):
             with self.assertRaisesRegex(ValueError, 'extended sessions'):
                 run(None,None,None,None,None,installation='a'*32,wayland=True,session_seconds=seconds)
         with self.assertRaisesRegex(ValueError, 'explicit transfer'):
@@ -194,10 +200,14 @@ wait "$pid"
                 script.write_text('#!/bin/sh\nset -eu\n/bin/ozma-virgl --wayland-frame\nexec "${0%/*}/client" virgl\n')
             elif toolkit == 'extended':
                 duration = int(os.getenv('OZMA_ENDURANCE_SECONDS', '28'))
-                self.assertTrue(28 <= duration <= 3570)
-                script.write_text(script.read_text().replace('sleep 4', f'sleep {duration}'))
+                self.assertTrue(28 <= duration <= 3600)
+                script.write_text(script.read_text().replace('sleep 4', f'sleep {duration + 10}'))
             elif toolkit == 'portal':
-                script.write_text(script.read_text().replace('#!/bin/sh\n','#!/bin/sh\ntest -S /tmp/wayland/bus && test -n "$DBUS_SESSION_BUS_ADDRESS" || exit 54\n'))
+                shutil.copy('/usr/bin/gdbus',tree/'gdbus')
+                script.write_text(script.read_text().replace('#!/bin/sh\n','''#!/bin/sh
+test -S /tmp/wayland/bus && test -n "$DBUS_SESSION_BUS_ADDRESS" || exit 54
+"${0%/*}/gdbus" call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop --method org.freedesktop.portal.Settings.Read org.freedesktop.appearance color-scheme | /bin/busybox grep -q 'uint32 0' || exit 55
+'''))
             elif toolkit:
                 (tree / 'sample.ui').write_text('<interface><object class="GtkWindow" id="window"><child><object class="GtkButton" id="button"><property name="label">Ozma</property><property name="visible">True</property></object></child></object></interface>')
                 args = 'preview "${0%/*}/sample.ui"' if toolkit.startswith('gtk') else ''
@@ -293,15 +303,19 @@ wait "$pid"
             options = dict(paste_file=work / 'text', copy_to=work / 'copy', wayland_clipboard=True,
                            microphone=work / 'mic.wav', speaker=work / 'output.wav',session_seconds=60) if input_test else {}
             if toolkit == 'extended':
-                options['session_seconds'] = duration + 17
+                options['session_seconds'] = duration + 60
             if toolkit == 'portal':
                 import appimage_portal
                 appimage_portal.import_document(root,key,1,'note',work/'text')
                 options['portal_document']='note'
+                options['session_seconds']=60
             if toolkit == 'virgl':
                 catalog_api['set_budget'](root,0,2)
                 catalog_api['set_resources'](root,key,1,0,1024,1)
                 options.update(session_seconds=90, trusted_virgl=(os.environ['OZMA_VIRGL_NODE'],os.environ['OZMA_VIRGL_MODULES']))
+                options['isolated_virgl'] = os.getenv('OZMA_ISOLATED_VIRGL') == '1'
+                if os.getenv('OZMA_TEST_CGROUP_ROOT'):
+                    options['cgroup_root'] = Path(os.environ['OZMA_TEST_CGROUP_ROOT'])
             replace = os.replace
             stamps = []
             phases = []
@@ -330,7 +344,11 @@ wait "$pid"
                 self.assertEqual((work / 'mic.wav').read_bytes(), (work / 'output.wav').read_bytes())
             frame = (display / 'frame.ppm').read_bytes()
             if toolkit == 'extended':
-                self.assertGreater(stamps[-1] - stamps[0], duration - 10)
+                elapsed = stamps[-1] - stamps[0]
+                longest = max(b-a for a,b in zip(stamps,stamps[1:]))
+                print(f'Weston: {len(stamps)} frames, span {elapsed:.2f}s, maximum gap {longest:.2f}s')
+                self.assertGreaterEqual(elapsed,duration)
+                self.assertLess(longest,10)
             if os.getenv('OZMA_EGL_CHECK'):
                 subprocess.run([Path(__file__).resolve().parents[1]/'target/gl-viewer',display,'--egl-check'],check=True,timeout=15)
             w,h = map(int, os.getenv('OZMA_OUTPUT','640x400').split('x'))

@@ -14,9 +14,19 @@ def test_declarative_environment_is_rejected():
     assert validated_chains(base) == {'bin/a': ['bin/w']}
     for doc in (
         dict(base, environment={'FOO': 'bar'}),
-        {'base': 'core22', 'apps': {'a': dict(base['apps']['a'], environment={'FOO': 'bar'})}},
         {'base': 'core22', 'apps': {'a': base['apps']['a']}, 'system-usernames': {'snap_daemon': 'shared'}},
     ):
+        assert validated_chains(doc) == {}
+
+
+def test_literal_declarative_environment_is_guest_only():
+    doc = {'base': 'core22', 'apps': {'a': {
+        'command': 'bin/a', 'command-chain': ['bin/w'],
+        'environment': {'LANG': 'C.UTF-8', 'APP_MODE': 'safe'}}}}
+    assert validated_chains(doc) == {'bin/a': ['bin/w']}
+    for value in ({'PATH': '$HOME/bin'}, {'X': '$(id)'}, {'X': '`id`'}, {'bad-key': 'v'},
+                  {'X': 'x' * 257}, ['X=y']):
+        doc['apps']['a']['environment'] = value
         assert validated_chains(doc) == {}
 
 

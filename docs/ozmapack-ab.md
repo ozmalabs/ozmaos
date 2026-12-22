@@ -32,7 +32,7 @@ index; reaching that index blocks further promotion pending rescue renewal.
 
 ### Development QEMU runtime handoff
 
-Run with a trusted x86-64 Linux kernel, static BusyBox and sibling SDK `8722c75`:
+Run unprivileged with a trusted x86-64 Linux kernel, static BusyBox and sibling SDK:
 
 ```sh
 cargo build --locked --release --target x86_64-unknown-linux-musl -p ozmad --bin ozmad --features qemu-smoke
@@ -47,6 +47,8 @@ corrupting B's last executable block, and refusal with both damaged. Logs
 and generation IDs remain in the output directory. QEMU supplies the kernel
 directly. This tests a RAM copy, without signed firmware selection, native
 filesystem mounts, durable attempt accounting or protected floor changes.
+Repeat with `--trial-slot A` and a fresh output directory to exercise A first,
+fallback to B and dual rejection in the reverse order. The default is B.
 
 ### Production target
 
@@ -168,6 +170,25 @@ An interrupted freeze without a journal row requires confirmation of the old
 generation. User data is preserved byte-for-byte; schema conversion is outside
 this mechanism. The operator-supplied confirmation is a development boundary,
 not hardware boot evidence. This command never selects a boot slot.
+
+For provider-driven release, include `--authority-key HEX` at preflight. This
+pin becomes part of the durable plan identifier. Manual and unsigned release
+are then unavailable. The platform owns the association between that ID, the
+consumed trial, the protected floor and its independent health appraisal.
+`ozmapack_ab::finish_trial` applies a trusted decision using the transactional
+platform traits. A retry after an uncertain response reads the selector and
+floor before taking any further action. `signed_catalog_readback` is a
+read-only operation and cannot start a promotion. The platform must protect
+its private key and keep its own serialized update history.
+
+At startup, `appimage_catalog.py ROOT serve KERNEL BUSYBOX CGROUP_ROOT
+--boot-provider PLANS SOCKET` looks up the frozen plan and requests a fresh
+signed terminal snapshot before scheduling applications. A missing socket,
+wrong key, replay or pending floor fails closed. For a manual retry invoke
+`appimage_update_gate.py reconcile-provider --catalog ROOT --plans PLANS
+--plan-id ID --endpoint SOCKET`. See [the wire format](foreign-app-compatibility.md#native-development-desktop-and-guest-services).
+The test provider uses ephemeral keys and simulated metadata; it cannot attest
+physical boot. The default hardware authority remains unavailable.
 
 For slow TCG hosts the smoke runner accepts `--timeout SECONDS` (1–120 per
 case, default 14). The markers for trial, fallback and dual rejection are

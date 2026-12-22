@@ -501,7 +501,7 @@ pub fn reconcile_installation(
             let seconds = value
                 .parse::<u64>()
                 .map_err(|_| WorkloadError::Invalid("session duration"))?;
-            if !(25..=3600).contains(&seconds) {
+            if !(25..=3660).contains(&seconds) {
                 return Err(WorkloadError::Invalid("session duration"));
             }
             seconds + 60

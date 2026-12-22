@@ -41,18 +41,31 @@ try:
     except dbus.DBusException: time.sleep(.025)
     time.sleep(.025)
   f=dbus.Interface(proxy,'org.freedesktop.portal.FileChooser')
+  assert proxy.Get('org.freedesktop.portal.FileChooser','version',dbus_interface='org.freedesktop.DBus.Properties') == 4
+  settings=dbus.Interface(proxy,'org.freedesktop.portal.Settings')
+  assert int(settings.Read('org.freedesktop.appearance','color-scheme')) == 0
+  assert 'org.freedesktop.appearance' in settings.ReadAll(dbus.Array([],signature='s'))
   loop=GLib.MainLoop(); out=[]
   def done(v=None,e=None): out.append((v,e)); loop.quit()
   f.OpenFile('','open',{'document_name':'approved.txt','handle_token':'open1'},reply_handler=lambda p:done(p),error_handler=lambda e:done(e=e))
   loop.run(); assert out[0][1] is None, out
-  path=out[0][0]; result=[]
-  def response(code,results): result.append((code,results)); loop.quit()
-  bus.add_signal_receiver(response,signal_name='Response',dbus_interface='org.freedesktop.portal.Request',path=path)
-  loop.run(); assert result[0][0]==0 and list(result[0][1]['uris'])==['file://'+sys.argv[2]+'/approved.txt'], result
+  result=[]
+  bus.add_signal_receiver(lambda code,results: (result.append((code,results)),loop.quit()),signal_name='Response',dbus_interface='org.freedesktop.portal.Request',path=out[0][0])
+  loop.run(); assert result[0][0]==0 and list(result[0][1]['uris'])==['file://'+sys.argv[2]+'/approved.txt']
   out.clear(); f.OpenFile('','',{'document_name':'../ambient','handle_token':'bad'},reply_handler=lambda p:done(p),error_handler=lambda e:done(e=e)); loop.run(); assert out[0][1]
-  out.clear(); f.SaveFile('','',{'document_name':'approved.txt','handle_token':'missing'},reply_handler=lambda p:done(p),error_handler=lambda e:done(e=e)); loop.run(); path=out[0][0]; cancelled=[]
+  out.clear(); f.OpenFile('','',{'document_name':'approved.txt','multiple':True},reply_handler=lambda p:done(p),error_handler=lambda e:done(e=e)); loop.run(); assert out[0][1]
+  out.clear(); f.SaveFile('','',{'current_name':'other.txt'},reply_handler=lambda p:done(p),error_handler=lambda e:done(e=e)); loop.run(); assert out[0][1]
+  out.clear(); f.SaveFile('','',{'document_name':'approved.txt','handle_token':'cancel'},reply_handler=lambda p:done(p),error_handler=lambda e:done(e=e)); loop.run(); path=out[0][0]; cancelled=[]
   bus.add_signal_receiver(lambda code,results: (cancelled.append(code),loop.quit()),signal_name='Response',dbus_interface='org.freedesktop.portal.Request',path=path)
+  other=dbus.bus.BusConnection(os.environ['DBUS_SESSION_BUS_ADDRESS']); req=dbus.Interface(other.get_object('org.freedesktop.portal.Desktop',path),'org.freedesktop.portal.Request')
+  try: req.Close(); raise AssertionError('foreign sender closed request')
+  except dbus.DBusException: pass
   req=dbus.Interface(bus.get_object('org.freedesktop.portal.Desktop',path),'org.freedesktop.portal.Request'); req.Close(); assert not cancelled
+  os.unlink(sys.argv[2]+'/approved.txt'); os.symlink('/etc/passwd',sys.argv[2]+'/approved.txt')
+  out.clear(); f.OpenFile('','',{'document_name':'approved.txt','handle_token':'symlink'},reply_handler=lambda p:done(p),error_handler=lambda e:done(e=e)); loop.run(); path=out[0][0]; assert out[0][1] is None
+  result=[]
+  bus.add_signal_receiver(lambda code,results: result.append(code),signal_name='Response',dbus_interface='org.freedesktop.portal.Request',path=path)
+  GLib.timeout_add(250,loop.quit); loop.run(); assert result==[1] and not cancelled, result
 finally:
   proc.terminate(); proc.wait(timeout=3)
 '''
