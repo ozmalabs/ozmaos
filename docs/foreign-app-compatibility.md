@@ -180,7 +180,7 @@ history. The host also stores compact changes when they save space, as described
 The default snapshot mode described below remains available without
 FUSE.
 
-### Read-only sharing between installations
+### Sharing between installations
 
 An operator can grant a recipient access to one regular file under the
 owner's `Documents` tree. Use the installation IDs and revisions from `list`:
@@ -194,7 +194,7 @@ python3 scripts/appimage_catalog.py "$CATALOG" revoke "$OWNER" "$OWNER_REV" "$GR
 
 Omit `--expires` for no time limit. Expiry uses the host wall clock. At each
 `--live-mount` launch the broker copies the owner's currently selected bytes
-to `/Shared/<grant_id>` in the guest. Files are root-owned, mode 0444, under
+to `/Shared/<grant_id>` in the guest. By default files are root-owned, mode 0444, under
 a mode 0555 directory. No owner directory is mounted. The default snapshot
 runner does not deliver shares. A missing file is omitted. The grant follows
 the path, including later replacements and restored versions; revoke it before
@@ -212,6 +212,39 @@ Each recipient may have eight grants totaling 256 KiB. `usage` reports
 private storage. If later changes exceed the budget, the live launch fails;
 use `shares` and `revoke` to reduce it. Copies made inside the recipient's
 private Documents tree count against its own quota.
+
+### Explicit shared writes
+
+Rebuild the release `appimage-guest` bridge to enable the third serial port.
+The operator must opt in for each path. To change an existing read-only grant,
+revoke it first and issue a new grant:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" grant "$OWNER" "$OWNER_REV" "$RECIPIENT" "$RECIPIENT_REV" notes/readme --writable
+```
+
+The recipient gets a mode 0600 working copy. In a live guest, edit the file
+in place and publish it explicitly, one request at a time:
+
+```sh
+printf 'edited' > "/Shared/$GRANT_ID"
+/bin/ozma-share-save "$GRANT_ID" || exit 43
+```
+
+The helper submits all bytes of that file. A successful return confirms an
+owner-side commit. Guest exit discards unpublished edits. The directory stays
+read-only, so rename, unlink and adding files are unavailable. Grant only
+ordinary files suitable for full replacement, never live database files or
+their sidecars. The grant authorizes replacement independently of the owner's
+guest mode bits. The broker preserves permissions and unrelated files.
+
+Each save checks the running recipient token, grant, expiration, owner tree
+version and capacity. Any intervening owner tree change, even to another file,
+can cause a conflict. Revocation blocks new writes immediately. An authorized
+request already recorded durably can finish during recovery. A denial closes
+the write channel; if acknowledgement is missing, inspect owner history before
+retrying in a fresh launch. The owner and recipient share one catalog guest
+slot. Concurrent guest editing and automatic merge are unsupported.
 
 ### Document quotas and usage
 

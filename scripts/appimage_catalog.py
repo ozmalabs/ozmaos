@@ -150,6 +150,8 @@ def catalog(root):
             grant_id TEXT PRIMARY KEY, owner TEXT NOT NULL, owner_revision INTEGER NOT NULL,
             recipient TEXT NOT NULL, recipient_revision INTEGER NOT NULL,
             path_hash TEXT NOT NULL, expires INTEGER, UNIQUE(owner, recipient, path_hash))''')
+        if 'writable' not in {r['name'] for r in db.execute('PRAGMA table_info(grants)')}:
+            db.execute('ALTER TABLE grants ADD COLUMN writable INTEGER NOT NULL DEFAULT 0 CHECK(writable IN (0,1))')
         db.execute('''CREATE TABLE IF NOT EXISTS removed_stores (
             id TEXT NOT NULL, name TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,
             PRIMARY KEY(id,name))''')
@@ -1047,7 +1049,7 @@ def resolve_shares(db, root, key, revision, outgoing=False, *, enforce=True):
     return entries, files
 
 
-def grant(root, key, revision, recipient, recipient_revision, path, *, expires=None):
+def grant(root, key, revision, recipient, recipient_revision, path, *, expires=None, writable=False):
     with catalog(root) as db:
         selected(db, key, revision)
         selected(db, recipient, recipient_revision)
@@ -1060,8 +1062,8 @@ def grant(root, key, revision, recipient, recipient_revision, path, *, expires=N
         active_grants(db, recipient, recipient_revision)
         grant_id = secrets.token_hex(16)
         try:
-            db.execute('INSERT INTO grants VALUES (?,?,?,?,?,?,?)',
-                       (grant_id, key, revision, recipient, recipient_revision, share_hash(key, path), expires))
+            db.execute('INSERT INTO grants VALUES (?,?,?,?,?,?,?,?)',
+                       (grant_id, key, revision, recipient, recipient_revision, share_hash(key, path), expires, writable))
         except sqlite3.IntegrityError as exc:
             raise ValueError('duplicate grant') from exc
         entries, _ = resolve_shares(db, root, recipient, recipient_revision)
@@ -1069,6 +1071,45 @@ def grant(root, key, revision, recipient, recipient_revision, path, *, expires=N
             if entry['grant_id'] == grant_id:
                 return entry
         raise ValueError('grant expired during approval')
+
+
+def save_shared(root, recipient, recipient_revision, token, grant_id, version, data):
+    if not isinstance(data, bytes) or len(data) > SHARED_LIMIT:
+        raise ValueError('invalid shared payload')
+    with catalog(root) as db:
+        selected(db, recipient, recipient_revision)
+        if not db.execute('SELECT 1 FROM running WHERE id=? AND revision=? AND token=?',
+                          (recipient, recipient_revision, token)).fetchone():
+            raise RuntimeError('guest ownership changed')
+        entries, shared = resolve_shares(db, root, recipient, recipient_revision)
+        entry = next((e for e in entries if e['grant_id'] == grant_id), None)
+        if not entry or not entry['writable'] or grant_id not in shared:
+            raise ValueError('shared write denied')
+        if entry['document_version'] != version:
+            raise ValueError('stale owner version')
+        if shared[grant_id] == data:
+            return version
+        shared[grant_id] = data
+        if sum(map(len, shared.values())) > SHARED_LIMIT:
+            raise ValueError('shared document quota exceeded')
+        owner, path = entry['owner'], entry['path']
+        attrs = {}
+        files = read_documents(root, owner, document_revision(db, owner), db, attrs)
+        files[path] = data
+        check_capacity(db, owner, sum(map(len, files.values())))
+        if path in attrs:
+            attrs[path] = attrs[path].split(':')[0] + ':' + str(time.time_ns())
+        snapshot = ''.join(f'{k}:{files[k].hex()}' + (':' + attrs[k] if k in attrs else '')
+                           + '\n' for k in sorted(files)).encode('ascii')
+        # The durable intent is the authorization boundary. All catalog users
+        # replay it before accepting a later revocation or document change.
+        request = secrets.token_hex(16)
+        db.execute('INSERT INTO pending_restore VALUES (?,?,?)',
+                   (owner, request, seal(db.cipher, snapshot, 'restore', owner, request)))
+    with catalog(root):
+        # Return only the version produced by this request. Later changes
+        # must cause a conflict even if another caller completed replay.
+        return version + 1
 
 
 def revoke(root, key, revision, grant_id):
@@ -1147,11 +1188,20 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
     def release():
         if recover(root, token) == 'held':
             raise RuntimeError('missing stop receipt')
+    writers = {entry['grant_id']: entry['owner'] for entry in sharing[0]
+               if entry['writable'] and entry['path'] is not None} if sharing else {}
+    versions = {entry['owner']: entry['document_version'] for entry in sharing[0]} if sharing else {}
+
+    def commit_shared(grant_id, data):
+        owner = writers[grant_id]
+        versions[owner] = save_shared(root, key, revision, token, grant_id, versions[owner], data)
+
     runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
            kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
            checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
            **({'live_mount': True, 'metadata': metadata, 'backup_source': backup['source'],
-               'quota': quota[1], 'shared': sharing[1]} if live_mount else {}))
+               'quota': quota[1], 'shared': sharing[1], 'writable': set(writers),
+               'shared_commit': commit_shared} if live_mount else {}))
 
 
 if __name__ == '__main__':
@@ -1167,6 +1217,7 @@ if __name__ == '__main__':
             cmd.add_argument('recipient_revision', type=int)
             cmd.add_argument('path')
             cmd.add_argument('--expires', type=int)
+            cmd.add_argument('--writable', action='store_true')
         elif action == 'shares':
             cmd.add_argument('--outgoing', action='store_true')
         else:

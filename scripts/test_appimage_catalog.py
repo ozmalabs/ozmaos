@@ -990,3 +990,84 @@ class Catalog(unittest.TestCase):
         self.assertEqual((usage['used_bytes'], usage['shared_bytes']), (0, 262151))
         api['uninstall'](self.root, second, 1)
         self.assertEqual(len(api['shared_files'](*args)), 7)
+
+    def test_writable_document_grants_save_under_recipient_hold(self):
+        recipient = select(self.root, **self.second)['id']
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, 'a' * 32,
+                                     b'docs/:\ndocs/shared:0102:600:7\nother:ff:400:9\n')
+
+        readonly = api['grant'](self.root, self.key, 1, recipient, 1, 'docs/shared')
+        self.assertIn('grant_id', readonly)
+        self.assertIn('document_version', readonly)
+        token = 'e' * 32
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (recipient, 1, token))
+
+        snapshot = b'\x03\x04'
+        with self.assertRaises((ValueError, RuntimeError)):
+            api['save_shared'](self.root, recipient, 1, token, readonly['grant_id'],
+                               readonly['document_version'], snapshot)
+
+        api['revoke'](self.root, self.key, 1, readonly['grant_id'])
+        writable = api['grant'](self.root, self.key, 1, recipient, 1, 'docs/shared', writable=True)
+        self.assertIn('grant_id', writable)
+        self.assertIsInstance(writable['document_version'], int)
+        with self.assertRaises((ValueError, RuntimeError)):
+            api['save_shared'](self.root, recipient, 1, 'f' * 32, writable['grant_id'],
+                               writable['document_version'], snapshot)
+        with self.assertRaises((ValueError, RuntimeError)):
+            api['save_shared'](self.root, recipient, 1, token, writable['grant_id'],
+                               writable['document_version'] + 1, snapshot)
+
+        # A successful shared write changes only the granted path and preserves
+        # the unrelated file and its metadata.
+        new_version = api['save_shared'](self.root, recipient, 1, token, writable['grant_id'],
+                                         writable['document_version'], snapshot)
+        self.assertIsInstance(new_version, int)
+        self.assertGreater(new_version, writable['document_version'])
+        metadata = {}
+        self.assertEqual(api['read_documents'](self.root, self.key, 2, metadata=metadata),
+                         {'docs/': b'', 'docs/shared': b'\x03\x04', 'other': b'\xff'})
+        self.assertTrue(metadata['docs/shared'].startswith('600:'))
+        self.assertEqual(metadata['other'], '400:9')
+
+        # Owner quota is checked on the resulting owner snapshot.
+        api['storage_usage'](self.root, self.key, 1, 0, 16)
+        with self.assertRaises((ValueError, RuntimeError)):
+            api['save_shared'](self.root, recipient, 1, token, writable['grant_id'],
+                               new_version, bytes(16384))
+
+        api['revoke'](self.root, self.key, 1, writable['grant_id'])
+        with self.assertRaises((ValueError, RuntimeError)):
+            api['save_shared'](self.root, recipient, 1, token, writable['grant_id'],
+                               new_version, snapshot)
+
+    def test_interrupted_encrypted_share_and_owner_restore_conflict(self):
+        self.key_dir()
+        api['encrypt_catalog'](self.root)
+        api['encrypt_documents'](self.root, self.key, 1)
+        recipient = select(self.root, **self.second)['id']
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, 'a' * 32, b'file:00\n')
+            api['publish_documents'](db, self.root, self.key, 'b' * 32, b'file:01\n')
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (recipient, 1, 'd' * 32))
+        grant = api['grant'](self.root, self.key, 1, recipient, 1, 'file', writable=True)
+        args = self.root, recipient, 1, 'd' * 32, grant['grant_id']
+        save = api['save_shared']
+        publish = api['publish_documents']
+
+        def interrupted(*params):
+            publish(*params)
+            raise RuntimeError('lost response')
+
+        with patch.dict(save.__globals__, publish_documents=interrupted):
+            with self.assertRaisesRegex(RuntimeError, 'lost response'):
+                save(*args, 2, b'published')
+        self.assertEqual(api['history'](self.root, self.key, 1)['latest'], 3)
+        self.assertEqual(api['read_documents'](self.root, self.key, 3), {'file': b'published'})
+        api['restore'](self.root, self.key, 1, 3, 1)
+        with self.assertRaisesRegex(ValueError, 'stale owner'):
+            save(*args, 3, b'conflict')
+        self.assertEqual(api['history'](self.root, self.key, 1)['current'], 1)
+        self.assertEqual(api['history'](self.root, self.key, 1)['latest'], 3)

@@ -43,6 +43,23 @@ test "$result" = committed
 '''
 
 
+SHARE_SAVE = '''#!/bin/sh
+set -eu -o pipefail
+bb=/bin/busybox
+id=${1-}
+case "$id" in *[!0-9a-f]*|'') exit 1;; esac
+test "${#id}" = 32 || exit 1
+file=/Shared/$id
+test -f "$file" && test ! -L "$file" || exit 1
+hex=$($bb head -c 262145 "$file" | $bb od -An -v -tx1 | $bb tr -d "[:space:]")
+test "${#hex}" -le 524288 || exit 1
+exec 3<>/dev/ttyS2
+echo "$id:$hex" >&3
+read -r -t 4 result <&3
+test "$result" = committed
+'''
+
+
 def valid_path(name):
     parts = name.removesuffix('/').split('/')
     return len(name) <= 120 and len(parts) <= 8 and all(
@@ -225,16 +242,64 @@ def save_channel(tmp, checkpoint, live_mount=False, documents=None, settings=Non
             worker.join()
 
 
+@contextmanager
+def share_channel(tmp, writable, shared_commit):
+    if not writable:
+        yield
+        return
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(Path(tmp) / 'share.sock'))
+        listener.listen(1)
+        listener.settimeout(0.2)
+        done = threading.Event()
+
+        def broker():
+            while not done.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    conn.settimeout(65)
+                    try:
+                        with conn.makefile('rb') as stream:
+                            while line := stream.readline(524323):
+                                match = re.fullmatch(rb'([0-9a-f]{32}):([0-9a-f]*)\n', line)
+                                if not match or match.group(1).decode() not in writable or len(match.group(2)) % 2:
+                                    raise ValueError('invalid shared save')
+                                shared_commit(match.group(1).decode(), bytes.fromhex(match.group(2).decode()))
+                                conn.sendall(b'committed\n')
+                    except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+                        try:
+                            conn.sendall(b'rejected\n')
+                        except OSError:
+                            pass
+                return
+
+        worker = threading.Thread(target=broker, name='appimage-shared')
+        worker.start()
+        try:
+            yield
+        finally:
+            done.set()
+            worker.join()
+
+
 INIT = '''#!/bin/sh
 set -eu
 bb=/bin/busybox
 $bb mount -t proc proc /proc
 $bb mount -t devtmpfs devtmpfs /dev
 $bb chmod 600 /dev/ttyS0 /dev/console
-if test -x /bin/ozma-save || test -x /bin/appimage-fuse; then
+if test -x /bin/ozma-save || test -x /bin/appimage-fuse || test -x /bin/ozma-share-save; then
     $bb stty -F /dev/ttyS1 raw -echo 115200
     $bb chmod 600 /dev/ttyS1
     if test -x /bin/ozma-save; then $bb chown 65534:65534 /dev/ttyS1; fi
+fi
+if test -x /bin/ozma-share-save; then
+    $bb stty -F /dev/ttyS2 raw -echo 115200 min 0 time 40
+    $bb chmod 600 /dev/ttyS2
+    $bb chown 65534:65534 /dev/ttyS2
 fi
 $bb mount -t tmpfs -o size=192m,nosuid,nodev,mode=1777 tmpfs /tmp
 $bb mkdir /tmp/home
@@ -256,6 +321,11 @@ elif test -f /settings; then
     $bb chown 65534:65534 /tmp/home/ozma-state
 fi
 $bb chmod 755 /image
+if test -x /bin/ozma-share-save; then
+    while read -r grant; do
+        $bb chown 65534:65534 "/Shared/$grant"
+    done < /writable-grants
+fi
 echo 'ozma-guest: starting'
 status=0
 $bb timeout -s KILL 8 $bb su -s /bin/sh -c '
@@ -316,7 +386,7 @@ def staging_parent():
     return parent
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None):
     if os.geteuid() == 0:
         raise PermissionError('run QEMU as an unprivileged user')
     if shared is not None:
@@ -328,6 +398,10 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         if any(not isinstance(grant_id, str) or not re.fullmatch('[0-9a-f]{32}', grant_id)
                or not isinstance(data, bytes) for grant_id, data in shared.items()):
             raise ValueError('invalid shared grant')
+    if writable is not None and (not isinstance(writable, set) or shared is None or not writable <= shared.keys()
+                                 or any(not isinstance(g, str) or not re.fullmatch('[0-9a-f]{32}', g) for g in writable)
+                                 or (writable and not callable(shared_commit))):
+        raise ValueError('invalid writable shared grants')
     with tempfile.TemporaryDirectory(dir=staging_parent()) as tmp:
         root = Path(tmp) / 'guest'
         for name in ('bin', 'dev', 'etc', 'proc', 'tmp'):
@@ -349,7 +423,7 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             shared_dir.mkdir(mode=0o700)
             for grant_id, data in (shared or {}).items():
                 (shared_dir / grant_id).write_bytes(data)
-                (shared_dir / grant_id).chmod(0o444)
+                (shared_dir / grant_id).chmod(0o600 if writable and grant_id in writable else 0o444)
             shared_dir.chmod(0o555)
             helper = Path(__file__).resolve().parents[1] / 'sdk/appimage-fuse/target/x86_64-unknown-linux-musl/release/appimage-fuse'
             shutil.copyfile(helper, root / 'bin/appimage-fuse')
@@ -364,6 +438,11 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
                 (root / 'bin/ozma-backup').chmod(0o755)
                 (root / 'backup-source').write_text(backup_source)
                 (root / 'backup-source').chmod(0o444)
+            if writable:
+                (root / 'writable-grants').write_text(''.join(g + '\n' for g in sorted(writable)))
+                (root / 'writable-grants').chmod(0o600)
+                (root / 'bin/ozma-share-save').write_text(SHARE_SAVE)
+                (root / 'bin/ozma-share-save').chmod(0o755)
         elif checkpoint is not None:
             if len(documents or {}) > 8 or sum(map(len, (documents or {}).values())) > 16384:
                 raise ValueError('document set requires --live-mount')
@@ -405,7 +484,7 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         command = [manager, local_qemu, local_kernel, archive, tmp]
         if installation is not None:
             command.append(installation)
-        with save_channel(tmp, checkpoint, live_mount, documents, settings, metadata, quota):
+        with save_channel(tmp, checkpoint, live_mount, documents, settings, metadata, quota), share_channel(tmp, writable, shared_commit):
             if reserve is not None:
                 receipt_args, on_stopped = reserve()
                 command.extend(receipt_args)

@@ -209,6 +209,10 @@ impl QemuGuestManager {
         let save_socket = paths.state_root.join("documents.sock");
         if disposable && save_socket.try_exists()? {
             command.arg("-serial").arg(format!("unix:{}", save_socket.display()));
+            let share_socket = paths.state_root.join("share.sock");
+            if share_socket.try_exists()? {
+                command.arg("-serial").arg(format!("unix:{}", share_socket.display()));
+            }
         }
         let mut child = command
             .arg("-qmp")

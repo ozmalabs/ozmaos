@@ -163,10 +163,20 @@ if test -s ../ozma-state; then
     exit 0
 fi
 set -- /Shared/*
-test "$#" = 1
-test "$($bb cat "$1")" = approved
-if (printf bad > "$1"); then exit 46; fi
-if $bb rm "$1"; then exit 47; fi
+test "$#" = 2
+for file in "$@"; do
+    if test -w "$file"; then
+        test "$($bb cat "$file")" = draft
+        printf published > "$file"
+        /bin/ozma-share-save "${file##*/}" || exit 48
+        printf denied > "$file"
+        if /bin/ozma-share-save "${file##*/}"; then exit 49; fi
+    else
+        test "$($bb cat "$file")" = approved
+        if (printf bad > "$file"); then exit 46; fi
+    fi
+    if $bb rm "$file"; then exit 47; fi
+done
 for n in 1 2 3 4 5 6 7 8 9; do printf data > "file$n"; done
 $bb mkdir -p drafts/deep drafts/empty
 $bb mv file9 drafts/deep/note
@@ -194,10 +204,24 @@ exit 23
             owner = catalog_api['select'](root, source=pack, generation=generation, digest=digest)['id']
             with catalog_api['catalog'](root) as db:
                 catalog_api['publish_documents'](db, root, owner, 'd' * 32,
-                                                 b'note:617070726f766564\nprivate:ff\n')
+                                                 b'edit:6472616674\nnote:617070726f766564\nprivate:ff\n')
             issued = json.loads(subprocess.check_output(command + ['grant', owner, '1', key, '1', 'note']))
-            with self.assertRaisesRegex(RuntimeError, 'exit=23'):
+            writer = json.loads(subprocess.check_output(command + ['grant', owner, '1', key, '1', 'edit', '--writable']))
+            save = catalog_api['save_shared']
+            attempts = []
+
+            def revoke_after_first(*params):
+                attempts.append(params[-1])
+                result = save(*params)
+                catalog_api['revoke'](root, owner, 1, writer['grant_id'])
+                return result
+
+            with patch.dict(catalog_api['launch'].__globals__, save_shared=revoke_after_first), \
+                    self.assertRaisesRegex(RuntimeError, 'exit=23'):
                 catalog_api['launch'](*args, live_mount=True)
+            self.assertEqual(attempts, [b'published', b'denied'])
+            self.assertEqual(catalog_api['read_documents'](root, owner, 2),
+                             {'edit': b'published', 'note': b'approved', 'private': b'\xff'})
             subprocess.check_output(command + ['revoke', owner, '1', issued['grant_id']])
             self.assertEqual(catalog_api['read_documents'](root, owner, 1)['note'], b'approved')
             usage = json.loads(subprocess.check_output(command + ['usage', key, '1']))
