@@ -32,8 +32,33 @@ Use the generation printed by the first command. The original Type 2 image
 is preserved. The review reports embedded runtime, missing sandbox contract,
 unverified publisher and any unresolved `AppRun` link. `launch=false` and
 empty grants apply to every image. Disable automatic desktop registration
-and embedded updaters. Future execution requires a separately qualified
-sandbox or managed guest and explicit host grants. Type 1 is unsupported.
+and embedded updaters. Type 1 is unsupported.
+
+## Disposable x86-64 AppImage guest experiment
+
+Only use trusted development fixtures. This standalone script exercises the
+upstream Type 2 runtime inside QEMU, independently of inventory review. It
+does not change `ozmad` policy. Supply an independently approved digest,
+generation, development Linux kernel and static BusyBox, as a non-root user:
+
+```sh
+export PYTHONPATH=../ozma-sdk/python
+python3 scripts/qemu-appimage-dev.py viewer.pack "$GENERATION" "$APPROVED_DIGEST" \
+  "$OZMA_KERNEL" "$OZMA_BUSYBOX" --approve-dev-guest
+```
+
+The SDK stages at most 64 MiB. The ephemeral initramfs contains no host
+directories or data disks. QEMU runs TCG with 512 MiB RAM, seccomp sandbox
+options, no NIC and no display. Guest init runs `--appimage-extract-and-run`
+as UID 65534 with no new privileges, private temporary storage and no application
+stdio. The guest watchdog allows eight seconds; the host bounds QEMU to 30
+seconds. Serial status is diagnostic only. A zero exit cannot authorize a
+grant, update or subsequent launch. There is no GUI, persistence, FUSE or
+desktop integration. Dynamic dependencies beyond BusyBox are unavailable.
+
+For the regression, also set `APPIMAGE_TEST_RUNTIME` to a trusted upstream
+x86-64 Type 2 runtime. Unlike inventory tests, this test executes that runtime
+in a VM. Run `python3 -m unittest scripts/test_qemu_appimage_dev.py`.
 
 ## Host-approved offline Flatpak inventory
 

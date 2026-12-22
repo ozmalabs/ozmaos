@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Developer-only disposable x86-64 guest for explicitly approved CLI fixtures."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+from ozma_sdk import Package
+from ozma_sdk.ozmapack_appimage import stage_guest_image
+
+
+INIT = '''#!/bin/sh
+set -eu
+bb=/bin/busybox
+$bb mount -t proc proc /proc
+$bb mount -t devtmpfs devtmpfs /dev
+$bb chmod 600 /dev/ttyS0 /dev/console
+$bb mount -t tmpfs -o size=192m,nosuid,nodev,mode=1777 tmpfs /tmp
+$bb mkdir /tmp/home
+$bb chown 65534:65534 /tmp/home
+$bb chmod 755 /image
+echo 'ozma-guest: starting'
+status=0
+$bb timeout -s KILL 8 $bb su -s /bin/sh -c '
+    cd /tmp/home || exit 125
+    exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin HOME=/tmp/home TMPDIR=/tmp /image --appimage-extract-and-run
+' nobody </dev/null >/dev/null 2>&1 || status=$?
+echo "ozma-guest: exit=$status"
+$bb poweroff -f
+'''
+
+
+def run(pack_path, generation, sha256, kernel, busybox):
+    if os.geteuid() == 0:
+        raise PermissionError('run QEMU as an unprivileged user')
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / 'guest'
+        for name in ('bin', 'dev', 'etc', 'proc', 'tmp'):
+            (root / name).mkdir(parents=True, mode=0o755)
+            (root / name).chmod(0o755)
+        with Package.open(pack_path) as pack:
+            stage_guest_image(pack, root / 'image', generation=generation, sha256=sha256,
+                              architecture='x86_64', max_bytes=64 * 1024 * 1024)
+        shutil.copyfile(busybox, root / 'bin/busybox')
+        (root / 'bin/busybox').chmod(0o755)
+        (root / 'bin/sh').symlink_to('busybox')
+        (root / 'etc/passwd').write_text('root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/tmp/home:/bin/sh\n')
+        (root / 'etc/group').write_text('root:x:0:\nnogroup:x:65534:\n')
+        (root / 'init').write_text(INIT)
+        (root / 'init').chmod(0o755)
+        archive = Path(tmp) / 'initrd'
+        names = sorted(str(p.relative_to(root)) for p in root.rglob('*'))
+        with archive.open('xb') as out:
+            subprocess.run(['cpio', '--quiet', '-o', '-H', 'newc', '--owner=0:0'],
+                           input=('\n'.join(names) + '\n').encode(), cwd=root, stdout=out, check=True)
+        result = subprocess.run([
+            'qemu-system-x86_64', '-no-user-config', '-nodefaults', '-machine', 'q35,accel=tcg',
+            '-m', '512', '-cpu', 'max', '-nic', 'none', '-display', 'none', '-monitor', 'none',
+            '-serial', 'stdio', '-no-reboot', '-sandbox',
+            'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny',
+            '-kernel', str(Path(kernel).resolve()), '-initrd', str(archive),
+            '-append', 'console=ttyS0 quiet panic=-1 rdinit=/init'],
+            cwd=tmp, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True, timeout=30)
+        markers = [line for line in result.stdout.splitlines() if line.startswith(b'ozma-guest:')]
+        if markers != [b'ozma-guest: starting', b'ozma-guest: exit=0']:
+            raise RuntimeError(f'guest did not report success: {markers[:2]!r}')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    for arg in ('pack_path', 'generation', 'sha256', 'kernel', 'busybox'):
+        parser.add_argument(arg)
+    parser.add_argument('--approve-dev-guest', action='store_true', required=True)
+    args = vars(parser.parse_args())
+    del args['approve_dev_guest']
+    run(**args)
+    print('AppImage development guest reported exit 0')
