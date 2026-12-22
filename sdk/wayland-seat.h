@@ -13,6 +13,21 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Keep the build independent of xkbcommon development headers. */
+typedef struct xkb_context xkb_context;
+typedef struct xkb_keymap xkb_keymap;
+typedef struct xkb_state xkb_state;
+extern xkb_context *xkb_context_new(int);
+extern void xkb_context_unref(xkb_context *);
+extern xkb_keymap *xkb_keymap_new_from_string(xkb_context *, const char *, int,
+                                              int);
+extern void xkb_keymap_unref(xkb_keymap *);
+extern xkb_state *xkb_state_new(xkb_keymap *);
+extern void xkb_state_unref(xkb_state *);
+extern int xkb_state_update_key(xkb_state *, uint32_t, int);
+extern uint32_t xkb_state_serialize_mods(xkb_state *, int);
+extern uint32_t xkb_state_serialize_layout(xkb_state *, int);
+
 /* This header is intended to be included once in the compositor translation
  * unit.  Input keysyms use the conventional Tk/X11 names (e.g. A, Left,
  * Return, space). */
@@ -36,6 +51,10 @@ struct ozma_seat_state {
   size_t key_count;
   int32_t mouse_x, mouse_y;
   uint32_t mouse_mask;
+  int32_t origin_x, origin_y;
+  xkb_context *xkb_context;
+  xkb_keymap *xkb_keymap;
+  xkb_state *xkb_state;
 };
 
 static struct ozma_seat_state ozma_seat;
@@ -57,11 +76,46 @@ static void ozma_seat_send_keymap(struct wl_resource *keyboard) {
     return;
   }
   off_t size = lseek(fd, 0, SEEK_END);
-  lseek(fd, 0, SEEK_SET);
+  if (size <= 0 || lseek(fd, 0, SEEK_SET) < 0) {
+    close(fd);
+    wl_resource_post_error(keyboard, 0, "invalid keymap");
+    return;
+  }
+  if (!ozma_seat.xkb_context)
+    /* The staged keymap is self-contained, including on minimal guests. */
+    ozma_seat.xkb_context =
+        xkb_context_new(1); /* XKB_CONTEXT_NO_DEFAULT_INCLUDES */
+  if (ozma_seat.xkb_context && !ozma_seat.xkb_keymap) {
+    char *map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map != MAP_FAILED) {
+      if (!map[size - 1])
+        ozma_seat.xkb_keymap =
+            xkb_keymap_new_from_string(ozma_seat.xkb_context, map, 1, 0);
+      munmap(map, size);
+    }
+  }
+  if (ozma_seat.xkb_keymap && !ozma_seat.xkb_state)
+    ozma_seat.xkb_state = xkb_state_new(ozma_seat.xkb_keymap);
+  if (!ozma_seat.xkb_state) {
+    close(fd);
+    wl_resource_post_error(keyboard, 0, "cannot load keymap");
+    return;
+  }
   wl_keyboard_send_keymap(keyboard, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, size);
   close(fd);
   if (wl_resource_get_version(keyboard) >= 4)
     wl_keyboard_send_repeat_info(keyboard, 25, 500);
+}
+
+static void ozma_seat_send_modifiers(struct wl_resource *keyboard) {
+  if (!ozma_seat.xkb_state)
+    return;
+  wl_keyboard_send_modifiers(
+      keyboard, ozma_seat_serial(),
+      xkb_state_serialize_mods(ozma_seat.xkb_state, 1),
+      xkb_state_serialize_mods(ozma_seat.xkb_state, 2),
+      xkb_state_serialize_mods(ozma_seat.xkb_state, 4),
+      xkb_state_serialize_layout(ozma_seat.xkb_state, 128));
 }
 
 static void forget_device(struct wl_resource *resource) {
@@ -125,9 +179,10 @@ static void ozma_seat_get_pointer(struct wl_client *client,
   if (ozma_seat.focus && wl_resource_get_client(ozma_seat.focus) == client) {
     uint32_t serial = ozma_seat_serial();
     c->pointer_serial = serial;
-    wl_pointer_send_enter(c->pointer, serial, ozma_seat.focus,
-                          wl_fixed_from_int(ozma_seat.mouse_x),
-                          wl_fixed_from_int(ozma_seat.mouse_y));
+    wl_pointer_send_enter(
+        c->pointer, serial, ozma_seat.focus,
+        wl_fixed_from_int(ozma_seat.mouse_x - ozma_seat.origin_x),
+        wl_fixed_from_int(ozma_seat.mouse_y - ozma_seat.origin_y));
   }
 }
 
@@ -152,10 +207,12 @@ static void ozma_seat_get_keyboard(struct wl_client *client,
     wl_array_init(&keys);
     for (size_t i = 0; i < ozma_seat.key_count; ++i) {
       uint32_t *key = wl_array_add(&keys, sizeof *key);
-      if (key) *key = ozma_seat.keys[i];
+      if (key)
+        *key = ozma_seat.keys[i];
     }
     wl_keyboard_send_enter(c->keyboard, ozma_seat_serial(), ozma_seat.focus,
                            &keys);
+    ozma_seat_send_modifiers(c->keyboard);
     wl_array_release(&keys);
   }
 }
@@ -218,6 +275,7 @@ static void seat_focus(struct wl_resource *surface) {
             *p = ozma_seat.keys[i];
         }
         wl_keyboard_send_enter(c->keyboard, ozma_seat_serial(), surface, &keys);
+        ozma_seat_send_modifiers(c->keyboard);
         wl_array_release(&keys);
       }
     }
@@ -229,9 +287,10 @@ static void seat_focus(struct wl_resource *surface) {
                          wl_resource_get_client(c->resource)) {
         uint32_t s = ozma_seat_serial();
         c->pointer_serial = s;
-        wl_pointer_send_enter(c->pointer, s, surface,
-                              wl_fixed_from_int(ozma_seat.mouse_x),
-                              wl_fixed_from_int(ozma_seat.mouse_y));
+        wl_pointer_send_enter(
+            c->pointer, s, surface,
+            wl_fixed_from_int(ozma_seat.mouse_x - ozma_seat.origin_x),
+            wl_fixed_from_int(ozma_seat.mouse_y - ozma_seat.origin_y));
       }
     }
   }
@@ -248,14 +307,27 @@ static uint32_t ozma_keycode(const char *s) {
     if (*s >= '0' && *s <= '9')
       return *s == '0' ? 11 : *s - '1' + 2;
   }
+  if (s[0] && !s[1] && strchr("!@#$%^&*()_+{}|:\"<>?~", s[0])) {
+    static const char *plain = "1234567890-=[]\\;',./`";
+    static const char *shift = "!@#$%^&*()_+{}|:\"<>?~";
+    const char *p = strchr(shift, s[0]);
+    if (p)
+      return ozma_keycode((char[]){plain[p - shift], 0});
+  }
   static const struct {
     const char *name;
     unsigned code;
-  } keys[] = {{"space", 57},     {"Return", 28},    {"Escape", 1},
-              {"Tab", 15},       {"BackSpace", 14}, {"Left", 105},
-              {"Right", 106},    {"Up", 103},       {"Down", 108},
-              {"Delete", 111},   {"Shift_L", 42},   {"Shift_R", 54},
-              {"Control_L", 29}, {"Alt_L", 56}};
+  } keys[] = {
+      {"space", 57},     {"Return", 28},    {"Escape", 1},      {"Tab", 15},
+      {"BackSpace", 14}, {"Left", 105},     {"Right", 106},     {"Up", 103},
+      {"Down", 108},     {"Delete", 111},   {"Shift_L", 42},    {"Shift_R", 54},
+      {"Control_L", 29}, {"Control_R", 97}, {"Alt_L", 56},      {"Alt_R", 100},
+      {"Super_L", 125},  {"Super_R", 126},  {"Caps_Lock", 58},  {"F1", 59},
+      {"F2", 60},        {"F3", 61},        {"F4", 62},         {"F5", 63},
+      {"F6", 64},        {"F7", 65},        {"F8", 66},         {"F9", 67},
+      {"F10", 68},       {"F11", 87},       {"F12", 88},        {"Home", 102},
+      {"End", 107},      {"Page_Up", 104},  {"Page_Down", 109}, {"Insert", 110},
+      {"Pause", 119}};
   for (size_t i = 0; i < sizeof keys / sizeof *keys; i++)
     if (!strcmp(keys[i].name, s))
       return keys[i].code;
@@ -277,8 +349,9 @@ static void seat_input(const char *line) {
                      link) if (c->pointer && ozma_seat.focus &&
                                wl_resource_get_client(c->resource) ==
                                    wl_resource_get_client(ozma_seat.focus)) {
-      wl_pointer_send_motion(c->pointer, time, wl_fixed_from_int(x),
-                             wl_fixed_from_int(y));
+      wl_pointer_send_motion(c->pointer, time,
+                             wl_fixed_from_int(x - ozma_seat.origin_x),
+                             wl_fixed_from_int(y - ozma_seat.origin_y));
       for (unsigned b = 0; b < 3; b++)
         if (((old ^ mask) & (1u << b)) != 0) {
           uint32_t serial = ozma_seat_serial();
@@ -297,9 +370,16 @@ static void seat_input(const char *line) {
     return;
   }
   char state[8];
-  if (sscanf(line, "key %7s %63s %15s", state, arg, extra) != 2)
-    return;
-  uint32_t code = ozma_keycode(arg);
+  uint32_t code;
+  if (sscanf(line, "code %7s %u %15s", state, &mask, extra) == 2) {
+    if (mask < 1 || mask > 255)
+      return;
+    code = mask;
+  } else {
+    if (sscanf(line, "key %7s %63s %15s", state, arg, extra) != 2)
+      return;
+    code = ozma_keycode(arg);
+  }
   if (!code)
     return;
   int down = !strcmp(state, "down");
@@ -320,6 +400,9 @@ static void seat_input(const char *line) {
   }
   if (down == found)
     return;
+  if (ozma_seat.xkb_state) {
+    xkb_state_update_key(ozma_seat.xkb_state, code + 8, down ? 1 : 0);
+  }
   if (!ozma_seat.focus)
     return;
   struct ozma_seat_client *c;
@@ -331,6 +414,18 @@ static void seat_input(const char *line) {
                            code,
                            down ? WL_KEYBOARD_KEY_STATE_PRESSED
                                 : WL_KEYBOARD_KEY_STATE_RELEASED);
+  if (ozma_seat.focus) {
+    wl_list_for_each(c, &ozma_seat.clients,
+                     link) if (c->keyboard &&
+                               wl_resource_get_client(c->resource) ==
+                                   wl_resource_get_client(ozma_seat.focus))
+        ozma_seat_send_modifiers(c->keyboard);
+  }
+}
+
+static void seat_origin(int x, int y) {
+  ozma_seat.origin_x = x;
+  ozma_seat.origin_y = y;
 }
 
 #endif

@@ -218,15 +218,28 @@ impl QemuGuestManager {
                 });
             }
             let display = paths.state_root.join("display.sock");
+            let clipboard = paths.state_root.join("clipboard.sock");
+            let virtio =
+                display.try_exists()? && paths.state_root.join("display.virtio").try_exists()?;
+            if virtio || clipboard.try_exists()? {
+                command.args(["-device", "virtio-serial-pci,id=ozbus"]);
+            }
+            if clipboard.try_exists()? {
+                command
+                    .arg("-chardev")
+                    .arg(format!("socket,id=ozclip,path={}", clipboard.display()))
+                    .args([
+                        "-device",
+                        "virtserialport,bus=ozbus.0,nr=2,chardev=ozclip,name=org.ozma.clipboard",
+                    ]);
+            }
             if display.try_exists()? {
                 // Reserve the four ISA UARTs so the PCI display port is always ttyS4.
                 command
                     .arg("-chardev")
                     .arg(format!("socket,id=ozdisplay,path={}", display.display()));
-                if paths.state_root.join("display.virtio").try_exists()? {
+                if virtio {
                     command.args([
-                        "-device",
-                        "virtio-serial-pci,id=ozbus",
                         "-device",
                         "virtserialport,bus=ozbus.0,nr=1,chardev=ozdisplay,name=org.ozma.display",
                     ]);

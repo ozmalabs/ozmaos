@@ -13,6 +13,12 @@ spec.loader.exec_module(graphics)
 
 
 class GraphicsChannelTests(unittest.TestCase):
+    def test_evdev_code_bounds(self):
+        for packet in (b'code down 1\n', b'code up 255\n'):
+            self.assertTrue(graphics._valid_input(packet))
+        for packet in (b'code down 0\n', b'code up 256\n', b'code up -2\n', b'code down 1\nextra'):
+            self.assertFalse(graphics._valid_input(packet))
+
     def connect(self, base):
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         client.connect(str(base / 'display.sock'))

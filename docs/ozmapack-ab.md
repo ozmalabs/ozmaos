@@ -143,6 +143,14 @@ The experimental artifact digest is SHA-256 of the complete distributed
 
 ## Qualification order
 
+On a dedicated Linux UEFI/TPM2 lab target, run `python3 scripts/ozmapack_hardware_preflight.py LABEL_A LABEL_B LABEL_RECOVERY`
+with the actual GPT partition labels. This reads the firmware SecureBoot flag,
+TPM major version and distinct block device numbers. An exit status of zero
+means only that these prerequisites are visible. The check cannot establish
+device ownership, prove independent recovery, appraise the boot chain or
+authorize writes. `hardware_qualified` stays false until a separate hardware
+qualification record is reviewed. No device is opened for writing.
+
 Start with offline full releases. Boot each slot with its peer absent. Inject
 power loss during staging, selection, attempt accounting, state migration,
 commit and floor advancement. Check signed QEMU boots in both directions,

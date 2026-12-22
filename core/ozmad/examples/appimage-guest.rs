@@ -257,8 +257,79 @@ fn snapshot_at(
     }
 }
 
+// Keep restart scheduling decisions small and independent of catalog I/O so
+// the host catalog can use this executable as the single policy authority.
+fn restart_delay(base_seconds: u64, retry_index: u64) -> Option<u64> {
+    if !(1..=3).contains(&retry_index) {
+        return None;
+    }
+    base_seconds.checked_mul(1 << (retry_index - 1))
+}
+
+fn restart_status(
+    attempts: u64,
+    index: u64,
+    code: i64,
+    health_stop: bool,
+    stop_requested: bool,
+    oom: bool,
+) -> Result<&'static str, &'static str> {
+    if attempts > 3 || index > attempts {
+        return Err("invalid restart attempt");
+    }
+    if stop_requested && !health_stop {
+        return Ok("stopped");
+    }
+    if code == 0 && !health_stop {
+        return Ok("success");
+    }
+    if code >= 124 || oom {
+        return Ok("failed");
+    }
+    if index == attempts {
+        return Ok(if index > 0 { "suspended" } else { "failed" });
+    }
+    Ok("retry-scheduled")
+}
+
+fn restart_cli(args: &[std::ffi::OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    use std::io::Write;
+    if args
+        .first()
+        .is_none_or(|arg| arg != "restart-delay" && arg != "restart-decision")
+    {
+        return Ok(false);
+    }
+    let number = |arg: &std::ffi::OsString| -> Result<u64, Box<dyn std::error::Error>> {
+        Ok(arg.to_str().ok_or("invalid integer")?.parse()?)
+    };
+    match args {
+        [op, base, index] if op == "restart-delay" => {
+            let delay = restart_delay(number(base)?, number(index)?).ok_or("restart delay overflow")?;
+            serde_json::to_writer(std::io::stdout().lock(), &serde_json::json!({"delay_seconds": delay}))?;
+            std::io::stdout().write_all(b"\n")?;
+        }
+        [op, attempts, index, code, health, requested, oom] if op == "restart-decision" => {
+            let attempts = number(attempts)?;
+            let index = number(index)?;
+            let code = code.to_str().ok_or("invalid exit code")?.parse::<i64>()?;
+            let flag = |arg: &std::ffi::OsString| -> Result<bool, Box<dyn std::error::Error>> {
+                match arg.to_str() { Some("true") => Ok(true), Some("false") => Ok(false), _ => Err("expected true or false".into()) }
+            };
+            let status = restart_status(attempts, index, code, flag(health)?, flag(requested)?, flag(oom)?)?;
+            serde_json::to_writer(std::io::stdout().lock(), &serde_json::json!({"status": status}))?;
+            std::io::stdout().write_all(b"\n")?;
+        }
+        _ => return Err("usage: restart-delay BASE_SECONDS RETRY_INDEX | restart-decision ATTEMPTS INDEX EXIT_CODE HEALTH_STOP STOP_REQUESTED OOM".into()),
+    }
+    Ok(true)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if restart_cli(&args)? {
+        return Ok(());
+    }
     if let [op, root, key, version, token] = args.as_slice() {
         if op == "documents" || op == "sealed-documents" {
             let cipher = if op == "sealed-documents" {
@@ -435,7 +506,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_change, encode_change, settings, valid_snapshot, HEADER};
+    use super::{
+        apply_change, encode_change, restart_delay, restart_status, settings, valid_snapshot,
+        HEADER,
+    };
+
+    #[test]
+    fn restart_policy_matches_catalog_schedule_and_decisions() {
+        assert_eq!(restart_delay(3, 1), Some(3));
+        assert_eq!(restart_delay(3, 2), Some(6));
+        assert_eq!(restart_delay(3, 3), Some(12));
+        assert_eq!(restart_delay(3, 0), None);
+        assert_eq!(
+            restart_status(2, 1, 1, false, false, false),
+            Ok("retry-scheduled")
+        );
+        assert_eq!(
+            restart_status(2, 2, 1, false, false, false),
+            Ok("suspended")
+        );
+        assert_eq!(restart_status(2, 1, 0, false, false, false), Ok("success"));
+        assert_eq!(restart_status(2, 1, 1, false, true, false), Ok("stopped"));
+        assert_eq!(restart_status(2, 1, 1, false, false, true), Ok("failed"));
+        assert_eq!(restart_status(0, 0, 1, false, false, false), Ok("failed"));
+        assert!(restart_status(4, 0, 0, false, false, false).is_err());
+    }
 
     #[test]
     fn bounded_delta_round_trip_and_damage() {

@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -29,7 +30,15 @@ class Guest(unittest.TestCase):
     def test_wayland_seat(self):
         self.wayland_fixture(Path(__file__).resolve().parents[1] / 'target/wayland-input-test', True)
 
-    def wayland_fixture(self, client, input_test):
+    @unittest.skipUnless(os.getenv('OZMA_QT_CLIENT'), 'requires Qt analogclock and Qt5 profile')
+    def test_qt(self):
+        self.wayland_fixture(Path(os.environ['OZMA_QT_CLIENT']), False, 'qt')
+
+    @unittest.skipUnless(os.getenv('OZMA_GTK_CLIENT'), 'requires gtk-builder-tool and GTK3 profile')
+    def test_gtk(self):
+        self.wayland_fixture(Path(os.environ['OZMA_GTK_CLIENT']), False, 'gtk')
+
+    def wayland_fixture(self, client, input_test, toolkit=None):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             tree = work / 'AppDir'
@@ -45,7 +54,11 @@ pid=$!
 wait "$pid"
 ''')
             if input_test:
-                script.write_text('#!/bin/sh\nexec "${0%/*}/client"\n')
+                script.write_text('#!/bin/sh\nset -e\n/bin/ozma-paste > /tmp/text\n/bin/ozma-copy < /tmp/text\nexec "${0%/*}/client"\n')
+            if toolkit:
+                (tree / 'sample.ui').write_text('<interface><object class="GtkWindow" id="window"><child><object class="GtkButton" id="button"><property name="label">Ozma</property><property name="visible">True</property></object></child></object></interface>')
+                args = 'preview "${0%/*}/sample.ui"' if toolkit == 'gtk' else ''
+                script.write_text('#!/bin/sh\n"${0%/*}/client" ' + args + ' &\npid=$!\n/bin/busybox sleep 15\n/bin/busybox kill -TERM "$pid" || exit 55\nwait "$pid"\nexit 0\n')
             script.chmod(0o755)
             subprocess.run(['mksquashfs', tree, work / 'fs', '-quiet', '-no-progress', '-processors', '1'], check=True)
             image = work / 'app'
@@ -61,17 +74,36 @@ wait "$pid"
             def inject(args, **kwargs):
                 if input_test and Path(args[0]).name == 'appimage-guest' and args[1] not in ('documents','sealed-documents'):
                     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
-                        for packet in (b'key down a\n', b'mouse 12 34 0\n'):
+                        for packet in (b'key down Shift_L\n', b'code down 30\n', b'mouse 12 34 1\n',
+                                       b'mouse 22 44 1\n', b'mouse 22 44 0\n'):
                             sender.sendto(packet, str(display / 'input.sock'))
                 return spawn(args, **kwargs)
-            with patch('subprocess.run', side_effect=inject):
+            (work / 'text').write_bytes('Héllo\n'.encode())
+            options = dict(paste_file=work / 'text', copy_to=work / 'copy') if input_test else {}
+            replace = os.replace
+            stamps = []
+            def observe(src, dest, *args, **kwargs):
+                replace(src, dest, *args, **kwargs)
+                if dest == display / 'frame.ppm':
+                    stamps.append(time.monotonic())
+            with patch('subprocess.run', side_effect=inject), patch('os.replace', side_effect=observe):
                 catalog_api['launch'](root, key, 1, os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'],
-                                      display_dir=display, wayland=True)
+                                      display_dir=display, wayland=True, **options)
+            if input_test:
+                self.assertEqual((work / 'copy').read_bytes(), (work / 'text').read_bytes())
             frame = (display / 'frame.ppm').read_bytes()
-            self.assertEqual(frame[:15], b'P6\n640 400\n255\n')
-            self.assertEqual(len(frame), 768015)
+            w,h = map(int, os.getenv('OZMA_OUTPUT','640x400').split('x'))
+            self.assertEqual(frame[:15], f'P6\n{w} {h}\n255\n'.encode())
+            self.assertEqual(len(frame), 15+3*w*h)
+            if input_test:
+                for x,y,color in [(25,25,b'\xff\0\0'), (33,41,b'\0\xff\0'), (90,90,b'\0\0\0')]:
+                    start = 15+3*(y*w+x)
+                    self.assertEqual(frame[start:start+3], color)
             if not input_test:
                 self.assertGreater(len(set(frame[15:])), 3)
+            if not input_test and not toolkit and os.getenv('OZMA_MEASURE_DISPLAY'):
+                self.assertGreaterEqual(len(stamps), 2)
+                print(f'{len(stamps)} frames: {(len(stamps)-1)/(stamps[-1]-stamps[0]):.2f} fps between first and last publication')
 
     @unittest.skipUnless(os.getenv('OZMA_TEST_CGROUP_ROOT'), 'requires cgroup delegation')
     def test_health_restart_display_input(self):

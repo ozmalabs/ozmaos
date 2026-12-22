@@ -97,6 +97,9 @@ def view(directory: Path, title: str) -> None:
             pass
 
     def key(event, state: str) -> None:
+        if os.getenv("OZMA_EVDEV_KEYS") == "1" and 9 <= event.keycode <= 263:
+            send(f"code {state} {event.keycode - 8}\n")
+            return
         symbol = event.keysym
         if KEYSYM.fullmatch(symbol):
             send(f'key {state} {symbol}\n')

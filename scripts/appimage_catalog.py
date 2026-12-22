@@ -2013,9 +2013,12 @@ def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=F
         policy = restart_state(db, key)
     if policy['suspended']:
         raise RuntimeError('restart suspended; reset with set-restart')
+    manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
+    def decide(operation, *values):
+        return json.loads(subprocess.check_output([manager, operation, *(str(v).lower() for v in values)], timeout=5))
     for index in range(policy['attempts'] + 1):
         if index:
-            time.sleep(policy['backoff_seconds'] * 2**(index - 1))
+            time.sleep(decide('restart-delay', policy['backoff_seconds'], index)['delay_seconds'])
         execution_id = secrets.token_hex(16)
         code = launch(root, key, revision, kernel, busybox, cgroup_root=cgroup_root, live_mount=live_mount,
                       **({'wayland': True} if wayland else {}),
@@ -2033,22 +2036,18 @@ def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=F
                 raise RuntimeError('missing confirmed guest completion')
             db.execute('UPDATE guest_history SET exit_code=? WHERE seq=?', (code, sample['seq']))
             result = dict(attempts=index+1, exit_code=code, execution_id=execution_id)
-            if sample['stop_requested_at'] is not None and not sample['health_stop']:
-                return dict(result, status='stopped')
-            if code == 0 and not sample['health_stop']:
-                return dict(result, status='success')
-            if code >= 124 or json.loads(sample['stats']).get('oom_kill'):
-                return dict(result, status='failed')
-            if index == policy['attempts']:
-                if index:
+            status = decide('restart-decision', policy['attempts'], index, code, bool(sample['health_stop']),
+                            sample['stop_requested_at'] is not None, bool(json.loads(sample['stats']).get('oom_kill')))['status']
+            if status != 'retry-scheduled':
+                if status == 'suspended':
                     db.execute('UPDATE restart_profiles SET suspended=1 WHERE id=?', (key,))
                     event(db, key, execution_id, 'suspended')
-                return dict(result, status='suspended' if index else 'failed')
+                return dict(result, status=status)
             event(db, key, execution_id, 'retry-scheduled')
             policy = current
 
 
-def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False):
+def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False, paste_file=None, copy_to=None):
     module = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))
     runner = module['run']
     execution_id = supervision[1] if supervision else secrets.token_hex(16)
@@ -2187,6 +2186,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
     try:
         runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
                kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
+               **({'paste_file': paste_file} if paste_file is not None else {}),
+               **({'copy_to': copy_to} if copy_to is not None else {}),
                **({'wayland': True} if wayland else {}),
                checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
                **({'display_dir': display_dir} if display_dir is not None else {}),
@@ -2352,6 +2353,9 @@ if __name__ == '__main__':
             cmd.add_argument('--display-dir', type=Path)
             cmd.add_argument('--wayland', action='store_true')
             cmd.add_argument('--live-mount', action='store_true')
+            if action == 'run':
+                cmd.add_argument('--paste-file', type=Path)
+                cmd.add_argument('--copy-to', type=Path)
             cmd.add_argument('--cgroup-root', type=Path, required=action == 'supervise')
             cmd.add_argument('kernel')
             cmd.add_argument('busybox')

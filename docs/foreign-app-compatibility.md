@@ -838,8 +838,8 @@ exit 0
 ```
 
 The helper signals readiness over ttyS3 and blocks until the broker sends
-the request. Early requests remain queued. The existing eight-second AppRun
-watchdog still applies. The helper does not signal arbitrary processes or
+the request. Early requests remain queued. The AppRun watchdog remains active
+(eight seconds, or 24 for Wayland). The helper does not signal arbitrary processes or
 force termination. Cooperative recovery needs a valid receipt and an empty group.
 `telemetry-history` links recovered constrained runs to their execution IDs
 and `stop_requested_at` Unix timestamps. A timestamp does not prove that the
@@ -1050,7 +1050,7 @@ frames and uses integer zoom from 1× to 4×. Input is best effort. The UART
 can be slow for large raw frames. Raw helpers and the Wayland compositor
 are alternative producers. Do not drive the same display from both.
 
-### Single-window Wayland guest
+### Wayland development guest
 
 On an x86-64 glibc development host, install a C compiler, libwayland-dev,
 wayland-protocols, wayland-scanner, zlib development headers, libxkbcommon,
@@ -1069,13 +1069,45 @@ library, a US keymap and one font in the disposable initramfs. The builder
 only runs `ldd` on trusted system libraries and the local compositor. Review
 licensing before redistributing a runtime. The guest compositor and application
 run as the same unprivileged guest account. The client's normal Wayland socket
-stays inside the VM. A single xdg-shell toplevel may present XRGB8888 or
-premultiplied ARGB8888 shared memory up to 640×400 on a black canvas.
-Basic US key codes and pointer input are supported. This prototype lacks full
-modifier handling, multiple surfaces, popups, clipboard, GPU buffers, X11 and
-toolkit dependency resolution. The eight-second watchdog still applies.
-For the two QEMU regressions set `OZMA_WAYLAND_CLIENT` to a trusted
-`weston-simple-shm` binary after building the runtime and input fixture.
+stays inside the VM. The compositor supports up to 16 surfaces including
+cursor surfaces, stacked toplevels, click-to-raise and simple anchored popups.
+It samples XRGB8888 or premultiplied ARGB8888 shared memory at integer buffer
+scales 1–4, clipping to the output. Select `OZMA_OUTPUT=320x200`, `640x400`
+(default) or `800x600` at launch. The output is fixed during a run. Client
+move requests and right/bottom edge resize requests use pointer button serials.
+Popup gravity, grabs, full transient window policy, IMEs, GPU buffers, X11 and
+drag-and-drop remain unsupported. The optional graphical watchdog allows 24
+seconds for toolkit startup. A 40 ms timer coalesces damage; one background
+writer compresses and sends a frame at a time. Input shares the acknowledgement
+stream, so a slow receiver also delays input.
+
+Choose `OZMA_WAYLAND_PROFILE=minimal` (default), `gtk3`, `qt5` or `both` at
+build time. The latter profiles assume Ubuntu x86-64 system paths, GTK 3,
+GLib schemas, shared MIME data and/or Qt 5 Widgets with the Qt Wayland platform
+and xdg-shell plugins. They stage trusted system dependencies only. Choose a
+single XKB layout with e.g. `OZMA_XKB_LAYOUT=de` at build time. Set
+`OZMA_EVDEV_KEYS=1` on the Tk viewer for an X11 evdev keycode map (offset 8).
+The guest sends XKB modifier state and advertises client-side repeat.
+
+For QEMU tests set `OZMA_WAYLAND_CLIENT` to `weston-simple-shm`,
+`OZMA_GTK_CLIENT` to `gtk-builder-tool` and `OZMA_QT_CLIENT` to the Qt 5
+Widgets analogclock example after building `both`. `OZMA_MEASURE_DISPLAY=1`
+prints host frame publication rate during the Weston fixture. The toolkit
+fixtures validate rendered pixels and terminate the applications after 15 seconds.
+
+### Explicit clipboard transfer
+
+The catalog's `run` command accepts `--paste-file INPUT` and `--copy-to NEW_FILE`
+independently. The guest can read the supplied text once with `/bin/ozma-paste`
+and publish once with `/bin/ozma-copy` on stdin. Each transfer allows 4096 UTF-8
+bytes, including tabs and newlines. The output must be new and is created with
+mode 0600. Choose a private destination and treat received text as untrusted.
+No port is attached by default. This cooperative protocol on virtio port 2
+does not read a desktop clipboard or forward Wayland selection offers.
+
+The release `appimage-guest` binary now decides restart delays and exit outcomes.
+Rebuild it before running the catalog. Python owns transaction checks, persistence
+and dispatch; the Rust policy helper receives no catalog paths or guest data.
 
 `python3 scripts/appimage_manager.py "$CATALOG"` opens a separate local
 console to inspect jobs, health and memory, queue or disable snapshot-mode
@@ -1166,7 +1198,7 @@ The SDK stages at most 64 MiB. The ephemeral initramfs contains no host
 directories or data disks. QEMU runs TCG with 512 MiB RAM by default, seccomp sandbox
 options, no NIC and no display. Guest init runs `--appimage-extract-and-run`
 as UID 65534 with no new privileges, private temporary storage and no application
-stdio. The guest watchdog allows eight seconds; the workload runner allows 60
+stdio. The guest watchdog allows eight seconds (24 for Wayland); the workload runner allows 60
 seconds. The manager checks the serial file against a 256 KiB limit and
 rejects excess output. Guest status and settings are untrusted. A zero exit cannot authorize a
 grant, update or subsequent launch. There is no GUI, general home persistence, FUSE or
@@ -1195,7 +1227,9 @@ binds the checked repository ref and commit to the resulting pack generation
 for operator review. It grants no launch rights. A later generic inventory
 review cannot reconstruct source verification from the pack alone. With the
 additional pin the pack includes `compat:flatpak-runtime`, a nested OzmaPack.
-Extensions, recursive dependencies and execution remain unresolved.
+Optional `extension_commits` maps declared direct extension refs to approved
+commit hashes. The importer checks the signed owner and embeds each extension
+as a nested pack. Recursive dependencies and execution remain unresolved.
 
 ## Offline Snap signature verification
 
@@ -1208,6 +1242,10 @@ Supply a detached OpenPGP signature and independently pinned signing key.
 The SDK checks the exact bytes using `gpgv` and inspects `meta/snap.yaml`
 using `unsquashfs`. This is inert operator-approved import only. It does
 not verify Snap Store assertions or authorize installation or execution.
+
+For Store-signed images use the SDK's separate `import_store_snap` API and
+`tools/snap-assertions` helper. Pin the expected name and Snap ID independently.
+The offline assertion stream cannot establish freshness or current revocation.
 
 ## Provider design and research
 

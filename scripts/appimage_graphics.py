@@ -74,6 +74,9 @@ def _read_exact(conn, count, stop=None):
 
 
 def _valid_input(data, width=WIDTH, height=HEIGHT):
+    code = re.fullmatch(rb'code (?:down|up) ([1-9][0-9]{0,2})\n', data)
+    if code:
+        return int(code[1]) <= 255
     if _KEY.fullmatch(data):
         return True
     match = _MOUSE.fullmatch(data)

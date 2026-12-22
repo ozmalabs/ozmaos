@@ -487,6 +487,17 @@ if test -x /bin/ozma-frame; then
     $bb chmod 600 /dev/ozdisplay
     $bb chown 65534:65534 /dev/ozdisplay
 fi
+if test -f /virtio-clipboard; then
+    count=0
+    until test -c /dev/vport0p2; do
+        count=$((count+1))
+        if test "$count" -gt 100; then echo 'ozma-guest: missing clipboard port'; $bb poweroff -f; exit 1; fi
+        $bb usleep 20000
+    done
+    $bb ln -s /dev/vport0p2 /dev/ozclipboard
+    $bb chmod 600 /dev/ozclipboard
+    $bb chown 65534:65534 /dev/ozclipboard
+fi
 if test -x /bin/ozma-share-save; then
     $bb stty -F /dev/ttyS2 raw -echo 115200 min 0 time 40
     $bb chmod 600 /dev/ttyS2
@@ -520,7 +531,7 @@ $bb chmod 755 /image
 if test -x /bin/ozma-wayland; then
     $bb mkdir -m 700 /tmp/wayland
     $bb chown 65534:65534 /tmp/wayland
-    $bb su -s /bin/sh -c 'exec /bin/busybox setpriv --nnp /bin/busybox env -i XDG_RUNTIME_DIR=/tmp/wayland /bin/ozma-wayland' nobody </dev/null >/dev/null 2>&1 &
+    $bb su -s /bin/sh -c 'exec /bin/busybox setpriv --nnp /bin/busybox env -i OZMA_OUTPUT=GUEST_OUTPUT XDG_RUNTIME_DIR=/tmp/wayland /bin/ozma-wayland' nobody </dev/null >/dev/null 2>&1 &
     count=0
     until test -S /tmp/wayland/wayland-0; do
         count=$((count+1))
@@ -535,10 +546,10 @@ if test -x /bin/ozma-share-save; then
 fi
 echo 'ozma-guest: starting'
 status=0
-$bb timeout -s KILL 8 $bb su -s /bin/sh -c '
+$bb timeout -s KILL GUEST_TIMEOUT $bb su -s /bin/sh -c '
     cd /tmp/home || exit 125
     if test -x /bin/ozma-wayland; then
-        exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin HOME=/tmp/home TMPDIR=/tmp XDG_RUNTIME_DIR=/tmp/wayland WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland /image --appimage-extract-and-run
+        exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin HOME=/tmp/home TMPDIR=/tmp XDG_RUNTIME_DIR=/tmp/wayland WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 QT_QPA_PLATFORM=wayland QT_WAYLAND_DISABLE_WINDOWDECORATION=1 QT_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt5/plugins /image --appimage-extract-and-run
     fi
     exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin HOME=/tmp/home TMPDIR=/tmp /image --appimage-extract-and-run
 ' nobody </dev/null >/dev/null 2>&1 || status=$?
@@ -596,7 +607,7 @@ def staging_parent():
     return parent
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None, wayland=False):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None, wayland=False, paste_file=None, copy_to=None):
     if wayland and display_dir is None:
         raise ValueError('--wayland requires --display-dir')
     if type(memory_mib) is not int or memory_mib not in (512, 768, 1024):
@@ -634,7 +645,10 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         (root / 'bin/sh').symlink_to('busybox')
         (root / 'etc/passwd').write_text('root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/tmp/home:/bin/sh\n')
         (root / 'etc/group').write_text('root:x:0:\nnogroup:x:65534:\n')
-        (root / 'init').write_text(INIT)
+        mode = os.getenv('OZMA_OUTPUT', '640x400')
+        if mode not in ('320x200', '640x400', '800x600'):
+            raise ValueError('unsupported output mode')
+        (root / 'init').write_text(INIT.replace('GUEST_OUTPUT', mode).replace('GUEST_TIMEOUT', '24' if wayland else '8'))
         if wayland:
             runtime = Path(__file__).resolve().parents[1] / 'target/wayland-runtime'
             if not (runtime / 'bin/ozma-wayland').is_file():
@@ -663,6 +677,17 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         if stop_requested is not None:
             (root / 'bin/ozma-wait-stop').write_text(WAIT_STOP)
             (root / 'bin/ozma-wait-stop').chmod(0o755)
+        channel = runpy.run_path(str(Path(__file__).with_name('appimage_clipboard.py')))
+        paste = None
+        if paste_file is not None:
+            with Path(paste_file).open('rb') as stream:
+                paste = stream.read(4097).decode('utf-8')
+        if paste_file is not None or copy_to is not None:
+            (root / 'bin/ozma-copy').write_text(channel['COPY'])
+            (root / 'bin/ozma-copy').chmod(0o755)
+            (root / 'bin/ozma-paste').write_text(channel['PASTE'])
+            (root / 'bin/ozma-paste').chmod(0o755)
+            (root / 'virtio-clipboard').touch()
         if ready_notify is not None or heartbeat_notify is not None:
             (root / 'bin/ozma-ready').write_text(APP_READY)
             (root / 'bin/ozma-ready').chmod(0o755)
@@ -742,7 +767,8 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         if installation is not None:
             command.append(installation)
         with (save_channel(tmp, checkpoint, live_mount, documents, settings, metadata, quota),
-              share_channel(tmp, writable, shared_commit, shared_refresh), graphics['display_channel'](tmp, display_dir)):
+              share_channel(tmp, writable, shared_commit, shared_refresh), graphics['display_channel'](tmp, display_dir),
+              channel['clipboard_channel'](tmp, paste, copy_to)):
             if reserve is not None:
                 receipt_args, on_stopped = reserve()
                 command.extend(receipt_args)

@@ -20,8 +20,9 @@ def import_approved(source, destination, approval, keyring):
     if len(data) > 4096:
         raise ValueError('oversized approval')
     pins = json.loads(data, object_pairs_hook=unique)
-    if (not isinstance(pins, dict) or set(pins) - {'runtime_commit'} != {'ref', 'commit', 'keyring_sha256'}
-            or not all(isinstance(v, str) and v for v in pins.values())):
+    if (not isinstance(pins, dict) or set(pins) - {'runtime_commit','extension_commits'} != {'ref', 'commit', 'keyring_sha256'}
+            or not isinstance(pins.get('extension_commits', {}), dict)
+            or not all(isinstance(v, str) and v for k,v in pins.items() if k != 'extension_commits')):
         raise ValueError('expected exact source approval')
     result = import_app(source, destination, keyring=keyring, **pins)
     return dict(generation=result['generation'], source=result['upstream'],
