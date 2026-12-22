@@ -22,6 +22,50 @@ catalog_api = runpy.run_path(str(Path(__file__).with_name('appimage_catalog.py')
 class Guest(unittest.TestCase):
     @unittest.skipUnless(os.getenv('OZMA_TEST_CGROUP_ROOT'),
                          'requires delegated cgroup-v2 root for real QEMU integration')
+    def test_supervised_restart_after_saved_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            tree = work / 'AppDir'
+            tree.mkdir()
+            script = tree / 'AppRun'
+            script.write_text('''#!/bin/sh
+set -eu
+marker="$HOME/Documents/restart-marker"
+if test -e "$marker"; then
+    test "$(/bin/busybox cat "$marker")" = retry
+    exit 0
+fi
+printf retry > "$marker"
+/bin/ozma-save
+exit 42
+''')
+            script.chmod(0o755)
+            subprocess.run(['mksquashfs', tree, work / 'fs', '-quiet', '-no-progress',
+                            '-processors', '1'], check=True)
+            image = work / 'app'
+            image.write_bytes(Path(os.environ['APPIMAGE_TEST_RUNTIME']).read_bytes()
+                              + (work / 'fs').read_bytes())
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            pack = work / 'pack'
+            generation = import_appimage(image, pack, sha256=digest, architecture='x86_64')['generation']
+            root = work / 'catalog'
+            installed = catalog_api['select'](root, source=pack, generation=generation, digest=digest)
+            key = installed['id']
+            delegation = os.environ['OZMA_TEST_CGROUP_ROOT']
+            catalog_api['set_restart'](root, key, 1, 0, 1, 1)
+            result = catalog_api['supervise'](root, key, 1, os.environ['OZMA_KERNEL'],
+                                               os.environ['OZMA_BUSYBOX'], cgroup_root=delegation)
+            self.assertEqual(result['attempts'], 2)
+            self.assertEqual(result['status'], 'success')
+            history = catalog_api['telemetry_history'](root, key, 1)
+            execution_ids = [entry['execution_id'] for entry in history]
+            self.assertEqual(len(execution_ids), 2)
+            self.assertEqual(len(set(execution_ids)), 2)
+            self.assertEqual([entry['exit_code'] for entry in history], [0, 42])
+            self.assertEqual(catalog_api['recover'](root), 'idle')
+
+    @unittest.skipUnless(os.getenv('OZMA_TEST_CGROUP_ROOT'),
+                         'requires delegated cgroup-v2 root for real QEMU integration')
     def test_forced_stop_unresponsive_guest(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

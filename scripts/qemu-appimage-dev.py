@@ -17,6 +17,12 @@ from ozma_sdk import Package
 from ozma_sdk.ozmapack_appimage import stage_guest_image
 
 
+class GuestExit(RuntimeError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(f'guest did not report success: exit={code}')
+
+
 SAVE = '''#!/bin/sh
 set -eu -o pipefail
 bb=/bin/busybox
@@ -639,6 +645,10 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         if b'ozma-guest: backup failed' in markers:
             raise RuntimeError('application exited successfully but automatic SQLite backup failed')
         if markers != [b'ozma-guest: starting', b'ozma-guest: exit=0']:
+            if len(markers) == 2 and markers[0] == b'ozma-guest: starting':
+                match = re.fullmatch(rb'ozma-guest: exit=([1-9][0-9]{0,2})', markers[1])
+                if match and int(match[1]) <= 255:
+                    raise GuestExit(int(match[1]))
             raise RuntimeError(f'guest did not report success: {markers[:2]!r}')
 
 

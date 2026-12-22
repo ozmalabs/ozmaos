@@ -249,6 +249,12 @@ def catalog(root, *, admission=False):
                       seq INTEGER PRIMARY KEY, id TEXT NOT NULL, revision INTEGER NOT NULL,
                       recovered INTEGER NOT NULL, stats TEXT NOT NULL, controls TEXT NOT NULL)''')
         db.execute('CREATE INDEX IF NOT EXISTS guest_history_id ON guest_history(id,seq)')
+        db.execute('''CREATE TABLE IF NOT EXISTS restart_profiles(
+                      id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, attempts INTEGER NOT NULL,
+                      backoff_seconds INTEGER NOT NULL, suspended INTEGER NOT NULL DEFAULT 0,
+                      last_execution TEXT)''')
+        if 'exit_code' not in {r['name'] for r in db.execute('PRAGMA table_info(guest_history)')}:
+            db.execute('ALTER TABLE guest_history ADD COLUMN exit_code INTEGER')
         if 'execution_id' not in {r['name'] for r in db.execute('PRAGMA table_info(guest_history)')}:
             db.execute('ALTER TABLE guest_history ADD COLUMN execution_id TEXT')
             db.execute('ALTER TABLE guest_history ADD COLUMN stop_requested_at INTEGER')
@@ -403,7 +409,7 @@ def queue_removal(db, root, key):
             raise RuntimeError('unsafe removal target')
         db.execute('INSERT INTO removed_stores VALUES (?,?,?,?)', (key, name, st.st_dev, st.st_ino))
     for table in ('settings', 'documents', 'quotas', 'resource_profiles', 'guest_stats', 'isolation_profiles',
-                  'guest_history', 'document_keys', 'document_builds', 'document_epochs',
+                  'guest_history', 'restart_profiles', 'document_keys', 'document_builds', 'document_epochs',
                   'document_heads', 'retention', 'retired_stores', 'backups', 'backup_policy', 'backup_pins'):
         db.execute(f'DELETE FROM {table} WHERE id=?', (key,))
 
@@ -1252,6 +1258,7 @@ def telemetry_history(root, key, revision):
         return [dict(seq=row['seq'], revision=row['revision'], recovered=row['recovered'],
                      execution_id=row['execution_id'], stop_requested_at=row['stop_requested_at'],
                      termination=row['termination'],
+                     exit_code=row['exit_code'],
                      stats=json.loads(row['stats']), controls=json.loads(row['controls']))
                 for row in db.execute('SELECT * FROM guest_history WHERE id=? ORDER BY seq DESC', (key,))]
 
@@ -1663,8 +1670,76 @@ def shared_files(root, key, revision):
         return resolve_shares(db, root, key, revision)[1]
 
 
-def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None):
-    runner = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))['run']
+def restart_state(db, key):
+    row = db.execute('SELECT * FROM restart_profiles WHERE id=?', (key,)).fetchone()
+    return dict(row) if row else dict(epoch=0, attempts=0, backoff_seconds=1, suspended=0, last_execution=None)
+
+
+def restart_policy(root, key, revision):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        state = restart_state(db, key)
+        return dict(epoch=state['epoch'], attempts=state['attempts'], backoff_seconds=state['backoff_seconds'],
+                    suspended=bool(state['suspended']))
+
+
+def set_restart(root, key, revision, epoch, attempts, backoff_seconds):
+    if (type(attempts) is not int or not 0 <= attempts <= 3 or
+            type(backoff_seconds) is not int or not 1 <= backoff_seconds <= 30):
+        raise ValueError('invalid restart policy')
+    with catalog(root) as db:
+        selected(db, key, revision)
+        if type(epoch) is not int or epoch != restart_state(db, key)['epoch']:
+            raise ValueError('stale restart epoch')
+        if db.execute('SELECT 1 FROM running WHERE id=?', (key,)).fetchone():
+            raise RuntimeError('installation in use')
+        db.execute('INSERT OR REPLACE INTO restart_profiles(id,epoch,attempts,backoff_seconds) VALUES (?,?,?,?)',
+                   (key, epoch + 1, attempts, backoff_seconds))
+        return dict(epoch=epoch + 1, attempts=attempts, backoff_seconds=backoff_seconds, suspended=False)
+
+
+def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=False):
+    if cgroup_root is None:
+        raise ValueError('supervision requires --cgroup-root')
+    with catalog(root) as db:
+        selected(db, key, revision)
+        policy = restart_state(db, key)
+    if policy['suspended']:
+        raise RuntimeError('restart suspended; reset with set-restart')
+    for index in range(policy['attempts'] + 1):
+        if index:
+            time.sleep(policy['backoff_seconds'] * 2**(index - 1))
+        execution_id = secrets.token_hex(16)
+        code = launch(root, key, revision, kernel, busybox, cgroup_root=cgroup_root, live_mount=live_mount,
+                      supervision=(policy, execution_id))
+        with catalog(root) as db:
+            selected(db, key, revision)
+            current = restart_state(db, key)
+            if current['epoch'] != policy['epoch'] or current['last_execution'] != execution_id:
+                raise RuntimeError('supervised execution superseded')
+            sample = db.execute('SELECT * FROM guest_history WHERE id=? AND execution_id=?',
+                                (key, execution_id)).fetchone()
+            if not sample or sample['termination'] != 'receipt':
+                raise RuntimeError('missing confirmed guest completion')
+            db.execute('UPDATE guest_history SET exit_code=? WHERE seq=?', (code, sample['seq']))
+            result = dict(attempts=index+1, exit_code=code, execution_id=execution_id)
+            if sample['stop_requested_at'] is not None:
+                return dict(result, status='stopped')
+            if code == 0:
+                return dict(result, status='success')
+            if code >= 124 or json.loads(sample['stats']).get('oom_kill'):
+                return dict(result, status='failed')
+            if index == policy['attempts']:
+                if index:
+                    db.execute('UPDATE restart_profiles SET suspended=1 WHERE id=?', (key,))
+                return dict(result, status='suspended' if index else 'failed')
+            policy = current
+
+
+def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None):
+    module = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))
+    runner = module['run']
+    execution_id = supervision[1] if supervision else secrets.token_hex(16)
     token = secrets.token_hex(16)
     recover(root)
     with catalog(root) as db:
@@ -1708,6 +1783,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
         with catalog(root, admission=True) as db:
             if selected(db, key, revision) != row:
                 raise RuntimeError('installation changed')
+            if supervision and restart_state(db, key) != supervision[0]:
+                raise RuntimeError('restart policy or execution changed during staging')
             if backup_policy(db, key) != backup:
                 raise RuntimeError('backup policy changed during staging')
             if quota_policy(db, key) != quota:
@@ -1750,7 +1827,9 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
                            (db.pool_id, token, key, profile['memory_mib'], profile['vcpus']))
             db.execute('INSERT INTO running VALUES (?,?,?,?)', (slot, key, revision, token))
             db.execute('INSERT INTO execution_control(token,execution_id,supervised) VALUES (?,?,?)',
-                       (token, secrets.token_hex(16), cgroup_root is not None))
+                       (token, execution_id, cgroup_root is not None))
+            db.execute('INSERT OR IGNORE INTO restart_profiles(id,epoch,attempts,backoff_seconds) VALUES (?,0,0,1)', (key,))
+            db.execute('UPDATE restart_profiles SET last_execution=? WHERE id=?', (execution_id, key))
             if cgroup_root is not None:
                 guest_group.extend(groups['create'](cgroup_root, token, profile, isolation_policy))
                 db.execute('INSERT INTO guest_groups VALUES (?,?,?)', (token, str(guest_group[0]), guest_group[1]))
@@ -1791,6 +1870,12 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
                **({'live_mount': True, 'metadata': metadata, 'backup_source': backup['source'],
                    'quota': quota[1], 'shared': sharing[1], 'writable': writers,
                    'shared_commit': commit_shared, 'shared_refresh': refresh} if live_mount else {}))
+        if supervision:
+            return 0
+    except RuntimeError as error:
+        if supervision and isinstance(error, module['GuestExit']):
+            return error.code
+        raise
     finally:
         if guest_group and not admitted:
             guest_group[0].rmdir()
@@ -1823,11 +1908,15 @@ if __name__ == '__main__':
     pressure.add_argument('epoch', type=int)
     for field in ('cpu', 'memory', 'io', 'cgroup-margin'):
         pressure.add_argument('--' + field, type=int)
-    for action in ('resources', 'set-resources', 'isolation', 'set-isolation', 'telemetry-history'):
+    for action in ('resources', 'set-resources', 'isolation', 'set-isolation', 'telemetry-history', 'restart-policy', 'set-restart'):
         cmd = commands.add_parser(action)
         cmd.add_argument('key')
         cmd.add_argument('revision', type=int)
-        if action == 'set-resources':
+        if action == 'set-restart':
+            cmd.add_argument('epoch', type=int)
+            cmd.add_argument('attempts', type=int)
+            cmd.add_argument('backoff_seconds', type=int)
+        elif action == 'set-resources':
             cmd.add_argument('epoch', type=int)
             cmd.add_argument('memory_mib', type=int)
             cmd.add_argument('vcpus', type=int)
@@ -1879,9 +1968,9 @@ if __name__ == '__main__':
     rotate.add_argument('rotate_epoch', type=int)
     for action in ('encrypt-catalog', 'rotate-key', 'key-status'):
         commands.add_parser(action)
-    for action in ('install', 'update', 'rollback', 'run', 'list', 'recover', 'history', 'restore', 'retain', 'backups', 'restore-backup', 'backup-policy', 'pin-backup', 'unpin-backup', 'encrypt-documents'):
+    for action in ('install', 'update', 'rollback', 'run', 'supervise', 'list', 'recover', 'history', 'restore', 'retain', 'backups', 'restore-backup', 'backup-policy', 'pin-backup', 'unpin-backup', 'encrypt-documents'):
         cmd = commands.add_parser(action)
-        if action in ('update', 'rollback', 'run', 'history', 'restore', 'retain', 'backups', 'restore-backup', 'backup-policy', 'pin-backup', 'unpin-backup', 'encrypt-documents'):
+        if action in ('update', 'rollback', 'run', 'supervise', 'history', 'restore', 'retain', 'backups', 'restore-backup', 'backup-policy', 'pin-backup', 'unpin-backup', 'encrypt-documents'):
             cmd.add_argument('key')
             cmd.add_argument('revision', type=int)
         if action == 'history':
@@ -1904,15 +1993,16 @@ if __name__ == '__main__':
         if action in ('install', 'update', 'rollback'):
             cmd.add_argument('generation')
             cmd.add_argument('digest')
-        if action == 'run':
+        if action in ('run', 'supervise'):
             cmd.add_argument('--live-mount', action='store_true')
-            cmd.add_argument('--cgroup-root', type=Path)
+            cmd.add_argument('--cgroup-root', type=Path, required=action == 'supervise')
             cmd.add_argument('kernel')
             cmd.add_argument('busybox')
             cmd.add_argument('--approve-dev-guest', action='store_true', required=True)
     args = vars(parser.parse_args())
     action = args.pop('action')
     lifecycle = {'budget': budget, 'set-budget': set_budget,
+                 'restart-policy': restart_policy, 'set-restart': set_restart,
                  'executions': executions, 'request-stop': request_stop,
                  'telemetry': telemetry,
                  'telemetry-history': telemetry_history, 'isolation': isolation, 'set-isolation': set_isolation,
@@ -1963,6 +2053,11 @@ if __name__ == '__main__':
         print(json.dumps(retain(**args)))
     elif action == 'recover':
         print(json.dumps({'status': recover(args['root'])}))
+    elif action == 'supervise':
+        del args['approve_dev_guest']
+        result = supervise(**args)
+        print(json.dumps(result))
+        raise SystemExit(0 if result['status'] in ('success', 'stopped') else 1)
     elif action == 'run':
         del args['approve_dev_guest']
         launch(**args)

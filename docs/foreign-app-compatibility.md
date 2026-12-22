@@ -878,6 +878,37 @@ Recovery completes pending saves and releases local and pooled claims. Retry
 at recovery; they cannot prove the exact cause of process exit. Older samples
 have a null termination field. Unrequested receiptless OOMs remain held.
 
+### Restart a failed application
+
+`run` always launches once. For a foreground supervisor with a bounded retry
+budget, read the installation's restart epoch, configure it while idle and
+launch with a delegated cgroup:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" restart-policy "$ID" "$INSTALL_REVISION"
+python3 scripts/appimage_catalog.py "$CATALOG" set-restart "$ID" "$INSTALL_REVISION" "$EPOCH" 3 2
+python3 scripts/appimage_catalog.py "$CATALOG" supervise "$ID" "$INSTALL_REVISION" \
+  "$OZMA_KERNEL" "$OZMA_BUSYBOX" --approve-dev-guest --cgroup-root "$DELEGATED_ROOT"
+```
+
+`attempts` in the policy counts additional launches (0–3, default 0).
+`backoff_seconds` sets the first delay (1–30, default 1). The example delays
+retries by 2, 4 and 8 seconds. The final result counts all launches, including
+the first. Each retry requires fresh admission and a new execution ID. The
+supervisor checks the previous execution and policy epoch before admission;
+an intervening launch or policy update cancels the retry. No slot is held
+during backoff. To cancel during backoff, change the policy while idle.
+
+Only guest exit codes 1–123 with confirmed receipt recovery qualify. A stop
+request, recorded OOM kill, forced termination, missing receipt, malformed
+guest output or manager failure prevents retries. `telemetry-history` records
+exit codes for supervised runs when the supervisor processes the receipt.
+Exhausting an enabled retry budget sets `suspended` persistently. Use
+`set-restart` again with the current epoch to clear suspension. Single `run`
+launches remain available. Policy and suspension follow retained installation
+data; deleting data removes them. A supervisor process that exits during
+backoff does not resume automatically.
+
 ### Slot recovery
 
 SQLite serializes selection and reserves a free guest slot after staging.

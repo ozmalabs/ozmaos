@@ -616,6 +616,78 @@ class Catalog(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'resource|memory|CPU|vCPU|invalid'):
                     set_resources(self.root, self.key, 1, 1, memory_mib, vcpus)
 
+    def test_restart_policy_defaults_validation_stale_epoch_and_busy(self):
+        restart_policy = api['restart_policy']
+        set_restart = api['set_restart']
+        expected = {'epoch': 0, 'attempts': 0, 'backoff_seconds': 1, 'suspended': False}
+        self.assertEqual(restart_policy(self.root, self.key, 1), expected)
+
+        updated = set_restart(self.root, self.key, 1, 0, 3, 30)
+        self.assertEqual(updated, {'epoch': 1, 'attempts': 3, 'backoff_seconds': 30, 'suspended': False})
+        self.assertEqual(restart_policy(self.root, self.key, 1), updated)
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            set_restart(self.root, self.key, 1, 0, 1, 2)
+        for attempts, backoff_seconds in [( -1, 1), (4, 1), (0, 0), (0, 31),
+                                          (True, 1), (1, False), (1.5, 1), (1, '2')]:
+            with self.subTest(attempts=attempts, backoff_seconds=backoff_seconds):
+                with self.assertRaises(ValueError):
+                    set_restart(self.root, self.key, 1, 1, attempts, backoff_seconds)
+
+        held = {}
+
+        def reserve_runner(*args, installation, reserve, **kwargs):
+            held[installation] = reserve()
+
+        with patch('runpy.run_path', return_value={'run': reserve_runner}):
+            launch(self.root, self.key, 1, None, None)
+            with self.assertRaisesRegex(RuntimeError, 'in use|busy|running'):
+                set_restart(self.root, self.key, 1, 1, 2, 5)
+        token = held[self.key][0][2]
+        receipt = self.root / (token + '.stopped')
+        receipt.write_text(f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n')
+        receipt.chmod(0o600)
+        self.assertEqual(api['recover'](self.root), 'released')
+        self.assertEqual(set_restart(self.root, self.key, 1, 1, 2, 5),
+                         {'epoch': 2, 'attempts': 2, 'backoff_seconds': 5, 'suspended': False})
+
+    def test_restart_cancelled_by_policy_change_before_reservation(self):
+        args = self.root, self.key, 1
+        api['set_restart'](*args, 0, 2, 1)
+        def stage(*unused, reserve, **kwargs):
+            api['set_restart'](*args, 1, 0, 1)
+            reserve()
+        with patch('runpy.run_path', return_value={'run': stage, 'GuestExit': LookupError}):
+            with self.assertRaisesRegex(RuntimeError, 'restart policy or execution changed'):
+                api['supervise'](*args, None, None, cgroup_root=self.work)
+        self.assertEqual(api['budget'](self.root)['used'], 0)
+
+    def test_supervisor_backoff_suspension_and_stop(self):
+        args = self.root, self.key, 1
+        supervise = api['supervise']
+        api['set_restart'](*args, 0, 3, 2)
+        stopped, code = False, 42
+        def completed(*unused, supervision, **kwargs):
+            _, execution = supervision
+            with api['catalog'](self.root) as db:
+                db.execute('UPDATE restart_profiles SET last_execution=? WHERE id=?', (execution, self.key))
+                db.execute('''INSERT INTO guest_history(id,revision,recovered,stats,controls,execution_id,
+                               stop_requested_at,termination) VALUES (?,1,123,'{}','{}',?,?,'receipt')''',
+                           (self.key, execution, 120 if stopped else None))
+            return code
+        delays = []
+        with patch.dict(supervise.__globals__, launch=completed), patch('time.sleep', side_effect=delays.append):
+            result = supervise(*args, None, None, cgroup_root=self.work)
+            self.assertEqual((result['attempts'], result['status'], delays), (4, 'suspended', [2, 4, 8]))
+            self.assertTrue(api['restart_policy'](*args)['suspended'])
+            with self.assertRaisesRegex(RuntimeError, 'suspended'):
+                supervise(*args, None, None, cgroup_root=self.work)
+            api['set_restart'](*args, 1, 2, 1)
+            stopped = True
+            self.assertEqual(supervise(*args, None, None, cgroup_root=self.work)['status'], 'stopped')
+            stopped, code = False, 137
+            self.assertEqual(supervise(*args, None, None, cgroup_root=self.work)['status'], 'failed')
+            self.assertEqual(delays, [2, 4, 8])
+
     def test_isolation_defaults_validation_busy_and_retention(self):
         isolation = api['isolation']
         set_isolation = api['set_isolation']
