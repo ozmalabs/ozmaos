@@ -171,11 +171,34 @@ journals. A leftover stage blocks retries. Inspect it and its sidecars with
 all connections closed before manually clearing them. After an uncertain
 rename, check the published copy before retrying.
 
-Choose a retained document revision containing a published `backup.db`.
-Restoring that revision selects the **whole document tree**. To recover the
-saved database state, open a separate copy of `backup.db` without any old
-sidecars. The live `test.db` and WAL in the same revision may be newer. The
-backup has no separate retention pin. Never use `backup-stage` for recovery.
+### Discover and restore SQLite backups
+
+For new helper publications, the catalog automatically keeps the latest eight
+copies per installation independently of document retention. These plaintext
+copies in `catalog.sqlite` can outlive deletion of the original file and its
+document history. The oldest copy expires on the ninth publication. Existing
+history is not scanned. Applications still decide when to call the helper.
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" backups "$ID" "$INSTALL_REVISION"
+python3 scripts/appimage_catalog.py "$CATALOG" restore-backup "$ID" "$INSTALL_REVISION" "$VERSION" "$POINT"
+```
+
+Use `version` and an entry's `point` from `backups`. The point identifies
+the original publication revision even after compaction. The catalog detects
+the stage-to-final rename, checks SQLite header fields and records a digest.
+The cooperative helper performs the integrity check. The host treats guest
+contents as opaque bytes; a matching filename and header cannot authenticate
+the publisher or prove database consistency.
+
+`restore-backup` verifies the digest and replaces **only `backup.db`** in
+the selected document tree, preserving existing metadata. It rejects a held
+installation, stale version, staging or sidecar conflicts and quota overflow.
+It journals the request before the OzmaFS write; the next catalog open retries
+an interrupted publication. An unresolved storage error can block catalog
+access until repaired. Use a separate copy of `backup.db` for application
+recovery. The live database and its WAL remain untouched. Never use
+`backup-stage` for recovery.
 
 Run `test_qemu_appimage_dev.Guest.test_sqlite_exclusive_wal` with the same
 environment as the rollback test. It checks WAL recovery after abrupt process

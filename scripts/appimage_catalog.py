@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host-local development catalog for approved OzmaPack AppImages."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -50,6 +51,18 @@ def catalog(root):
         db.execute('''CREATE TABLE IF NOT EXISTS pending_save (
             token TEXT PRIMARY KEY, request TEXT NOT NULL, snapshot BLOB NOT NULL)''')
         db.execute('CREATE TABLE IF NOT EXISTS pending_settings (token TEXT PRIMARY KEY, value BLOB NOT NULL)')
+        db.execute('''CREATE TABLE IF NOT EXISTS backups (
+            id TEXT NOT NULL, point INTEGER NOT NULL, digest TEXT NOT NULL, data BLOB NOT NULL,
+            PRIMARY KEY(id, point))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS pending_restore (
+            id TEXT PRIMARY KEY, request TEXT NOT NULL, snapshot BLOB NOT NULL)''')
+        # A restore put may have survived a catalog rollback. Resolve it before
+        # any other operation can advance the head or compact its store.
+        while pending := db.execute('SELECT * FROM pending_restore LIMIT 1').fetchone():
+            finish_restore(db, root, pending)
+            # A subsequent stale command must not roll back completed recovery.
+            db.commit()
+            db.execute('BEGIN IMMEDIATE')
         yield db
         db.commit()
     finally:
@@ -260,6 +273,82 @@ def read_documents(root, key, revision, db=None, metadata=None):
     return files
 
 
+BACKUP_LIMIT = 8
+
+
+def remember_backup(db, key, revision, previous, snapshot):
+    # Detect the helper's final rename. Never open guest databases on the host.
+    def rows(data):
+        return dict(line.split(b':', 1) for line in data.splitlines())
+    if b'backup-stage:' not in previous or b'backup.db:' not in snapshot:
+        return
+    before, after = rows(previous), rows(snapshot)
+    stage = before.pop(b'backup-stage', None)
+    if not stage:
+        return
+    before[b'backup.db'] = stage
+    if before != after or any(name + suffix in after for name in (b'backup-stage', b'backup.db')
+                              for suffix in (b'-journal', b'-wal', b'-shm')):
+        return
+    data = bytes.fromhex(stage.split(b':', 1)[0].decode('ascii'))
+    if len(data) < 512 or not data.startswith(b'SQLite format 3\0') or data[18:20] != b'\x01\x01':
+        return
+    page = int.from_bytes(data[16:18], 'big')
+    if page == 1:
+        page = 65536
+    if page < 512 or page & (page - 1) or len(data) % page:
+        return
+    digest = hashlib.sha256(data).hexdigest()
+    db.execute('INSERT INTO backups VALUES (?,?,?,?)', (key, revision, digest, data))
+    db.execute('''DELETE FROM backups WHERE id=? AND point NOT IN
+                  (SELECT point FROM backups WHERE id=? ORDER BY point DESC LIMIT ?)''',
+               (key, key, BACKUP_LIMIT))
+
+
+def backups(root, key, revision):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        entries = db.execute('''SELECT point, digest AS sha256, length(data) AS bytes
+                                FROM backups WHERE id=? ORDER BY point DESC''', (key,))
+        return dict(version=document_state(db, key)['version'], keep=BACKUP_LIMIT,
+                    entries=[dict(row) for row in entries])
+
+
+def finish_restore(db, root, pending):
+    key = pending['id']
+    publish_documents(db, root, key, pending['request'], pending['snapshot'])
+    db.execute('DELETE FROM pending_restore WHERE id=?', (key,))
+
+
+def restore_backup(root, key, revision, version, target):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        state = document_state(db, key)
+        if state['version'] != version:
+            raise ValueError('stale document version')
+        if db.execute('SELECT 1 FROM running WHERE id=?', (key,)).fetchone():
+            raise RuntimeError('installation in use')
+        row = db.execute('SELECT * FROM backups WHERE id=? AND point=?', (key, target)).fetchone()
+        if not row or hashlib.sha256(row['data']).hexdigest() != row['digest']:
+            raise ValueError('missing or damaged backup')
+        attrs = {}
+        files = read_documents(root, key, state['current'], db, attrs)
+        if any(name in files for name in ('backup.db/', 'backup.db-wal', 'backup.db-shm',
+                                          'backup.db-journal', 'backup-stage', 'backup-stage-wal',
+                                          'backup-stage-shm', 'backup-stage-journal')):
+            raise ValueError('backup path or sidecar conflict')
+        files['backup.db'] = row['data']
+        if len(files) > 32 or sum(map(len, files.values())) > 65536:
+            raise ValueError('document quota exceeded')
+        snapshot = ''.join(f'{k}:{files[k].hex()}' + (':' + attrs[k] if k in attrs else '')
+                           + '\n' for k in sorted(files)).encode('ascii')
+        request = secrets.token_hex(16)
+        db.execute('INSERT INTO pending_restore VALUES (?,?,?)', (key, request, snapshot))
+    # Opening the catalog completes the durable request, including after a restart.
+    with catalog(root) as db:
+        return document_state(db, key)
+
+
 def publish_documents(db, root, key, request, snapshot):
     state = document_state(db, key)
     prior = state['current']
@@ -270,6 +359,7 @@ def publish_documents(db, root, key, request, snapshot):
         new = base + int(document_store(root, key, state['latest'] - base, request, snapshot))
         if new != state['latest'] + 1:
             raise RuntimeError('unexpected document revision')
+        remember_backup(db, key, new, previous, snapshot)
         db.execute('INSERT OR REPLACE INTO documents VALUES (?,?)', (key, new))
         db.execute('INSERT OR REPLACE INTO document_heads VALUES (?,?,?)',
                    (key, new, state['version'] + 1))
@@ -405,9 +495,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
-    for action in ('install', 'update', 'rollback', 'run', 'list', 'recover', 'history', 'restore', 'retain'):
+    for action in ('install', 'update', 'rollback', 'run', 'list', 'recover', 'history', 'restore', 'retain', 'backups', 'restore-backup'):
         cmd = commands.add_parser(action)
-        if action in ('update', 'rollback', 'run', 'history', 'restore', 'retain'):
+        if action in ('update', 'rollback', 'run', 'history', 'restore', 'retain', 'backups', 'restore-backup'):
             cmd.add_argument('key')
             cmd.add_argument('revision', type=int)
         if action == 'history':
@@ -415,7 +505,7 @@ if __name__ == '__main__':
         if action == 'retain':
             cmd.add_argument('version', type=int)
             cmd.add_argument('keep', type=int)
-        if action == 'restore':
+        if action in ('restore', 'restore-backup'):
             cmd.add_argument('version', type=int)
             cmd.add_argument('target', type=int)
         if action in ('install', 'update'):
@@ -438,6 +528,10 @@ if __name__ == '__main__':
         print(json.dumps(history(**args)))
     elif action == 'restore':
         print(json.dumps(restore(**args)))
+    elif action == 'backups':
+        print(json.dumps(backups(**args)))
+    elif action == 'restore-backup':
+        print(json.dumps(restore_backup(**args)))
     elif action == 'retain':
         print(json.dumps(retain(**args)))
     elif action == 'recover':

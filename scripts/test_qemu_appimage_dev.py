@@ -63,6 +63,7 @@ class Guest(unittest.TestCase):
                 self.assertIn(b'later', dirty['test.db-wal'])
                 verify_backup(dirty, 'point')
                 saved = catalog_api['history'](root, key, 1)['current']
+                point = catalog_api['backups'](root, key, 1)['entries'][0]['point']
                 catalog_api['launch'](*args, live_mount=True)
                 verify_backup(documents(), 'later')
                 history = catalog_api['history'](root, key, 1)
@@ -76,8 +77,15 @@ class Guest(unittest.TestCase):
                         staged += 1
                         self.assertEqual(view['backup.db'], dirty['backup.db'])
                 self.assertGreater(staged, 0)
-                catalog_api['restore'](root, key, 1, version, saved)
+                current = documents()['test.db']
+                policy = catalog_api['retain'](root, key, 1, version, 1)
+                self.assertGreaterEqual(policy['pruned_through'], point)
+                command = ['python3', Path(__file__).with_name('appimage_catalog.py'), root]
+                points = json.loads(subprocess.check_output(command + ['backups', key, '1']))
+                self.assertEqual(len(points['entries']), 2)
+                subprocess.check_output(command + ['restore-backup', key, '1', str(version), str(point)])
                 verify_backup(documents(), 'point')
+                self.assertEqual(documents()['test.db'], current)
                 return
             self.assertIn(b'uncommitted', dirty['test.db'])
             self.assertIn(b'committed', dirty['test.db-journal'])

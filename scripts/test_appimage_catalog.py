@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import runpy
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -451,6 +452,58 @@ class Catalog(unittest.TestCase):
             db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, 'a' * 32))
         with self.assertRaisesRegex(RuntimeError, 'occupied'):
             api['retain'](self.root, self.key, 1, 0, 2)
+
+    def test_independent_backup_window_and_interrupted_restore(self):
+        key = self.key
+        other = select(self.root, **self.first)['id']
+        def publish(files):
+            data = ''.join(f'{name}:{value.hex()}:600:7\n' for name, value in sorted(files.items()))
+            with api['catalog'](self.root) as db:
+                api['publish_documents'](db, self.root, key, os.urandom(16).hex(), data.encode())
+        files = {'note': b'unchanged'}
+        copies = []
+        with sqlite3.connect(':memory:') as db:
+            db.execute('PRAGMA page_size=512')
+            db.execute('CREATE TABLE t(n)')
+            for i in range(10):
+                db.execute('INSERT INTO t VALUES (?)', (i,))
+                db.commit()
+                copies.append(db.serialize())
+                files['backup-stage'] = copies[-1]
+                publish(files)
+                files['backup.db'] = files.pop('backup-stage')
+                publish(files)
+        listing = api['backups'](self.root, key, 1)
+        self.assertEqual([e['point'] for e in listing['entries']], list(range(20, 4, -2)))
+        self.assertEqual(api['backups'](self.root, other, 1)['entries'], [])
+        restore = api['restore_backup']
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            restore(self.root, key, 1, 19, 6)
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            restore(self.root, key, 1, 20, 4)
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            restore(self.root, other, 1, 0, 6)
+        publish_real = api['publish_documents']
+        def fail(*args):
+            publish_real(*args)
+            raise RuntimeError('lost restore response')
+        with patch.dict(restore.__globals__, publish_documents=fail):
+            with self.assertRaisesRegex(RuntimeError, 'lost restore'):
+                restore(self.root, key, 1, 20, 6)
+        self.assertEqual(api['history'](self.root, key, 1)['latest'], 21)
+        attrs = {}
+        self.assertEqual(api['read_documents'](self.root, key, 21, metadata=attrs),
+                         {'note': b'unchanged', 'backup.db': copies[2]})
+        self.assertEqual(attrs['note'], '600:7')
+        with api['catalog'](self.root) as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM pending_restore').fetchone())
+            db.execute('UPDATE backups SET data=? WHERE point=6', (b'corrupt',))
+        with self.assertRaisesRegex(ValueError, 'damaged'):
+            restore(self.root, key, 1, 21, 6)
+        files['backup.db-wal'] = b'busy'
+        publish(files)
+        with self.assertRaisesRegex(ValueError, 'sidecar'):
+            restore(self.root, key, 1, 22, 8)
 
     def test_document_history_cursor(self):
         for prior in range(65):
