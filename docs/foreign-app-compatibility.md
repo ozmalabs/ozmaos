@@ -55,8 +55,24 @@ requires explicit approval of the prior pair and advances the revision to 3.
 `appimage-install:<id>` stays stable while the registered VM digest changes.
 This is local identity only. Approval, revocation and source continuity are
 operator responsibilities. Catalog copies are standalone and retained on
-disk; package copies have no garbage collection. Rebuild the Rust example below before
+disk until explicitly collected. Rebuild the Rust example below before
 using this catalog, including for document recovery tests.
+
+### Reclaim obsolete package copies
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" collect-packages
+python3 scripts/appimage_catalog.py "$CATALOG" collect-packages --apply
+```
+
+The first command previews eligible generations. `--apply` recomputes the
+list under the catalog write lock and refuses while any guest is held. All
+installations' current and previous generations are protected. Only copies
+recorded when this version of the catalog created them are eligible. Older
+copies and unmanaged files are left alone. Changed identity, extra hard links
+or a digest mismatch cause a skip. Deletion is permanent and may be partial
+after interruption; rerun the preview before retrying. This assumes a trusted
+local account. Document history, settings and backup retention are unaffected.
 
 ### Live home mount (opt-in)
 
@@ -259,6 +275,36 @@ Keep previous catalog keys for offline copies. Rotation cannot revoke old
 copies of an installation key. This protects stored document payloads only:
 store metadata, sizes, temporary staging, transport and stop receipts can
 still expose information. There is no hardware rollback protection.
+
+### Replace one installation's document key
+
+Back up the catalog, keys and document stores together. Stop all catalog
+guests and allow space for a replacement store. Read the installation's
+`epochs` entry from `key-status` and supply it as `EPOCH`:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" key-status
+python3 scripts/appimage_catalog.py "$CATALOG" rotate-documents "$ID" "$INSTALL_REVISION" "$EPOCH"
+```
+
+This generates a fresh document key, rewrites and verifies every retained
+revision, then commits the new location and wrapped key together. It preserves
+the selected revision, public history numbers and other installations' keys.
+If interrupted, check `key-status` before retrying. An unchanged epoch allows
+a retry; an advanced epoch means the switch committed. The next launch retries
+retired-store cleanup. Rotation does not revoke offline copies or securely
+erase deleted data. Keep older writers away from rotated catalogs.
+
+### RAM-backed guest staging
+
+Set `OZMA_GUEST_TMPFS=1` for a launch to place its private temporary directory
+under `/dev/shm`, including the copied QEMU executable, kernel, initramfs and
+serial logs. This requires an executable tmpfs with sufficient free space and
+fails before guest reservation if the mount check fails. The default is the
+normal temporary directory. Do not weaken a host's `noexec` policy for this
+experiment. tmpfs can swap to disk; use appropriate swap protection. Abnormal
+termination may leave temporary files. Catalog receipts and package staging
+outside the guest runner are unaffected.
 
 ### Backup policy and pinned recovery points
 

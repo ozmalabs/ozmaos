@@ -18,6 +18,15 @@ serve_saves = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py'
 
 
 class SaveProtocol(unittest.TestCase):
+    def test_staging_refuses_disk_fallback(self):
+        parent = serve_saves.__globals__['staging_parent']
+        with patch.dict(os.environ, OZMA_GUEST_TMPFS='1'), patch.object(Path, 'read_text', return_value=''):
+            with self.assertRaisesRegex(RuntimeError, 'tmpfs'):
+                parent()
+        with patch.dict(os.environ, OZMA_GUEST_TMPFS='invalid'):
+            with self.assertRaises(ValueError):
+                parent()
+
     def test_document_metadata_moves_and_rejects_invalid_values(self):
         apply = serve_saves.__globals__['apply_metadata']
         tree = {'a/': b'', 'a/b': b'x'}
@@ -148,6 +157,29 @@ class Catalog(unittest.TestCase):
         self.assertEqual((restored['id'], restored['revision'], restored['generation']),
                          (self.key, 3, self.first['generation']))
 
+    def test_package_collection_protects_shared_and_rollback_copies(self):
+        collect = api['collect_packages']
+        other = select(self.root, **self.first)['id']
+        third = self.fixture('three')
+        for key in (self.key, other):
+            select(self.root, key=key, revision=1, **self.second)
+            self.assertEqual(collect(self.root)['generations'], [])
+            select(self.root, key=key, revision=2, **third)
+        old = self.root / (self.first['generation'] + '.pack')
+        foreign = self.root / ('a' * 64 + '.pack')
+        foreign.write_bytes(b'unmanaged')
+        self.assertEqual(collect(self.root)['generations'], [self.first['generation']])
+        self.assertTrue(old.exists())
+        link = self.work / 'alias'
+        os.link(old, link)
+        self.assertEqual(collect(self.root, True)['skipped'], [self.first['generation']])
+        link.unlink()
+        self.assertEqual(collect(self.root, True)['generations'], [self.first['generation']])
+        self.assertFalse(old.exists())
+        self.assertTrue(foreign.exists())
+        self.assertEqual(collect(self.root, True)['generations'], [])
+        select(self.root, key=other, revision=3, generation=self.second['generation'], digest=self.second['digest'])
+
     def key_dir(self):
         keys = self.work / 'keys'
         keys.mkdir(mode=0o700)
@@ -255,6 +287,23 @@ class Catalog(unittest.TestCase):
         api['retain'](self.root, key, 1, 6, 3)
         self.assertFalse(location.exists())
         self.assertEqual(api['read_documents'](self.root, key, 5)['private-file'][-1], 4)
+        before = api['history'](self.root, key, 1)
+        with api['catalog'](self.root) as db:
+            old_path, old_key = api['document_location'](db, self.root, key, 2)
+        with patch.dict(migrate.__globals__, sync_directory=fail_after_rename):
+            with self.assertRaisesRegex(OSError, 'after rename'):
+                migrate(self.root, key, 1, rotate_epoch=0)
+        self.assertEqual(api['history'](self.root, key, 1), before)
+        self.assertEqual(migrate(self.root, key, 1, rotate_epoch=0)['epoch'], 1)
+        self.assertFalse(old_path.exists())
+        with self.assertRaisesRegex(ValueError, 'stale document epoch'):
+            migrate(self.root, key, 1, rotate_epoch=0)
+        with api['catalog'](self.root) as db:
+            _, new_key = api['document_location'](db, self.root, key, 2)
+            self.assertNotEqual(old_key, new_key)
+            self.assertEqual(api['document_location'](db, self.root, other, 0)[1], wrong)
+        api['encrypt_catalog'](self.root, rotate=True)
+        self.assertEqual(api['history'](self.root, key, 1), before)
 
     def fail_sync(self):
         raise OSError('interrupted migration')

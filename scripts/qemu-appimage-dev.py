@@ -301,10 +301,23 @@ $bb poweroff -f
 '''
 
 
+def staging_parent():
+    if os.environ.get('OZMA_GUEST_TMPFS', '0') == '0':
+        return None
+    if os.environ['OZMA_GUEST_TMPFS'] != '1':
+        raise ValueError('OZMA_GUEST_TMPFS must be 0 or 1')
+    parent = Path('/dev/shm')
+    mounts = [line.split(' - ', 1)[1].split()[0] for line in Path('/proc/self/mountinfo').read_text().splitlines()
+              if line.split()[4] == str(parent)]
+    if parent.resolve() != parent or mounts != ['tmpfs'] or os.statvfs(parent).f_flag & os.ST_NOEXEC:
+        raise RuntimeError('requires executable tmpfs at /dev/shm')
+    return parent
+
+
 def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None):
     if os.geteuid() == 0:
         raise PermissionError('run QEMU as an unprivileged user')
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=staging_parent()) as tmp:
         root = Path(tmp) / 'guest'
         for name in ('bin', 'dev', 'etc', 'proc', 'tmp'):
             (root / name).mkdir(parents=True, mode=0o755)

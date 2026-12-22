@@ -94,6 +94,8 @@ class Guest(unittest.TestCase):
                 self.assertGreaterEqual(policy['pruned_through'], point)
                 command = ['python3', Path(__file__).with_name('appimage_catalog.py'), root]
                 subprocess.check_output(command + ['rotate-key'])
+                rotated = subprocess.check_output(command + ['rotate-documents', key, '1', '0'])
+                self.assertEqual(json.loads(rotated)['epoch'], 1)
                 points = json.loads(subprocess.check_output(command + ['backups', key, '1']))
                 self.assertEqual(len(points['entries']), 2)
                 subprocess.check_output(command + ['restore-backup', key, '1', str(version), str(point)])

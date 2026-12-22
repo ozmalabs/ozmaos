@@ -102,7 +102,7 @@ def encrypt_catalog(root, rotate=False):
             os.close(fd)
         cipher = AESGCM(secret)
         for key, wrapped in db.execute('SELECT id,wrapped FROM document_keys').fetchall():
-            context = ('document-key', key)
+            context = document_context(key, document_epoch(db, key))
             data = unseal(db, wrapped, *context)
             db.execute('UPDATE document_keys SET wrapped=? WHERE id=?', (seal(cipher, data, *context), key))
         db.execute('''CREATE TABLE new_settings (id TEXT PRIMARY KEY, version INTEGER NOT NULL,
@@ -152,6 +152,10 @@ def catalog(root):
         db.execute('''CREATE TABLE IF NOT EXISTS document_keys (
             id TEXT PRIMARY KEY, wrapped BLOB NOT NULL, retired_base INTEGER)''')
         db.execute('CREATE TABLE IF NOT EXISTS document_builds (id TEXT PRIMARY KEY)')
+        db.execute('''CREATE TABLE IF NOT EXISTS document_epochs (
+            id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, retired INTEGER, building INTEGER)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS managed_packs (
+            generation TEXT PRIMARY KEY, device INTEGER, inode INTEGER, digest TEXT)''')
         # Existing catalogs selected the latest materialized OzmaFS revision.
         db.execute('''CREATE TABLE IF NOT EXISTS document_heads (
             id TEXT PRIMARY KEY, latest INTEGER NOT NULL, version INTEGER NOT NULL)''')
@@ -224,6 +228,11 @@ def select(root, *, source=None, generation=None, digest=None, key=None, revisio
             with stage.open('rb') as f:
                 os.fsync(f.fileno())
             os.link(stage, path)
+            st = path.stat()
+            with path.open('rb') as stream:
+                fingerprint = hashlib.file_digest(stream, 'sha256').hexdigest()
+            db.execute('INSERT OR REPLACE INTO managed_packs VALUES (?,?,?,?)',
+                       (generation, st.st_dev, st.st_ino, fingerprint))
         if not (Path(tmp) / 'snapshot').exists():
             verify(path, generation, digest, Path(tmp))
         fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
@@ -241,6 +250,41 @@ def select(root, *, source=None, generation=None, digest=None, key=None, revisio
             key = secrets.token_hex(16)
             db.execute('INSERT INTO installs VALUES (?,1,?,?,NULL,NULL)', (key, generation, digest))
         return dict(db.execute('SELECT * FROM installs WHERE id=?', (key,)).fetchone())
+
+
+def collect_packages(root, apply=False):
+    with catalog(root) as db:
+        if apply and db.execute('SELECT 1 FROM running').fetchone():
+            raise RuntimeError('catalog busy')
+        candidates = db.execute('''SELECT * FROM managed_packs AS p WHERE NOT EXISTS (
+            SELECT 1 FROM installs AS i WHERE p.generation=i.generation OR p.generation=i.previous_generation)
+            ORDER BY generation''').fetchall()
+        eligible, skipped = [], []
+        for generation, device, inode, digest in candidates:
+            if not re.fullmatch('[0-9a-f]{64}', generation):
+                raise ValueError('invalid managed generation')
+            path = root / (generation + '.pack')
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                if apply:
+                    db.execute('DELETE FROM managed_packs WHERE generation=?', (generation,))
+                continue
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid()
+                    or (st.st_dev, st.st_ino) != (device, inode)):
+                skipped.append(generation)
+                continue
+            with path.open('rb') as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                    skipped.append(generation)
+                    continue
+            eligible.append(generation)
+            if apply:
+                path.unlink()
+                db.execute('DELETE FROM managed_packs WHERE generation=?', (generation,))
+        if apply:
+            sync_directory(root)
+        return dict(applied=apply, generations=eligible, skipped=skipped)
 
 
 def document_revision(db, key):
@@ -265,17 +309,35 @@ def store_root(root, key, base):
     return root / f'history-{key}-{base}' if base else root
 
 
+def epoch_root(root, key, epoch):
+    store_root(root, key, 0)
+    if epoch < 0:
+        raise ValueError('invalid document epoch')
+    return root / (f'sealed-{key}-{epoch}' if epoch else f'sealed-{key}')
+
+
+def document_epoch(db, key):
+    row = db.execute('SELECT epoch FROM document_epochs WHERE id=?', (key,)).fetchone()
+    return row[0] if row else 0
+
+
+def document_context(key, epoch):
+    # Epoch zero preserves the wrapping format of existing encrypted stores.
+    return ('document-key', key, epoch) if epoch else ('document-key', key)
+
+
 def document_location(db, root, key, base):
     path = store_root(root, key, base)
     row = db.execute('SELECT wrapped FROM document_keys WHERE id=?', (key,)).fetchone()
     if not row:
-        if (root / ('sealed-' + key)).exists():
+        if document_epoch(db, key) or (root / ('sealed-' + key)).exists():
             raise RuntimeError('missing document key selection')
         return path
     if not db.cipher:
         raise ValueError('encrypted catalog required')
-    secret = unseal(db, row[0], 'document-key', key)
-    return (store_root(root / ('sealed-' + key), key, base), store_key(secret, base))
+    epoch = document_epoch(db, key)
+    secret = unseal(db, row[0], *document_context(key, epoch))
+    return (store_root(epoch_root(root, key, epoch), key, base), store_key(secret, base))
 
 
 def store_key(secret, base):
@@ -286,7 +348,7 @@ def store_key(secret, base):
                 info=f'ozma-documents-v1:{base}'.encode()).derive(secret)
 
 
-def encrypt_documents(root, key, revision):
+def encrypt_documents(root, key, revision, *, rotate_epoch=None):
     # Drain any prior plaintext compaction retirements before changing roots.
     with catalog(root) as db:
         selected(db, key, revision)
@@ -299,7 +361,17 @@ def encrypt_documents(root, key, revision):
         selected(db, key, revision)
         if not db.cipher:
             raise ValueError('encrypt catalog first')
-        if not db.execute('SELECT 1 FROM document_keys WHERE id=?', (key,)).fetchone():
+        encrypted = db.execute('SELECT 1 FROM document_keys WHERE id=?', (key,)).fetchone()
+        if rotate_epoch is not None:
+            if not encrypted or document_epoch(db, key) != rotate_epoch:
+                raise ValueError('missing encryption or stale document epoch')
+            parent = epoch_root(root, key, rotate_epoch + 1)
+            db.execute('INSERT OR IGNORE INTO document_epochs VALUES (?,?,NULL,NULL)', (key, rotate_epoch))
+            if parent.exists() and not db.execute('SELECT 1 FROM document_epochs WHERE id=? AND building=?',
+                                                  (key, rotate_epoch + 1)).fetchone():
+                raise RuntimeError('unexpected rotation destination')
+            db.execute('UPDATE document_epochs SET building=? WHERE id=?', (rotate_epoch + 1, key))
+        elif not encrypted:
             if parent.exists() and not db.execute('SELECT 1 FROM document_builds WHERE id=?', (key,)).fetchone():
                 raise RuntimeError('unselected sealed store; inspect before migration')
             db.execute('INSERT OR IGNORE INTO document_builds VALUES (?)', (key,))
@@ -314,7 +386,11 @@ def encrypt_documents(root, key, revision):
         state = document_state(db, key)
         base, _ = policy(db, key)
         source = store_root(root, key, base)
-        if db.execute('SELECT 1 FROM document_keys WHERE id=?', (key,)).fetchone():
+        if rotate_epoch is not None:
+            if document_epoch(db, key) != rotate_epoch:
+                raise ValueError('stale document epoch')
+            source = document_location(db, root, key, base)
+        if rotate_epoch is None and db.execute('SELECT 1 FROM document_keys WHERE id=?', (key,)).fetchone():
             location = document_location(db, root, key, base)
             if state['latest']:
                 document_store(location, key, state['latest'] - base)
@@ -322,7 +398,7 @@ def encrypt_documents(root, key, revision):
             secret = secrets.token_bytes(32)
             derived = store_key(secret, base)
             if parent.exists():
-                if not db.execute('SELECT 1 FROM document_builds WHERE id=?', (key,)).fetchone():
+                if rotate_epoch is None and not db.execute('SELECT 1 FROM document_builds WHERE id=?', (key,)).fetchone():
                     raise RuntimeError('missing migration marker')
                 shutil.rmtree(parent)
             with tempfile.TemporaryDirectory(dir=root) as tmp:
@@ -337,11 +413,15 @@ def encrypt_documents(root, key, revision):
                     sync_directory(directory)
                 os.rename(tmp, parent)
                 sync_directory(root)
-            db.execute('INSERT INTO document_keys VALUES (?,?,?)',
-                       (key, seal(db.cipher, secret, 'document-key', key), base))
+            context = document_context(key, 0 if rotate_epoch is None else rotate_epoch + 1)
+            db.execute('INSERT OR REPLACE INTO document_keys VALUES (?,?,?)',
+                       (key, seal(db.cipher, secret, *context), base if rotate_epoch is None else None))
+            if rotate_epoch is not None:
+                db.execute('UPDATE document_epochs SET retired=epoch, epoch=epoch+1, building=NULL WHERE id=?', (key,))
             db.execute('DELETE FROM document_builds WHERE id=?', (key,))
+        epoch = document_epoch(db, key)
     collect_retired(root, key)
-    return dict(encrypted=True, revisions=state['latest'] - base)
+    return dict(encrypted=True, epoch=epoch, revisions=state['latest'] - base)
 
 
 def sync_directory(directory):
@@ -368,7 +448,21 @@ def collect_retired(root, key):
                 shutil.rmtree(path)
             db.execute('UPDATE document_keys SET retired_base=NULL WHERE id=?', (key,))
         if protected:
-            root = root / ('sealed-' + key)
+            epoch = document_epoch(db, key)
+            retired = db.execute('SELECT retired FROM document_epochs WHERE id=?', (key,)).fetchone()
+            if retired and retired[0] is not None:
+                if retired[0] != epoch - 1:
+                    raise RuntimeError('invalid retired epoch')
+                location = document_location(db, root, key, active)
+                latest = document_state(db, key)['latest']
+                if latest:
+                    document_store(location, key, latest - active)
+                old = epoch_root(root, key, retired[0])
+                if old.exists():
+                    shutil.rmtree(old)
+                    sync_directory(root)
+                db.execute('UPDATE document_epochs SET retired=NULL WHERE id=?', (key,))
+            root = epoch_root(root, key, epoch)
         for (base,) in db.execute('SELECT base FROM retired_stores WHERE id=?', (key,)).fetchall():
             if base >= active:
                 raise RuntimeError('invalid retired store')
@@ -730,6 +824,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
         cleanup = db.execute('SELECT 1 FROM retired_stores WHERE id=?', (key,)).fetchone()
         cleanup = cleanup or db.execute('SELECT 1 FROM document_keys WHERE id=? AND retired_base IS NOT NULL',
                                         (key,)).fetchone()
+        cleanup = cleanup or db.execute('SELECT 1 FROM document_epochs WHERE id=? AND retired IS NOT NULL',
+                                        (key,)).fetchone()
     if compact:
         retain(root, key, revision)
     elif cleanup:
@@ -777,6 +873,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
+    commands.add_parser('collect-packages').add_argument('--apply', action='store_true')
+    rotate = commands.add_parser('rotate-documents')
+    rotate.add_argument('key')
+    rotate.add_argument('revision', type=int)
+    rotate.add_argument('rotate_epoch', type=int)
     for action in ('encrypt-catalog', 'rotate-key', 'key-status'):
         commands.add_parser(action)
     for action in ('install', 'update', 'rollback', 'run', 'list', 'recover', 'history', 'restore', 'retain', 'backups', 'restore-backup', 'backup-policy', 'pin-backup', 'unpin-backup', 'encrypt-documents'):
@@ -814,7 +915,12 @@ if __name__ == '__main__':
     if action == 'key-status':
         with catalog(args['root']) as db:
             protected = [row[0] for row in db.execute('SELECT id FROM document_keys ORDER BY id')]
-            print(json.dumps(dict(key_id=db.key_id, encrypted_documents=protected)))
+            print(json.dumps(dict(key_id=db.key_id, encrypted_documents=protected,
+                                  epochs={k: document_epoch(db, k) for k in protected})))
+    elif action == 'collect-packages':
+        print(json.dumps(collect_packages(**args)))
+    elif action == 'rotate-documents':
+        print(json.dumps(encrypt_documents(**args)))
     elif action in ('encrypt-catalog', 'rotate-key'):
         print(json.dumps(encrypt_catalog(args['root'], rotate=action == 'rotate-key')))
     elif action == 'list':
