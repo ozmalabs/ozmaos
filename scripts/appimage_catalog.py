@@ -243,6 +243,12 @@ def catalog(root, *, admission=False):
         db.execute('CREATE TABLE IF NOT EXISTS pending_share (request TEXT PRIMARY KEY, grant_id TEXT NOT NULL)')
         db.execute('CREATE TABLE IF NOT EXISTS guest_groups(token TEXT PRIMARY KEY, leaf TEXT, inode INTEGER)')
         db.execute('CREATE TABLE IF NOT EXISTS guest_stats(id TEXT PRIMARY KEY, revision INTEGER, stats TEXT)')
+        db.execute('''CREATE TABLE IF NOT EXISTS isolation_profiles(
+                      id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, priority TEXT NOT NULL, swap_mib INTEGER)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS guest_history(
+                      seq INTEGER PRIMARY KEY, id TEXT NOT NULL, revision INTEGER NOT NULL,
+                      recovered INTEGER NOT NULL, stats TEXT NOT NULL, controls TEXT NOT NULL)''')
+        db.execute('CREATE INDEX IF NOT EXISTS guest_history_id ON guest_history(id,seq)')
         db.execute('CREATE TABLE IF NOT EXISTS pool_binding (singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT, catalog TEXT)')
         db.execute('''CREATE TABLE IF NOT EXISTS pressure_policy (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                       cpu INTEGER, memory INTEGER, io INTEGER, cgroup_margin INTEGER)''')
@@ -379,7 +385,8 @@ def queue_removal(db, root, key):
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or path.is_mount():
             raise RuntimeError('unsafe removal target')
         db.execute('INSERT INTO removed_stores VALUES (?,?,?,?)', (key, name, st.st_dev, st.st_ino))
-    for table in ('settings', 'documents', 'quotas', 'resource_profiles', 'guest_stats', 'document_keys', 'document_builds', 'document_epochs',
+    for table in ('settings', 'documents', 'quotas', 'resource_profiles', 'guest_stats', 'isolation_profiles',
+                  'guest_history', 'document_keys', 'document_builds', 'document_epochs',
                   'document_heads', 'retention', 'retired_stores', 'backups', 'backup_policy', 'backup_pins'):
         db.execute(f'DELETE FROM {table} WHERE id=?', (key,))
 
@@ -1079,6 +1086,32 @@ def save_live(root, key, revision, token, snapshot, settings=None):
                 finish_save(db, root, key, token)
 
 
+def isolation_state(db, key):
+    row = db.execute('SELECT epoch,priority,swap_mib FROM isolation_profiles WHERE id=?', (key,)).fetchone()
+    return dict(row) if row else dict(epoch=0, priority='normal', swap_mib=None)
+
+
+def isolation(root, key, revision):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        return isolation_state(db, key)
+
+
+def set_isolation(root, key, revision, epoch, priority, swap_mib):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        if type(epoch) is not int or epoch != isolation_state(db, key)['epoch']:
+            raise ValueError('stale isolation epoch')
+        if not isinstance(priority, str) or priority not in groups['WEIGHTS']:
+            raise ValueError('invalid priority')
+        if swap_mib is not None and (type(swap_mib) is not int or swap_mib not in (0, 128, 256)):
+            raise ValueError('invalid swap limit')
+        if db.execute('SELECT 1 FROM running WHERE id=?', (key,)).fetchone():
+            raise RuntimeError('installation in use')
+        db.execute('INSERT OR REPLACE INTO isolation_profiles VALUES (?,?,?,?)', (key, epoch+1, priority, swap_mib))
+        return isolation_state(db, key)
+
+
 def resource_profile(db, key):
     row = db.execute('SELECT epoch,memory_mib,vcpus FROM resource_profiles WHERE id=?', (key,)).fetchone()
     return dict(row) if row else dict(epoch=0, memory_mib=512, vcpus=1)
@@ -1178,18 +1211,45 @@ def set_budget(root, epoch, slots, headroom_mib=None):
         return budget_state(db)
 
 
+def record_sample(db, key, revision, leaf):
+    stats = json.dumps(read_stats(leaf))
+    controls = {}
+    for name in ('cpu.max', 'cpu.weight', 'memory.high', 'memory.max', 'memory.swap.max', 'pids.max'):
+        try:
+            controls[name] = (leaf / name).read_text().strip()
+        except OSError:
+            controls[name] = None
+    db.execute('INSERT OR REPLACE INTO guest_stats VALUES (?,?,?)', (key, revision, stats))
+    db.execute('INSERT INTO guest_history VALUES (NULL,?,?,?,?,?)',
+               (key, revision, int(time.time()), stats, json.dumps(controls)))
+    db.execute('''DELETE FROM guest_history WHERE id=? AND seq IN
+                  (SELECT seq FROM guest_history WHERE id=? ORDER BY seq DESC LIMIT -1 OFFSET 32)''', (key, key))
+
+
+def telemetry_history(root, key, revision):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        return [dict(seq=row['seq'], revision=row['revision'], recovered=row['recovered'],
+                     stats=json.loads(row['stats']), controls=json.loads(row['controls']))
+                for row in db.execute('SELECT * FROM guest_history WHERE id=? ORDER BY seq DESC', (key,))]
+
+
 def telemetry(root, key, revision):
     with catalog(root) as db:
         selected(db, key, revision)
-        active = db.execute('SELECT leaf,inode FROM running JOIN guest_groups USING(token) WHERE id=?', (key,)).fetchone()
+        active = db.execute('SELECT leaf,inode,token FROM running JOIN guest_groups USING(token) WHERE id=?', (key,)).fetchone()
         previous = db.execute('SELECT revision,stats FROM guest_stats WHERE id=?', (key,)).fetchone()
-        result = dict(active=None, last=None)
+        result = dict(active=None, last=None, diagnostics=None)
         if previous:
             result['last'] = dict(revision=previous['revision'], **json.loads(previous['stats']))
         if active:
             leaf = Path(active['leaf'])
             groups['verify'](leaf, active['inode'])
             result['active'] = read_stats(leaf)
+            events = (leaf / 'cgroup.events').read_text().splitlines()
+            # These observations are diagnostic only. Recovery validates the actual receipt.
+            result['diagnostics'] = dict(empty='populated 0' in events,
+                                         receipt_present=(root / (active['token'] + '.stopped')).is_file())
         return result
 
 
@@ -1255,8 +1315,7 @@ def recover_one(root, expected_token):
                 groups['verify'](leaf, group['inode'])
                 if 'populated 0' not in (leaf / 'cgroup.events').read_text().splitlines():
                     return 'held'
-                db.execute('INSERT OR REPLACE INTO guest_stats VALUES (?,?,?)',
-                           (key, revision, json.dumps(read_stats(leaf))))
+                record_sample(db, key, revision, leaf)
             finish_save(db, root, key, token)
             extra = stream.readline(8203)
             if extra:
@@ -1490,6 +1549,9 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
         snapshot = private_settings(db, key)
         admission_epoch = budget_state(db)['epoch']
         profile = resource_profile(db, key)
+        isolation_policy = isolation_state(db, key)
+        if cgroup_root is None and (isolation_policy['priority'] != 'normal' or isolation_policy['swap_mib'] is not None):
+            raise RuntimeError('configured isolation requires --cgroup-root')
         sharing = resolve_shares(db, root, key, revision) if live_mount else None
         document_selection = document_state(db, key)
         quota = quota_policy(db, key)
@@ -1525,6 +1587,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
                 raise RuntimeError('guest budget changed during staging')
             if resource_profile(db, key) != profile:
                 raise RuntimeError('resource profile changed during staging')
+            if isolation_state(db, key) != isolation_policy:
+                raise RuntimeError('isolation policy changed during staging')
             if any(guest['id'] == key for guest in state['guests']):
                 raise RuntimeError('installation in use; catalog guest budget occupied')
             occupied = {guest['slot'] for guest in state['guests']}
@@ -1550,7 +1614,7 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
                            (db.pool_id, token, key, profile['memory_mib'], profile['vcpus']))
             db.execute('INSERT INTO running VALUES (?,?,?,?)', (slot, key, revision, token))
             if cgroup_root is not None:
-                guest_group.extend(groups['create'](cgroup_root, token, profile))
+                guest_group.extend(groups['create'](cgroup_root, token, profile, isolation_policy))
                 db.execute('INSERT INTO guest_groups VALUES (?,?,?)', (token, str(guest_group[0]), guest_group[1]))
         admitted = True
         return [root.resolve(), str(revision), token], release
@@ -1609,7 +1673,7 @@ if __name__ == '__main__':
     pressure.add_argument('epoch', type=int)
     for field in ('cpu', 'memory', 'io', 'cgroup-margin'):
         pressure.add_argument('--' + field, type=int)
-    for action in ('resources', 'set-resources'):
+    for action in ('resources', 'set-resources', 'isolation', 'set-isolation', 'telemetry-history'):
         cmd = commands.add_parser(action)
         cmd.add_argument('key')
         cmd.add_argument('revision', type=int)
@@ -1617,6 +1681,10 @@ if __name__ == '__main__':
             cmd.add_argument('epoch', type=int)
             cmd.add_argument('memory_mib', type=int)
             cmd.add_argument('vcpus', type=int)
+        elif action == 'set-isolation':
+            cmd.add_argument('epoch', type=int)
+            cmd.add_argument('priority', choices=groups['WEIGHTS'])
+            cmd.add_argument('swap_mib', type=lambda value: None if value == 'inherit' else int(value))
     configure_budget = commands.add_parser('set-budget')
     configure_budget.add_argument('epoch', type=int)
     configure_budget.add_argument('slots', type=int)
@@ -1696,6 +1764,7 @@ if __name__ == '__main__':
     action = args.pop('action')
     lifecycle = {'budget': budget, 'set-budget': set_budget,
                  'telemetry': telemetry,
+                 'telemetry-history': telemetry_history, 'isolation': isolation, 'set-isolation': set_isolation,
                  'resources': resources, 'set-resources': set_resources,
                  'grant': grant, 'shares': shares, 'revoke': revoke, 'share-log': share_log,
                  'retained': retained, 'collect-removed': collect_removed, 'uninstall': uninstall,

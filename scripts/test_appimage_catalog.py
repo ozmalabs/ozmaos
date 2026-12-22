@@ -534,6 +534,69 @@ class Catalog(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'resource|memory|CPU|vCPU|invalid'):
                     set_resources(self.root, self.key, 1, 1, memory_mib, vcpus)
 
+    def test_isolation_defaults_validation_busy_and_retention(self):
+        isolation = api['isolation']
+        set_isolation = api['set_isolation']
+        expected = {'epoch': 0, 'priority': 'normal', 'swap_mib': None}
+        self.assertEqual(isolation(self.root, self.key, 1), expected)
+
+        updated = set_isolation(self.root, self.key, 1, 0, 'background', 128)
+        self.assertEqual(updated, {'epoch': 1, 'priority': 'background', 'swap_mib': 128})
+        self.assertEqual(isolation(self.root, self.key, 1), updated)
+        for priority, swap_mib in [('invalid', None), ('normal', -1),
+                                   ('normal', 64), ('normal', 512)]:
+            with self.subTest(priority=priority, swap_mib=swap_mib):
+                with self.assertRaisesRegex(ValueError, 'isolation|priority|swap|invalid'):
+                    set_isolation(self.root, self.key, 1, 1, priority, swap_mib)
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            set_isolation(self.root, self.key, 1, 0, 'interactive', None)
+
+        with self.assertRaisesRegex(RuntimeError, 'requires --cgroup-root'):
+            launch(self.root, self.key, 1, None, None)
+        set_isolation(self.root, self.key, 1, 1, 'normal', None)
+
+        held = {}
+
+        def reserve_runner(*args, installation, reserve, **kwargs):
+            held[installation] = reserve()
+
+        with patch('runpy.run_path', return_value={'run': reserve_runner}):
+            launch(self.root, self.key, 1, None, None)
+            with self.assertRaisesRegex(RuntimeError, 'in use|busy|running'):
+                set_isolation(self.root, self.key, 1, 2, 'interactive', 0)
+        token = held[self.key][0][2]
+        receipt = self.root / (token + '.stopped')
+        receipt.write_text(f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n')
+        receipt.chmod(0o600)
+        self.assertEqual(api['recover'](self.root), 'released')
+        self.assertEqual(set_isolation(self.root, self.key, 1, 2, 'interactive', 0),
+                         {'epoch': 3, 'priority': 'interactive', 'swap_mib': 0})
+
+        api['uninstall'](self.root, self.key, 1)
+        api['reinstall'](self.root, self.key, 2, **self.first)
+        self.assertEqual(isolation(self.root, self.key, 3),
+                         {'epoch': 3, 'priority': 'interactive', 'swap_mib': 0})
+        api['uninstall'](self.root, self.key, 3, delete_data=True)
+        with api['catalog'](self.root) as db:
+            self.assertEqual(api['isolation_state'](db, self.key), expected)
+
+    def test_isolation_race_and_history_retention(self):
+        def stale(*args, reserve, **kwargs):
+            api['set_isolation'](self.root, self.key, 1, 0, 'normal', 0)
+            reserve()
+        with patch('runpy.run_path', return_value={'run': stale}):
+            with self.assertRaisesRegex(RuntimeError, 'isolation policy changed'):
+                launch(self.root, self.key, 1, None, None)
+        with api['catalog'](self.root) as db:
+            for n in range(34):
+                (self.work / 'cpu.stat').write_text(f'usage_usec {n}\n')
+                api['record_sample'](db, self.key, 1, self.work)
+        history = api['telemetry_history'](self.root, self.key, 1)
+        self.assertEqual([r['stats']['cpu_usage_usec'] for r in history], list(range(33, 1, -1)))
+        api['uninstall'](self.root, self.key, 1, delete_data=True)
+        with api['catalog'](self.root) as db:
+            self.assertFalse(db.execute('SELECT 1 FROM guest_history').fetchone())
+
     def test_profile_staging_and_retained_reinstallation(self):
         args = self.root, self.key, 1
         def stale(*unused, reserve, **kwargs):
@@ -761,6 +824,15 @@ class Catalog(unittest.TestCase):
             db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, token))
             db.execute('INSERT INTO guest_groups VALUES (?,?,?)', (token, str(leaf), leaf.stat().st_ino))
         receipt = self.root / (token + '.stopped')
+        (leaf / 'memory.events').write_text('oom_kill 1\n')
+        events.write_text('populated 0\n')
+        with patch.dict(api['groups'], verify=lambda *args: None):
+            self.assertEqual(api['recover'](self.root), 'held')
+            report = api['telemetry'](self.root, self.key, 1)
+            self.assertEqual(report['active']['oom_kill'], 1)
+            self.assertEqual(report['diagnostics'], dict(empty=True, receipt_present=False))
+        (leaf / 'memory.events').unlink()
+        events.write_text('populated 1\n')
         receipt.write_text(f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n')
         receipt.chmod(0o600)
         with self.assertRaisesRegex(RuntimeError, 'identity changed'):

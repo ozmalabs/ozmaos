@@ -765,19 +765,45 @@ Rust bridge; QEMU inherits membership. The development defaults are:
 | Control | Value |
 | --- | --- |
 | `cpu.max` | 100,000 microseconds per vCPU per 100,000 microseconds |
+| `cpu.weight` | Background 25, normal 100 (default), interactive 400 |
+| `memory.swap.max` | Inherit by default, or 0, 128 or 256 MiB |
 | `memory.high` | Guest RAM plus 128 MiB |
 | `memory.max` | Guest RAM plus 256 MiB |
 | `pids.max` | 128 tasks including threads |
 
 The memory allowances cover some emulator overhead. Catalog and pool claims
-still count guest RAM only. Swap, launcher staging and Python brokers are
+still count guest RAM only. Launcher staging and Python brokers are
 outside these limits. This per-launch option is off by default. Unavailable
 controllers or setup failures abort the requested constrained launch.
+
+### Configure CPU priority and swap
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" isolation "$ID" "$INSTALL_REVISION"
+python3 scripts/appimage_catalog.py "$CATALOG" set-isolation "$ID" "$INSTALL_REVISION" "$ISOLATION_EPOCH" interactive 0
+python3 scripts/appimage_catalog.py "$CATALOG" telemetry-history "$ID" "$INSTALL_REVISION"
+```
+
+Use the epoch from `isolation` and an idle installation. Choose `background`,
+`normal` or `interactive` and `inherit`, `0`, `128` or `256`. Weights affect
+relative CPU shares under contention among siblings; the bandwidth ceiling
+still applies. Zero disables swap for the leaf. `inherit` leaves the leaf's
+default swap control untouched. Any setting other than `normal inherit`
+requires `--cgroup-root` on subsequent catalog launches. Reset both fields
+with `normal inherit` to allow unconstrained launches again. The policy follows
+retained reinstall and is rechecked at admission.
 
 `telemetry` reports `active` on demand and `last` for the most recently
 recovered constrained run. Counters include memory usage and peak, OOM kills,
 CPU usage and throttling time, task count and device I/O bytes. Missing
-counters are null. Only the last sample is retained, as plaintext metadata.
+counters are null. Additional fields count CPU throttling periods, memory
+high/max events, OOM events, task-limit hits and current swap bytes.
+`diagnostics` reports whether the group is empty and whether a receipt file
+is present. Presence alone does not validate a receipt. `telemetry-history`
+keeps the last 32 recovered constrained samples per installation, newest first,
+including the installation revision, recovery time and observed controls.
+These are plaintext metadata removed on data deletion. Older catalogs retain
+their previous `last` sample but history starts with the next recovery.
 An exact stop receipt and `populated 0` are both required before release.
 Cleanup checks the saved leaf identity and retries after a removal failure.
 An OOM kill or failed manager start without a stop receipt leaves the hold

@@ -4,15 +4,22 @@ from pathlib import Path
 import sys
 
 
-def limits(profile):
+WEIGHTS = {'background': 25, 'normal': 100, 'interactive': 400}
+
+
+def limits(profile, policy=None):
     ram = profile['memory_mib']
-    return {'cpu.max': f"{profile['vcpus'] * 100000} 100000",
-            'memory.high': str((ram + 128) * 1024**2),
-            'memory.max': str((ram + 256) * 1024**2),
-            'pids.max': '128'}
+    controls = {'cpu.max': f"{profile['vcpus'] * 100000} 100000",
+                'cpu.weight': str(WEIGHTS[policy['priority'] if policy else 'normal']),
+                'memory.high': str((ram + 128) * 1024**2),
+                'memory.max': str((ram + 256) * 1024**2),
+                'pids.max': '128'}
+    if policy and policy['swap_mib'] is not None:
+        controls['memory.swap.max'] = str(policy['swap_mib'] * 1024**2)
+    return controls
 
 
-def create(root, token, profile):
+def create(root, token, profile, policy=None):
     root = Path(root).resolve(strict=True)
     if not root.is_relative_to('/sys/fs/cgroup') or root.stat().st_uid != os.geteuid():
         raise PermissionError('requires an owned delegated cgroup v2 directory')
@@ -21,7 +28,7 @@ def create(root, token, profile):
     leaf = root / ('ozma-' + token)
     leaf.mkdir()
     try:
-        for name, value in limits(profile).items():
+        for name, value in limits(profile, policy).items():
             control = leaf / name
             control.write_text(value)
             if control.read_text().strip() != value:

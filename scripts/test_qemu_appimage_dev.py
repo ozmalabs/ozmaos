@@ -85,6 +85,9 @@ printf '%s' "$cpu" >> "$HOME/ozma-state"
 
             admission = work / 'pool'
             delegation = os.environ.get('OZMA_TEST_CGROUP_ROOT')
+            if delegation:
+                subprocess.check_output(command + ['set-isolation', first['id'], '1', '0', 'interactive', '0'])
+                subprocess.check_output(command + ['set-isolation', second['id'], '1', '0', 'background', '128'])
             admission.mkdir(mode=0o700)
             with patch.dict(os.environ, OZMA_ADMISSION_ROOT=str(admission)), patch('subprocess.run', side_effect=wait_then_spawn):
                 subprocess.check_output(command + ['set-pool', '0', '1280', '3'])
@@ -99,6 +102,10 @@ printf '%s' "$cpu" >> "$HOME/ozma-state"
                     self.assertGreater(stats['last']['cpu_usage_usec'], 0)
                     self.assertGreater(stats['last']['memory_peak_bytes'], 1024**2)
                     self.assertEqual(stats['last']['oom_kill'], 0)
+                    sample, = json.loads(subprocess.check_output(command + ['telemetry-history', key, '1']))
+                    self.assertEqual(sample['controls']['cpu.weight'], '400' if key == first['id'] else '25')
+                    self.assertEqual(sample['controls']['memory.swap.max'], '0' if key == first['id'] else str(128 * 1024**2))
+                    self.assertEqual(sample['stats']['cpu_usage_usec'], stats['last']['cpu_usage_usec'])
                 self.assertFalse(list(Path(delegation).glob('ozma-*')))
             self.assertEqual(len(results), 2)
             self.assertEqual(catalog_api['budget'](root)['used'], 0)

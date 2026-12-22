@@ -59,14 +59,23 @@ def _io_stat(path: Path, field: str) -> int | None:
 def read_stats(path: Path) -> dict[str, int | None]:
     """Return cgroup-v2 resource counters, using None for unavailable values."""
     path = Path(path)
+    memory_high_events = _keyed_counter(path / "memory.events", "high")
+    memory_max_events = _keyed_counter(path / "memory.events", "max")
+    oom_events = _keyed_counter(path / "memory.events", "oom")
     memory_events_oom = _keyed_counter(path / "memory.events", "oom_kill")
     return {
         "memory_current_bytes": _counter(path / "memory.current"),
         "memory_peak_bytes": _counter(path / "memory.peak"),
+        "memory_high_events": memory_high_events,
+        "memory_max_events": memory_max_events,
+        "oom_events": oom_events,
         "oom_kill": memory_events_oom,
         "cpu_usage_usec": _keyed_counter(path / "cpu.stat", "usage_usec"),
         "cpu_throttled_usec": _keyed_counter(path / "cpu.stat", "throttled_usec"),
+        "cpu_throttled_periods": _keyed_counter(path / "cpu.stat", "nr_throttled"),
         "pids_current": _counter(path / "pids.current"),
+        "pids_max_events": _keyed_counter(path / "pids.events", "max"),
+        "swap_current_bytes": _counter(path / "memory.swap.current"),
         "io_read_bytes": _io_stat(path / "io.stat", "rbytes"),
         "io_write_bytes": _io_stat(path / "io.stat", "wbytes"),
     }
