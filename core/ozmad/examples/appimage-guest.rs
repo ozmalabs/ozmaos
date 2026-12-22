@@ -8,6 +8,10 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
+#[cfg(feature = "sqlite-provider")]
+#[path = "appimage/native.rs"]
+mod appimage_native;
+
 // The catalog trusts its host account. Record termination and reservation
 // release, never the application's exit status or health.
 fn record_stop(
@@ -761,8 +765,78 @@ fn restart_cli(args: &[std::ffi::OsString]) -> Result<bool, Box<dyn std::error::
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [command, current, target] = args.as_slice() {
+        if command == "catalog-boot-outcome" {
+            use ozmad::platform_update_authority::{BootMetadataSnapshot, RollbackFloorState};
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Evidence {
+                appraised: BootMetadataSnapshot,
+                old: RollbackFloorState,
+                observed: BootMetadataSnapshot,
+                protected: RollbackFloorState,
+            }
+            let e: Evidence = serde_json::from_reader(std::io::stdin().take(65536))?;
+            if current.to_str() != Some(e.appraised.state.active.generation_id.as_str())
+                || target.to_str()
+                    != e.appraised
+                        .state
+                        .trial
+                        .as_ref()
+                        .map(|g| g.generation_id.as_str())
+            {
+                return Err("wrong catalog trial".into());
+            }
+            println!(
+                "{}",
+                ozmad::ozmapack_ab::catalog_outcome(
+                    &e.appraised,
+                    &e.old,
+                    &e.observed,
+                    &e.protected
+                )?
+            );
+            return Ok(());
+        }
+    }
     #[cfg(feature = "sqlite-provider")]
     if scheduler_cli(&args)? {
+        return Ok(());
+    }
+    #[cfg(feature = "sqlite-provider")]
+    if args.first().is_some_and(|a| a == "catalog-idle") {
+        let [_, root, id, revision, token] = args.as_slice() else {
+            return Err("usage: catalog-idle ROOT INSTALLATION REVISION TOKEN".into());
+        };
+        let root = Path::new(root);
+        let meta = fs::symlink_metadata(root)?;
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+            return Err("unsafe catalog root".into());
+        }
+        let id = id.to_str().ok_or("invalid installation")?;
+        let revision = revision
+            .to_str()
+            .ok_or("invalid revision")?
+            .parse::<u64>()?;
+        let token = token.to_str().ok_or("invalid token")?;
+        println!(
+            "{}",
+            appimage_native::validate_receipt(root, id, revision, token)?
+        );
+        return Ok(());
+    }
+    #[cfg(feature = "sqlite-provider")]
+    if args.first().is_some_and(|a| a == "catalog-migrate") {
+        let [_, root] = args.as_slice() else {
+            return Err("usage: catalog-migrate ROOT".into());
+        };
+        let root = Path::new(root);
+        let meta = fs::symlink_metadata(root)?;
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+            return Err("unsafe catalog root".into());
+        }
+        appimage_native::migrate(root)?;
+        println!("{{\"migrated\":true}}");
         return Ok(());
     }
     #[cfg(feature = "sqlite-provider")]
@@ -1006,6 +1080,46 @@ mod tests {
         apply_change, encode_change, restart_delay, restart_status, settings, valid_snapshot,
         HEADER,
     };
+
+    #[cfg(feature = "sqlite-provider")]
+    #[test]
+    fn native_receipt_validation_is_exact_and_idle_is_read_only() {
+        use rusqlite::Connection;
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ozma-receipt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let db = Connection::open(dir.join("catalog.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE running(slot INTEGER,id TEXT,revision INTEGER,token TEXT);")
+            .unwrap();
+        let id = "a".repeat(32);
+        let token = "b".repeat(32);
+        db.execute("INSERT INTO running VALUES(1,?1,7,?2)", (&id, &token))
+            .unwrap();
+        drop(db);
+        assert_eq!(
+            super::appimage_native::validate_receipt(&dir, &id, 7, &token).unwrap(),
+            "held"
+        );
+        assert!(super::appimage_native::validate_receipt(&dir, &id, 8, &token).is_err());
+        assert_eq!(
+            super::appimage_native::validate_receipt(&dir, &id, 7, &"c".repeat(32)).unwrap(),
+            "idle"
+        );
+        let db = Connection::open(dir.join("catalog.sqlite")).unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM running", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(feature = "sqlite-provider")]
     #[test]

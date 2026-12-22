@@ -10,6 +10,26 @@ gate = runpy.run_path(str(Path(__file__).with_name('appimage_update_gate.py')))
 
 
 class UpdateGateTests(unittest.TestCase):
+    @unittest.skipUnless((Path(__file__).resolve().parents[1]/'target/release/examples/appimage-guest').exists(),'requires Rust bridge')
+    def test_platform_readback_requires_floor(self):
+        import io, json, subprocess
+        plan = self.preflight()
+        self.freeze(plan)
+        def generation(key,index):
+            return dict(generation_id=key,rollback_index=index,artifact_sha256=key,boot_entry_id=key[0])
+        active, candidate, recovery = generation(self.a,1),generation(self.b,2),generation('c'*64,3)
+        def floor(g):
+            return {k:v for k,v in g.items() if k!='boot_entry_id'}
+        def snapshot(revision,active,trial=None):
+            return dict(revision=revision,state=dict(active=active,trial=trial,recovery=recovery,trial_one_shot=False))
+        def read(protected):
+            evidence = dict(appraised=snapshot(4,active,candidate),old=floor(active),
+                            observed=snapshot(5,candidate),protected=floor(protected))
+            return gate['reconcile_readback'](self.root,self.plans,plan['plan_id'],io.BytesIO(json.dumps(evidence).encode()))
+        with self.assertRaises(subprocess.CalledProcessError):
+            read(active)
+        self.assertEqual(read(candidate)['state'],'promoted')
+
     @unittest.skipUnless(os.getenv('APPIMAGE_TEST_RUNTIME'), 'requires trusted AppImage runtime')
     def test_migration_recheck_rollback_and_atomic_promotion(self):
         import test_appimage_catalog as fixtures

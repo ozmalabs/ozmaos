@@ -188,6 +188,26 @@ impl QemuGuestManager {
                 "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
             ]);
         }
+        let gpu = paths.state_root.join("trusted-virgl");
+        if disposable && gpu.try_exists()? {
+            use std::os::unix::fs::FileTypeExt;
+            let node = fs::read_to_string(gpu)?;
+            let suffix = node.strip_prefix("/dev/dri/renderD").unwrap_or("");
+            if suffix.is_empty()
+                || !suffix.bytes().all(|b| b.is_ascii_digit())
+                || config.memory_mib < 1024
+                || !paths.state_root.join("display.virtio").is_file()
+                || !fs::symlink_metadata(&node)?.file_type().is_char_device()
+            {
+                return Err(GuestError::InvalidConfig("invalid virgl admission"));
+            }
+            command
+                .arg("-display")
+                .arg(format!("egl-headless,rendernode={node}"))
+                .args(["-device", "virtio-gpu-gl-pci"]);
+        } else {
+            command.args(["-display", "none"]);
+        }
         command
             .arg("-no-user-config")
             .arg("-nodefaults")
@@ -199,8 +219,6 @@ impl QemuGuestManager {
             .arg(config.memory_mib.to_string())
             .arg("-smp")
             .arg(config.vcpus.to_string())
-            .arg("-display")
-            .arg("none")
             .arg("-monitor")
             .arg("none")
             .arg("-no-reboot")

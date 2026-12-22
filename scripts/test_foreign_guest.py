@@ -115,7 +115,7 @@ class ForeignGuest(unittest.TestCase):
 export LD_LIBRARY_PATH=/app/extensions/editor:/usr/editor GSETTINGS_SCHEMA_DIR=/usr/editor
 /app/bin/mousepad --disable-server &
 pid=$!
-/bin/busybox sleep 12
+/bin/busybox sleep 19
 /bin/busybox kill -TERM "$pid" || exit 1
 wait "$pid"
 exit 0'''

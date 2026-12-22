@@ -10,7 +10,7 @@
 #include <time.h>
 #include <unistd.h>
 
-int main(void) {
+int main(int argc, char **argv) {
   int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
   if (fd < 0 || getuid() != 65534) return 1;
   struct gbm_device *gbm = gbm_create_device(fd);
@@ -42,6 +42,17 @@ int main(void) {
         pixel[2] || pixel[3] != 255) return 7;
   }
   clock_gettime(CLOCK_MONOTONIC, &end);
+  if (argc == 2 && !strcmp(argv[1], "--wayland-frame")) {
+    unsigned char frame[128 * 128 * 4];
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(64, 0, 64, 128);
+    glClearColor(0, 1, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glReadPixels(0, 0, 128, 128, GL_BGRA, GL_UNSIGNED_BYTE, frame);
+    if (glGetError()) return 8;
+    FILE *out = fopen("/tmp/virgl-frame", "wbx");
+    if (!out || fwrite(frame, 1, sizeof frame, out) != sizeof frame || fclose(out)) return 9;
+  }
   printf("virgl-100-ns: %lld\n", (end.tv_sec - start.tv_sec) * 1000000000LL + end.tv_nsec - start.tv_nsec);
   return 0;
 }

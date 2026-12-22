@@ -15,6 +15,34 @@ import os
 import shutil
 import tempfile
 
+def stage_gpu(root, kernel, modules):
+    """Install only trusted Mesa and the matching kernel module closure."""
+    from wayland_profiles import _closure, _copy
+    release = kernel.name.removeprefix('vmlinuz-')
+    if not re.fullmatch(r'[0-9][a-zA-Z0-9.-]+', release):
+        raise ValueError('expected vmlinuz-RELEASE')
+    program = root/'bin/ozma-virgl'
+    subprocess.run(['cc','-O2','-Wall','-Werror',Path(__file__).resolve().parents[1]/'sdk/virgl-readback.c',
+                    '-o',program,'-lgbm','-lGL','-lEGL'],check=True)
+    lib = Path('/usr/lib/x86_64-linux-gnu')
+    seeds = [lib/p for p in ('libGLX_mesa.so.0','libEGL_mesa.so.0','dri/virtio_gpu_dri.so','gbm/dri_gbm.so')]
+    paths = set(seeds)
+    for seed in [program,*seeds]:
+        paths.update(_closure(seed.resolve()))
+    for path in paths:
+        if not (root/path.relative_to('/')).exists():
+            _copy(path, root)
+    _copy(Path('/usr/share/glvnd/egl_vendor.d/50_mesa.json'),root)
+    (root/'sys').mkdir(exist_ok=True)
+    init = '$bb mount -t sysfs sysfs /sys\n'
+    deps = subprocess.check_output(['modprobe','-d',modules,'-S',release,'--show-depends','virtio_gpu'],text=True)
+    for i,line in enumerate(deps.splitlines()):
+        if line.startswith('insmod '):
+            with (root/f'{i}.ko').open('xb') as out:
+                subprocess.run(['zstd','-dc',line.split()[1]],stdout=out,check=True)
+            init += f'$bb insmod /{i}.ko\n'
+    return init + '$bb sleep 2\n$bb chmod 600 /dev/dri/renderD128\n$bb chown 65534:65534 /dev/dri/renderD128\n'
+
 def benchmark(node, kernel, modules, busybox):
     from wayland_profiles import _closure, _copy
     if os.geteuid() == 0:

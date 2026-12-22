@@ -654,7 +654,8 @@ def runtime_pins():
         updater, repo, anchor, state = map(Path, distribution)
         if not all(path.is_absolute() for path in (updater, repo, anchor, state)):
             raise ValueError('runtime distribution requires absolute paths')
-        receipt = json.loads(subprocess.check_output([updater, 'runtime', repo, anchor, state, pins[3]],
+        receipt = json.loads(subprocess.check_output([updater, 'runtime', repo, anchor, state, pins[3],
+                                                     '--profile', pins[4], '--arch', 'x86_64'],
                                                     timeout=180, stdin=subprocess.DEVNULL))
         digest = receipt['sha256']
         path = Path(receipt['path'])
@@ -664,6 +665,34 @@ def runtime_pins():
             raise ValueError('unapproved runtime cache selection')
         pins[0] = path
     return pins
+
+def stage_portal(root, name):
+    from wayland_profiles import _copy, _closure
+    portal = root/'bin/ozma-portal'
+    flags = subprocess.check_output(['pkg-config','--cflags','--libs','gio-2.0'],text=True).split()
+    subprocess.run(['cc','-O2',Path(__file__).resolve().parents[1]/'sdk/guest-portal.c','-o',portal,*flags],check=True)
+    daemon = Path('/usr/bin/dbus-daemon')
+    _copy(daemon,root)
+    for path in set(_closure(portal)+_closure(daemon)):
+        if not (root/path.relative_to('/')).exists():
+            _copy(path,root)
+    (root/'etc/machine-id').write_text(os.urandom(16).hex()+'\n')
+    (root/'bus.conf').write_text('''<busconfig><type>session</type><listen>unix:path=/tmp/wayland/bus</listen>
+<auth>EXTERNAL</auth><policy context="default"><allow own="*"/><allow send_destination="*"/>
+<allow receive_sender="*"/></policy></busconfig>''')
+    wrapper = root/'bin/portal-launch'
+    wrapper.write_text('''#!/bin/sh
+set -eu
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/wayland/bus
+/usr/bin/dbus-daemon --config-file=/bus.conf --fork
+OZMA_PORTAL_DOCUMENT='''+name+''' /bin/ozma-portal >/tmp/wayland/ready &
+i=0
+until /bin/busybox grep -q '^ready$' /tmp/wayland/ready; do
+    i=$((i+1)); test "$i" -lt 100; /bin/busybox usleep 30000
+done
+exec /image "$@"
+''')
+    wrapper.chmod(0o755)
 
 def stage_foreign(root, pack_path, generation, ecosystem, command, base=None, extensions=(), *, graphical=False):
     from ozma_sdk.ozmapack_guest import stage
@@ -721,11 +750,17 @@ def stage_foreign(root, pack_path, generation, ecosystem, command, base=None, ex
     (root / 'image').write_text(script + 'exec ' + shlex.join(argv) + '\n')
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, foreign=None, stream_input=False, stream_output=False, revoke_path=None):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, foreign=None, stream_input=False, stream_output=False, revoke_path=None, trusted_virgl=None, portal_document=None):
     if foreign is not None and (any(v is not None for v in (installation, reserve, settings, documents, shared,
             paste_file, copy_to, microphone, speaker, checkpoint, guest_group)) or live_mount or stream_input or stream_output
             or (display_dir is not None and (not wayland or foreign[0] != 'flatpak'))):
         raise ValueError('foreign development guests require an isolated grant-free launch')
+    if portal_document is not None and (not installation or not wayland or foreign or
+            not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',portal_document) or portal_document not in (documents or {})):
+        raise ValueError('portal requires an existing private document')
+    if trusted_virgl is not None and (foreign or not installation or not wayland or memory_mib != 1024
+                                      or os.getenv('OZMA_DISPLAY_TRANSPORT') != 'virtio' or not session_seconds):
+        raise ValueError('trusted virgl requires installed Wayland, virtio display, 1024 MiB and extended session')
     if session_seconds is not None and (type(session_seconds) is not int or not 25 <= session_seconds <= 3600 or not installation or not wayland):
         raise ValueError('extended sessions require a Wayland installation and 25..3600 seconds')
     if wayland_clipboard and (not wayland or (paste_file is None and copy_to is None)):
@@ -907,12 +942,29 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
                     (directory / name).mkdir(mode=0o700)
                 else:
                     (directory / name).write_bytes(data)
+        if portal_document is not None:
+            stage_portal(root,portal_document)
+            init = init.replace('/image --appimage-extract-and-run','/bin/portal-launch --appimage-extract-and-run')
+            (root/'init').write_text(init)
+        if trusted_virgl is not None:
+            from virtio_gpu_probe import probe, stage_gpu
+            node, modules = trusted_virgl
+            probe(node)
+            setup = stage_gpu(root, Path(kernel), Path(modules))
+            # The GPU occupies virtio index zero in this device layout.
+            init = init.replace('/dev/vport0p','/dev/vport1p')
+            (root/'init').write_text(init.replace('$bb chmod 755 /image',setup+'$bb chmod 755 /image'))
+            (Path(tmp)/'trusted-virgl').write_text(str(node))
         (root / 'init').chmod(0o755)
         archive = Path(tmp) / 'initrd'
         names = sorted(str(p.relative_to(root)) for p in root.rglob('*'))
         with archive.open('xb') as out:
             subprocess.run(['cpio', '--quiet', '-o', '-H', 'newc', '--owner=0:0'],
                            input=('\n'.join(names) + '\n').encode(), cwd=root, stdout=out, check=True)
+        if trusted_virgl:
+            packed = archive.with_suffix('.zst')
+            subprocess.run(['zstd','-q','-1','-T1',archive,'-o',packed],check=True)
+            packed.replace(archive)
         manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
         qemu = shutil.which('qemu-system-x86_64')
         if not qemu or not manager.is_file():

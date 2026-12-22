@@ -14,6 +14,8 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import subprocess
+import sys
 import fcntl
 
 import appimage_catalog
@@ -357,6 +359,17 @@ def reconcile(root, plan_dir, plan_id, *, confirmed_core):
         _write_plan(path, plan)
     return {'plan_id':plan_id, 'state':outcome, 'system_changed':False}
 
+def reconcile_readback(root, plan_dir, plan_id, stream):
+    """Consume trusted platform-provider output; this adapter does not authenticate stdin."""
+    _,plan = _load(plan_dir,plan_id)
+    evidence = stream.read(65537)
+    if not 0 < len(evidence) <= 65536:
+        raise ValueError('invalid boot evidence length')
+    helper = Path(__file__).resolve().parents[1]/'target/release/examples/appimage-guest'
+    core = subprocess.check_output([helper,'catalog-boot-outcome',plan['current_generation'],plan['target_generation']],
+                                   input=evidence,timeout=5).decode('ascii').strip()
+    return reconcile(root,plan_dir,plan_id,confirmed_core=core)
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
@@ -377,6 +390,9 @@ def main(argv=None):
     for option in ('catalog','plans','plan-id','approved-json','profiles-json'):
         hold.add_argument('--' + option, required=True)
     release = sub.add_parser('reconcile')
+    automatic = sub.add_parser('reconcile-readback')
+    for option in ('catalog','plans','plan-id'):
+        automatic.add_argument('--'+option,required=True)
     for option in ('catalog','plans','plan-id','confirmed-core'):
         release.add_argument('--' + option, required=True)
     commit = sub.add_parser('commit-marker')
@@ -394,6 +410,8 @@ def main(argv=None):
                            supported_runtime_profiles=read_json(args.profiles_json),
                            runtime_profile=args.runtime_profile,
                            migrations=read_json(args.migrations_json) if args.migrations_json else None)
+    elif args.command == 'reconcile-readback':
+        result = reconcile_readback(args.catalog,args.plans,args.plan_id,sys.stdin.buffer)
     elif args.command == 'reconcile':
         result = reconcile(args.catalog, args.plans, args.plan_id, confirmed_core=args.confirmed_core)
     elif args.command in ('verify','freeze'):

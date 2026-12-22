@@ -1207,6 +1207,58 @@ directed `Response` with a guest URI under `file:///tmp/home/Documents/`.
 These operations target idle installations. The host service is not a
 transparent guest session bus or a replacement for the system portal.
 
+### Native development desktop and guest services
+
+Build the X11 shell with `cc sdk/desktop-shell.c -o target/desktop-shell -lX11 -ljson-c`
+and the viewer with `cc sdk/gl-viewer.c -o target/gl-viewer -lGL -lX11 -lEGL`.
+Run `PATH="$PWD/target:$PATH" target/desktop-shell scripts/appimage_catalog.py CATALOG KERNEL BUSYBOX`
+after building the usual guest runtime and Rust bridge. Select an installation
+and press Y to approve a 900-second session. The shell lists up to 256 IDs and
+revisions at startup. Its two workspaces control viewer visibility; hidden
+guests still consume their reservations. This is a development launcher.
+
+`run --portal-document NAME --wayland` adds a private D-Bus daemon and
+`sdk/guest-portal.c` to an installed guest. Supply the usual run arguments,
+including the display directory. This option requires host GIO headers and
+dbus-daemon for staging. It selects one existing filename for chooser responses;
+the app still has its normal access to its private document tree.
+It owns the standard `org.freedesktop.portal.Desktop` name only on the guest's
+private session bus; do not launch it in the host login session. Build on a
+GIO development environment with `cc -std=c11 sdk/guest-portal.c -o
+guest-portal $(pkg-config --cflags --libs gio-2.0 glib-2.0)`. Start it inside
+the guest with `DBUS_SESSION_BUS_ADDRESS` set to the guest-private bus address.
+The Filesystem capability boundary is the configured guest
+`/tmp/home/Documents` directory (or `OZMA_GUEST_DOCUMENTS` for an isolated
+test fixture). `OZMA_PORTAL_DOCUMENT` pins the basename. An optional
+`document_name` must match it exactly; paths,
+directories, symlinks and ambient files are rejected. `OpenFile` returns an
+existing regular-file URI there. `SaveFile` currently provides the same
+preapproved existing-file capability (it does not create or overwrite files).
+Both use standard portal Request objects; `Request.Close` cancels a pending
+response. Run `python3 scripts/test_guest_portal.py` to compile the service and
+exercise it under `dbus-run-session`.
+
+`--trusted-virgl /dev/dri/renderD129 MODULE_ROOT` requires a trusted AppImage,
+matching `vmlinuz-RELEASE`, virtio display, 1024 MiB profile, Wayland and an
+extended session. The node is host-specific. QEMU hosts virgl in process;
+do not enable this for untrusted applications. The fixture uses GBM with
+readback to a Wayland shared-memory buffer. Default composition remains software.
+
+`scripts/appimage_data_migration.py ROOT ID REVISION DOCUMENT_VERSION PLAN [--reverse]`
+accepts JSON such as `{"from":0,"to":1,"moves":[{"op":"move","from":"a","to":"b"}]}`.
+Use the same plan and latest document version to reverse. Revoke shares and
+disable automatic database backups first. The catalog journals the snapshot
+and schema step together. This operation does not execute SQL on guest data.
+The SQLite-provider bridge offers `catalog-migrate ROOT` for additive catalog
+columns and `catalog-idle ROOT ID REVISION TOKEN` for exact hold checks.
+Python still applies receipts and handles destructive removal.
+
+`appimage_update_gate.py reconcile-readback --catalog ROOT --plans DIR --plan-id ID`
+reads up to 64 KiB of JSON with `appraised`, `old`, `observed`, `protected`
+(two boot snapshots and corresponding floors). Only feed independently
+authenticated platform readbacks. The adapter checks consistency, not origin.
+A selector change with a pending floor advance leaves the fence in place.
+
 The release `appimage-guest` binary now decides restart delays and exit outcomes.
 To enable native SQLite dispatch claims, build `cargo build --locked --release
 -p ozmad --features sqlite-provider --bin ozmad --example appimage-guest` and

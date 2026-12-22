@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "xdg-shell-client.h"
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -165,6 +166,12 @@ int main(int argc, char **argv) {
   uint32_t *pixels =
       mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   assert(pixels != MAP_FAILED);
+  int gpu = argc == 2 && !strcmp(argv[1], "virgl");
+  if (gpu) {
+    FILE *file = fopen("/tmp/virgl-frame", "rb");
+    assert(file && fread(pixels, 1, 65536, file) == 65536);
+    fclose(file);
+  }
   close(fd);
   surface = wl_compositor_create_surface(compositor);
   struct xdg_surface *xdg = xdg_wm_base_get_xdg_surface(shell, surface);
@@ -174,6 +181,10 @@ int main(int argc, char **argv) {
   wl_surface_commit(surface);
   assert(wl_display_roundtrip(display) >= 0);
   assert(wl_display_roundtrip(display) >= 0);
+  if (gpu) {
+    sleep(3);
+    return 0;
+  }
   while (!seen_key || !seen_mouse || !seen_shift || !resized || !released ||
          !copied)
     if (wl_display_dispatch(display) < 0)

@@ -14,6 +14,17 @@ MANAGER = Path(__file__).resolve().parents[1] / 'target/release/examples/appimag
 
 
 class NativeLifecycle(unittest.TestCase):
+    def test_additive_native_migration_is_repeatable(self):
+        with api['catalog'](self.root) as db:
+            db.execute('ALTER TABLE guest_budget DROP COLUMN headroom_mib')
+            db.execute('ALTER TABLE execution_control DROP COLUMN deadline')
+            db.execute("INSERT INTO execution_control(token,execution_id,requested) VALUES ('old','run',42)")
+        for _ in range(2):
+            subprocess.run([MANAGER,'catalog-migrate',self.root],check=True,timeout=10)
+        with api['catalog'](self.root) as db:
+            self.assertEqual(db.execute('SELECT headroom_mib FROM guest_budget').fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT deadline FROM execution_control WHERE token='old'").fetchone()[0],45)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name) / 'catalog'

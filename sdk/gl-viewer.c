@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <stdlib.h>
 
 static unsigned char frame[15 + 800 * 600 * 3];
 static int w, h;
@@ -129,6 +130,8 @@ int main(int argc, char **argv) {
     if (!visual)
       return 2;
     Window root = RootWindow(d, visual->screen);
+    const char *parent = getenv("OZMA_VIEWER_PARENT");
+    if (parent) root = strtoul(parent, NULL, 10);
     XSetWindowAttributes options = {
         .colormap = XCreateColormap(d, root, visual->visual, AllocNone),
         .event_mask = StructureNotifyMask | ExposureMask | KeyPressMask |

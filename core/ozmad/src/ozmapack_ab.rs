@@ -92,6 +92,37 @@ pub fn reconcile(
     Err(Error::CommitOutcomeUnknown)
 }
 
+/// Only a terminal, independently authenticated platform readback can release
+/// the application fence. Never treat the promoted selector alone as success.
+pub fn catalog_outcome(
+    appraised: &Snapshot,
+    old: &Floor,
+    observed: &Snapshot,
+    protected: &Floor,
+) -> Result<String, Error> {
+    if matches!(
+        reconcile(appraised, old, observed, protected),
+        Ok(Action::Complete)
+    ) {
+        return Ok(observed.state.active.generation_id.clone());
+    }
+    // Validate the original consumed trial before accepting explicit fallback.
+    if !matches!(
+        reconcile(appraised, old, appraised, old),
+        Ok(Action::Promote(_))
+    ) || protected != old
+        || appraised.revision.checked_add(1) != Some(observed.revision)
+        || observed.state.trial.is_some()
+        || observed.state.trial_one_shot
+        || observed.state.active != appraised.state.active
+        || observed.state.recovery != appraised.state.recovery
+    {
+        return Err(Error::CommitOutcomeUnknown);
+    }
+    observed.state.validate(protected)?;
+    Ok(observed.state.active.generation_id.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +159,18 @@ mod tests {
                 state,
             };
             let new = floor(&candidate);
+            assert!(catalog_outcome(&prior, &old, &after, &old).is_err());
+            assert_eq!(
+                catalog_outcome(&prior, &old, &after, &new).unwrap(),
+                candidate.generation_id
+            );
+            let mut fallback = after.clone();
+            fallback.state.active = prior.state.active.clone();
+            assert_eq!(
+                catalog_outcome(&prior, &old, &fallback, &old).unwrap(),
+                old.generation_id
+            );
+            assert!(catalog_outcome(&prior, &old, &fallback, &new).is_err());
             assert_eq!(
                 reconcile(&prior, &old, &after, &old),
                 Ok(Action::Advance(new.clone()))

@@ -356,6 +356,8 @@ def catalog(root, *, admission=False):
             id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, keep INTEGER NOT NULL, source TEXT)''')
         db.execute('''CREATE TABLE IF NOT EXISTS backup_pins (
             id TEXT NOT NULL, point INTEGER NOT NULL, PRIMARY KEY(id, point))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS document_schema_steps(
+            id TEXT, version INTEGER, source_revision INTEGER, digest TEXT, PRIMARY KEY(id,version))''')
         db.execute('''CREATE TABLE IF NOT EXISTS pending_restore (
             id TEXT PRIMARY KEY, request TEXT NOT NULL, snapshot BLOB NOT NULL)''')
         # A restore put may have survived a catalog rollback. Resolve it before
@@ -440,7 +442,7 @@ def queue_removal(db, root, key):
         db.execute('INSERT INTO removed_stores VALUES (?,?,?,?)', (key, name, st.st_dev, st.st_ino))
     for table in ('settings', 'documents', 'quotas', 'resource_profiles', 'guest_stats', 'isolation_profiles',
                   'guest_history', 'restart_profiles', 'health_profiles', 'lifecycle_events', 'managed_apps', 'document_keys', 'document_builds', 'document_epochs',
-                  'document_heads', 'retention', 'retired_stores', 'backups', 'backup_policy', 'backup_pins'):
+                  'document_heads', 'document_schema_steps', 'retention', 'retired_stores', 'backups', 'backup_policy', 'backup_pins'):
         db.execute(f'DELETE FROM {table} WHERE id=?', (key,))
 
 
@@ -1627,6 +1629,10 @@ def recover_one(root, expected_token):
         if not re.fullmatch('[0-9a-f]{32}', token):
             raise RuntimeError('invalid run token')
         path = root / (token + '.stopped')
+        if os.getenv('OZMA_NATIVE_INSTALL') == '1':
+            helper = Path(__file__).resolve().parents[1]/'target/release/examples/appimage-guest'
+            if subprocess.check_output([helper,'catalog-idle',root,key,str(revision),token],timeout=5).strip() != b'held':
+                raise RuntimeError('native recovery binding changed')
         expected = f'ozma-appimage-stopped-v1 {key} {revision} {token}\n'.encode()
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -2090,7 +2096,7 @@ def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=F
             policy = current
 
 
-def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, stream_input=False, stream_output=False, revoke_path=None):
+def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, stream_input=False, stream_output=False, revoke_path=None, trusted_virgl=None, portal_document=None):
     module = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))
     runner = module['run']
     execution_id = supervision[1] if supervision else secrets.token_hex(16)
@@ -2239,6 +2245,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
                **({'paste_file': paste_file} if paste_file is not None else {}),
                **({'copy_to': copy_to} if copy_to is not None else {}),
                **({'wayland': True} if wayland else {}),
+               **({'trusted_virgl': trusted_virgl} if trusted_virgl else {}),
+               **({'portal_document': portal_document} if portal_document else {}),
                checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
                **({'display_dir': display_dir} if display_dir is not None else {}),
                **({'heartbeat_notify': lambda: notify_heartbeat(root, key, token)} if health['interval'] else {}),
@@ -2366,6 +2374,7 @@ if __name__ == '__main__':
             cmd.add_argument('epoch', type=int)
             cmd.add_argument('kib', type=int)
     commands.add_parser('collect-packages').add_argument('--apply', action='store_true')
+    commands.add_parser('desktop-list')
     rotate = commands.add_parser('rotate-documents')
     rotate.add_argument('key')
     rotate.add_argument('revision', type=int)
@@ -2406,6 +2415,9 @@ if __name__ == '__main__':
             cmd.add_argument('--live-mount', action='store_true')
             if action == 'run':
                 cmd.add_argument('--wayland-clipboard', action='store_true')
+                cmd.add_argument('--portal-document', help='expose an existing private basename through the guest FileChooser')
+                cmd.add_argument('--trusted-virgl', nargs=2, metavar=('RENDER_NODE','MODULE_ROOT'),
+                                 help='grant this trusted development guest a virtual GPU')
                 cmd.add_argument('--microphone', type=Path)
                 cmd.add_argument('--speaker', type=Path)
                 cmd.add_argument('--stream-input', action='store_true', help='grant live PipeWire microphone for up to 60s')
@@ -2469,6 +2481,9 @@ if __name__ == '__main__':
             print(json.dumps([dict(row) for row in db.execute('''SELECT installs.*, running.slot IS NOT NULL AS held,
                 display_metadata.details FROM installs LEFT JOIN running USING(id)
                 LEFT JOIN display_metadata USING(id,generation) ORDER BY installs.id''')]))
+    elif action == 'desktop-list':
+        with catalog(args['root']) as db:
+            print(json.dumps([dict(row) for row in db.execute('SELECT id,revision FROM installs ORDER BY id LIMIT 256')]))
     elif action == 'history':
         print(json.dumps(history(**args)))
     elif action == 'restore':

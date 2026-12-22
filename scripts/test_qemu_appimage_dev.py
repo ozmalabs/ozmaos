@@ -23,6 +23,14 @@ catalog_api = runpy.run_path(str(Path(__file__).with_name('appimage_catalog.py')
 @unittest.skipUnless(all(os.getenv(k) for k in ('APPIMAGE_TEST_RUNTIME', 'OZMA_KERNEL', 'OZMA_BUSYBOX')),
                      'requires trusted x86-64 kernel, static BusyBox and AppImage runtime')
 class Guest(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('OZMA_WAYLAND_CLIENT'), 'requires Weston')
+    def test_portal_startup(self):
+        self.wayland_fixture(Path(os.environ['OZMA_WAYLAND_CLIENT']),False,'portal')
+
+    @unittest.skipUnless(os.getenv('OZMA_VIRGL_NODE'), 'requires explicitly approved guest GPU')
+    def test_virgl_wayland(self):
+        self.wayland_fixture(Path(__file__).resolve().parents[1]/'target/wayland-input-test',False,'virgl')
+
     def test_runtime_cache_requires_exact_pins(self):
         pins = run.__globals__['runtime_pins']
         with tempfile.TemporaryDirectory() as tmp:
@@ -182,10 +190,14 @@ wait "$pid"
                 script.write_text('#!/bin/sh\nset -e\n/bin/ozma-record | /bin/ozma-play\nexec "${0%/*}/client"\n')
                 if grab:
                     script.write_text(script.read_text().rstrip() + ' grab\n')
-            if toolkit == 'extended':
+            if toolkit == 'virgl':
+                script.write_text('#!/bin/sh\nset -eu\n/bin/ozma-virgl --wayland-frame\nexec "${0%/*}/client" virgl\n')
+            elif toolkit == 'extended':
                 duration = int(os.getenv('OZMA_ENDURANCE_SECONDS', '28'))
                 self.assertTrue(28 <= duration <= 3570)
                 script.write_text(script.read_text().replace('sleep 4', f'sleep {duration}'))
+            elif toolkit == 'portal':
+                script.write_text(script.read_text().replace('#!/bin/sh\n','#!/bin/sh\ntest -S /tmp/wayland/bus && test -n "$DBUS_SESSION_BUS_ADDRESS" || exit 54\n'))
             elif toolkit:
                 (tree / 'sample.ui').write_text('<interface><object class="GtkWindow" id="window"><child><object class="GtkButton" id="button"><property name="label">Ozma</property><property name="visible">True</property></object></child></object></interface>')
                 args = 'preview "${0%/*}/sample.ui"' if toolkit.startswith('gtk') else ''
@@ -266,7 +278,7 @@ wait "$pid"
                 return
             spawn = subprocess.run
             def inject(args, **kwargs):
-                if input_test and Path(args[0]).name == 'appimage-guest' and args[1] not in ('documents','sealed-documents'):
+                if input_test and Path(args[0]).name == 'appimage-guest' and Path(args[1]).name == 'qemu':
                     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
                         for packet in (b'key down Shift_L\n', b'code down 30\n', b'mouse 12 34 1\n',
                                        b'mouse 22 44 1\n', b'mouse 22 44 0\n'):
@@ -282,6 +294,14 @@ wait "$pid"
                            microphone=work / 'mic.wav', speaker=work / 'output.wav',session_seconds=60) if input_test else {}
             if toolkit == 'extended':
                 options['session_seconds'] = duration + 17
+            if toolkit == 'portal':
+                import appimage_portal
+                appimage_portal.import_document(root,key,1,'note',work/'text')
+                options['portal_document']='note'
+            if toolkit == 'virgl':
+                catalog_api['set_budget'](root,0,2)
+                catalog_api['set_resources'](root,key,1,0,1024,1)
+                options.update(session_seconds=90, trusted_virgl=(os.environ['OZMA_VIRGL_NODE'],os.environ['OZMA_VIRGL_MODULES']))
             replace = os.replace
             stamps = []
             phases = []
@@ -322,7 +342,10 @@ wait "$pid"
                 for x,y,color in [(25,25,b'\xff\0\0'), (33,41,b'\xff\0\0' if grab else b'\0\xff\0'), (90,90,b'\0\0\0')]:
                     start = 15+3*(y*w+x)
                     self.assertEqual(frame[start:start+3], color)
-            if not input_test:
+            if toolkit == 'virgl':
+                self.assertEqual(frame[15:18],b'\xff\x00\x00')
+                self.assertEqual(frame[15+3*80:18+3*80],b'\x00\xff\x00')
+            elif not input_test:
                 self.assertGreater(len(set(frame[15:])), 3)
             if not input_test and not toolkit and os.getenv('OZMA_MEASURE_DISPLAY'):
                 self.assertGreaterEqual(len(stamps), 2)
@@ -496,8 +519,8 @@ exec /bin/busybox sleep 6
 
             def control_guest(args, **kwargs):
                 bridge = args[5:] if len(args) > 5 and args[1] == '-I' else args
-                if not (Path(bridge[0]).name == 'appimage-guest' and bridge[1] not in
-                        ('documents', 'sealed-documents')):
+                if not (Path(bridge[0]).name == 'appimage-guest' and
+                        (bridge[1] == '--memory-mib' or Path(bridge[1]).name == 'qemu')):
                     return spawn(args, **kwargs)
                 proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                         text=kwargs.get('text', False), env=kwargs.get('env'))
@@ -628,7 +651,7 @@ printf '%s' "$cpu" >> "$HOME/ozma-state"
 
             def wait_then_spawn(args, **kwargs):
                 bridge = args[5:] if len(args) > 5 and args[1] == '-I' else args
-                if Path(bridge[0]).name == 'appimage-guest' and bridge[1] not in ('documents', 'sealed-documents'):
+                if Path(bridge[0]).name == 'appimage-guest' and (bridge[1] == '--memory-mib' or Path(bridge[1]).name == 'qemu'):
                     gate.wait(timeout=60)
                     result = spawn(args, **kwargs)
                     custom = bridge[1] == '--memory-mib'
@@ -971,7 +994,7 @@ fi
 
                 def check_journal(args, **kwargs):
                     result = execute(args, **kwargs)
-                    if Path(args[0]).name == 'appimage-guest' and args[1] != 'documents':
+                    if Path(args[0]).name == 'appimage-guest' and Path(args[1]).name == 'qemu':
                         self.assertNotIn(b'ozma-state:', result.stdout)
                         state = Path(args[4])
                         desired = json.loads((state / 'desired.json').read_bytes())
