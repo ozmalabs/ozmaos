@@ -46,6 +46,13 @@ class Guest(unittest.TestCase):
             key = catalog_api['select'](root, source=pack, generation=generation, digest=digest)['id']
             args = (root, key, 1, os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'])
 
+            keys = work / 'keys'
+            keys.mkdir(mode=0o700)
+            env = patch.dict(os.environ, OZMA_CATALOG_KEYS=str(keys))
+            env.start()
+            self.addCleanup(env.stop)
+            catalog_api['encrypt_catalog'](root)
+
             def documents():
                 head = catalog_api['history'](root, key, 1)['current']
                 return catalog_api['read_documents'](root, key, head)
@@ -85,6 +92,7 @@ class Guest(unittest.TestCase):
                 policy = catalog_api['retain'](root, key, 1, version, 1)
                 self.assertGreaterEqual(policy['pruned_through'], point)
                 command = ['python3', Path(__file__).with_name('appimage_catalog.py'), root]
+                subprocess.check_output(command + ['rotate-key'])
                 points = json.loads(subprocess.check_output(command + ['backups', key, '1']))
                 self.assertEqual(len(points['entries']), 2)
                 subprocess.check_output(command + ['restore-backup', key, '1', str(version), str(point)])

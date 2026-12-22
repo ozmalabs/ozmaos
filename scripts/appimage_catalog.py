@@ -19,17 +19,122 @@ from ozma_sdk import Package
 from ozma_sdk.ozmapack_appimage import stage_guest_image
 
 
+class CatalogConnection(sqlite3.Connection):
+    cipher = None
+    key_id = None
+
+
+def key_directory(root):
+    path = os.environ.get('OZMA_CATALOG_KEYS')
+    if not path or not Path(path).is_absolute():
+        raise ValueError('set OZMA_CATALOG_KEYS to an absolute private directory')
+    directory = Path(path)
+    if directory.resolve().is_relative_to(root.resolve()):
+        raise ValueError('key directory must be outside catalog')
+    st = directory.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise PermissionError('requires private locally owned key directory')
+    return directory
+
+
+def unlock(db, root):
+    row = db.execute('SELECT key_id FROM encryption WHERE slot=1').fetchone()
+    # Keep an independent format marker in the SQLite header. Never interpret
+    # encrypted settings as plaintext after losing the key selection row.
+    marker = db.execute('PRAGMA application_id').fetchone()[0]
+    if marker != (0x4F5A4331 if row else 0):
+        raise ValueError('inconsistent catalog encryption state')
+    if row is None:
+        return
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    ident = row[0]
+    if not re.fullmatch('[0-9a-f]{64}', ident):
+        raise ValueError('invalid catalog key identifier')
+    fd = os.open(key_directory(root) / ident, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise PermissionError('unsafe catalog key')
+        secret = stream.read(33)
+    if len(secret) != 32 or hashlib.sha256(secret).hexdigest() != ident:
+        raise ValueError('wrong catalog key')
+    db.cipher, db.key_id = AESGCM(secret), ident
+
+
+def seal(cipher, data, *context):
+    if cipher is None:
+        return data
+    nonce = secrets.token_bytes(12)
+    return nonce + cipher.encrypt(nonce, data, json.dumps(context).encode())
+
+
+def unseal(db, data, *context):
+    if db.cipher is None:
+        return data
+    from cryptography.exceptions import InvalidTag
+    try:
+        return db.cipher.decrypt(data[:12], data[12:], json.dumps(context).encode())
+    except (InvalidTag, ValueError) as exc:
+        raise ValueError('catalog authentication failed') from exc
+
+
+def encrypt_catalog(root, rotate=False):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    with catalog(root) as db:
+        if rotate != bool(db.cipher):
+            raise ValueError('unexpected catalog encryption state')
+        if any(db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
+               for table in ('running', 'pending_save', 'pending_settings', 'pending_restore')):
+            raise RuntimeError('catalog busy')
+        directory = key_directory(root)
+        secret = AESGCM.generate_key(bit_length=256)
+        ident = hashlib.sha256(secret).hexdigest()
+        # Persist the new key before switching rows. Keep old keys for offline copies.
+        fd = os.open(directory / ident, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(secret)
+            stream.flush()
+            os.fsync(fd)
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        cipher = AESGCM(secret)
+        db.execute('''CREATE TABLE new_settings (id TEXT PRIMARY KEY, version INTEGER NOT NULL,
+                      value BLOB NOT NULL CHECK(length(value) BETWEEN 28 AND 4124))''')
+        for key, version, value in db.execute('SELECT id,version,value FROM settings'):
+            context = ('settings', key, version)
+            data = unseal(db, value, *context)
+            db.execute('INSERT INTO new_settings VALUES (?,?,?)', (key, version, seal(cipher, data, *context)))
+        db.execute('DROP TABLE settings')
+        db.execute('ALTER TABLE new_settings RENAME TO settings')
+        for key, point, digest, value in db.execute('SELECT id,point,digest,data FROM backups ORDER BY id,point'):
+            context = ('backup', key, point, digest)
+            data = unseal(db, value, *context)
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError('damaged backup')
+            db.execute('UPDATE backups SET data=? WHERE id=? AND point=?',
+                       (seal(cipher, data, *context), key, point))
+        db.execute('INSERT OR REPLACE INTO encryption VALUES (1,?)', (ident,))
+        db.execute('PRAGMA application_id=0x4F5A4331')
+        return dict(key_id=ident, previous=db.key_id)
+
+
 @contextmanager
 def catalog(root):
     root.mkdir(mode=0o700, exist_ok=True)
     st = root.lstat()
     if root.is_symlink() or st.st_uid != os.geteuid() or st.st_mode & 0o077:
         raise PermissionError('requires private locally owned catalog')
-    db = sqlite3.connect(root / 'catalog.sqlite', timeout=0)
+    db = sqlite3.connect(root / 'catalog.sqlite', timeout=0, factory=CatalogConnection)
     db.row_factory = sqlite3.Row
     try:
         db.execute('PRAGMA synchronous=FULL')
+        db.execute('PRAGMA secure_delete=ON')
         db.execute('BEGIN IMMEDIATE')
+        db.execute('CREATE TABLE IF NOT EXISTS encryption (slot INTEGER PRIMARY KEY CHECK(slot=1), key_id TEXT NOT NULL)')
+        unlock(db, root)
         db.execute('''CREATE TABLE IF NOT EXISTS installs (
             id TEXT PRIMARY KEY, revision INTEGER NOT NULL, generation TEXT NOT NULL,
             digest TEXT NOT NULL, previous_generation TEXT, previous_digest TEXT)''')
@@ -67,6 +172,7 @@ def catalog(root):
             # A subsequent stale command must not roll back completed recovery.
             db.commit()
             db.execute('BEGIN IMMEDIATE')
+            unlock(db, root)
         yield db
         db.commit()
     finally:
@@ -303,7 +409,8 @@ def remember_backup(db, key, revision, previous, snapshot):
     if page < 512 or page & (page - 1) or len(data) % page:
         return
     digest = hashlib.sha256(data).hexdigest()
-    db.execute('INSERT INTO backups VALUES (?,?,?,?)', (key, revision, digest, data))
+    protected = seal(db.cipher, data, 'backup', key, revision, digest)
+    db.execute('INSERT INTO backups VALUES (?,?,?,?)', (key, revision, digest, protected))
     prune_backups(db, key, backup_policy(db, key)['keep'])
 
 
@@ -353,16 +460,17 @@ def configure_backups(root, key, revision, epoch, *, keep=None, source=None, poi
 def backups(root, key, revision):
     with catalog(root) as db:
         selected(db, key, revision)
-        entries = db.execute('''SELECT point, digest AS sha256, length(data) AS bytes,
+        entries = db.execute('''SELECT point, digest AS sha256, length(data)-? AS bytes,
                                 point IN (SELECT point FROM backup_pins WHERE id=?) AS pinned
-                                FROM backups WHERE id=? ORDER BY point DESC''', (key, key))
+                                FROM backups WHERE id=? ORDER BY point DESC''', (28 if db.cipher else 0, key, key))
         return dict(version=document_state(db, key)['version'], **backup_policy(db, key),
                     entries=[dict(row) for row in entries])
 
 
 def finish_restore(db, root, pending):
     key = pending['id']
-    publish_documents(db, root, key, pending['request'], pending['snapshot'])
+    snapshot = unseal(db, pending['snapshot'], 'restore', key, pending['request'])
+    publish_documents(db, root, key, pending['request'], snapshot)
     db.execute('DELETE FROM pending_restore WHERE id=?', (key,))
 
 
@@ -375,7 +483,8 @@ def restore_backup(root, key, revision, version, target):
         if db.execute('SELECT 1 FROM running WHERE id=?', (key,)).fetchone():
             raise RuntimeError('installation in use')
         row = db.execute('SELECT * FROM backups WHERE id=? AND point=?', (key, target)).fetchone()
-        if not row or hashlib.sha256(row['data']).hexdigest() != row['digest']:
+        data = unseal(db, row['data'], 'backup', key, target, row['digest']) if row else None
+        if not row or hashlib.sha256(data).hexdigest() != row['digest']:
             raise ValueError('missing or damaged backup')
         attrs = {}
         files = read_documents(root, key, state['current'], db, attrs)
@@ -383,13 +492,14 @@ def restore_backup(root, key, revision, version, target):
                                           'backup.db-journal', 'backup-stage', 'backup-stage-wal',
                                           'backup-stage-shm', 'backup-stage-journal')):
             raise ValueError('backup path or sidecar conflict')
-        files['backup.db'] = row['data']
+        files['backup.db'] = data
         if len(files) > 32 or sum(map(len, files.values())) > 65536:
             raise ValueError('document quota exceeded')
         snapshot = ''.join(f'{k}:{files[k].hex()}' + (':' + attrs[k] if k in attrs else '')
                            + '\n' for k in sorted(files)).encode('ascii')
         request = secrets.token_hex(16)
-        db.execute('INSERT INTO pending_restore VALUES (?,?,?)', (key, request, snapshot))
+        db.execute('INSERT INTO pending_restore VALUES (?,?,?)',
+                   (key, request, seal(db.cipher, snapshot, 'restore', key, request)))
     # Opening the catalog completes the durable request, including after a restart.
     with catalog(root) as db:
         return document_state(db, key)
@@ -414,11 +524,13 @@ def publish_documents(db, root, key, request, snapshot):
 def finish_save(db, root, key, token):
     pending = db.execute('SELECT * FROM pending_save WHERE token=?', (token,)).fetchone()
     if pending:
-        publish_documents(db, root, key, pending['request'], pending['snapshot'])
+        snapshot = unseal(db, pending['snapshot'], 'save', key, token, pending['request'])
+        publish_documents(db, root, key, pending['request'], snapshot)
         value = db.execute('SELECT value FROM pending_settings WHERE token=?', (token,)).fetchone()
-        if value and private_settings(db, key)[1] != value[0]:
-            db.execute('''INSERT INTO settings VALUES (?,1,?) ON CONFLICT(id)
-                          DO UPDATE SET version=version+1,value=excluded.value''', (key, value[0]))
+        if value:
+            data = unseal(db, value[0], 'pending', key, token, pending['request'])
+            if private_settings(db, key)[1] != data:
+                write_settings(db, key, data)
         db.execute('DELETE FROM pending_settings WHERE token=?', (token,))
         db.execute('DELETE FROM pending_save WHERE token=?', (token,))
 
@@ -434,10 +546,12 @@ def save_live(root, key, revision, token, snapshot, settings=None):
                 raise RuntimeError('guest ownership changed')
             selected(db, key, revision)
             if prepare:
+                request = secrets.token_hex(16)
                 db.execute('INSERT INTO pending_save VALUES (?,?,?)',
-                           (token, secrets.token_hex(16), snapshot))
+                           (token, request, seal(db.cipher, snapshot, 'save', key, token, request)))
                 if settings is not None:
-                    db.execute('INSERT INTO pending_settings VALUES (?,?)', (token, settings))
+                    db.execute('INSERT INTO pending_settings VALUES (?,?)',
+                               (token, seal(db.cipher, settings, 'pending', key, token, request)))
             else:
                 finish_save(db, root, key, token)
 
@@ -478,8 +592,7 @@ def recover(root, expected_token=None):
                             or header != f'documents:{len(snapshot)}'.encode()):
                         raise RuntimeError('invalid stop receipt')
                     publish_documents(db, root, key, token, snapshot)
-                db.execute('''INSERT INTO settings VALUES (?,1,?) ON CONFLICT(id)
-                              DO UPDATE SET version=version+1,value=excluded.value''', (key, value))
+                write_settings(db, key, value)
         db.execute('DELETE FROM running WHERE slot=1 AND token=?', (token,))
     # Delete only after durable catalog commit; stale tokens cannot release later runs.
     path.unlink(missing_ok=True)
@@ -488,7 +601,13 @@ def recover(root, expected_token=None):
 
 def private_settings(db, key):
     row = db.execute('SELECT version,value FROM settings WHERE id=?', (key,)).fetchone()
-    return tuple(row) if row else (0, b'')
+    return (row[0], unseal(db, row[1], 'settings', key, row[0])) if row else (0, b'')
+
+
+def write_settings(db, key, data):
+    version = private_settings(db, key)[0] + 1
+    db.execute('INSERT OR REPLACE INTO settings VALUES (?,?,?)',
+               (key, version, seal(db.cipher, data, 'settings', key, version)))
 
 
 def launch(root, key, revision, kernel, busybox, *, live_mount=False):
@@ -546,6 +665,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
+    for action in ('encrypt-catalog', 'rotate-key', 'key-status'):
+        commands.add_parser(action)
     for action in ('install', 'update', 'rollback', 'run', 'list', 'recover', 'history', 'restore', 'retain', 'backups', 'restore-backup', 'backup-policy', 'pin-backup', 'unpin-backup'):
         cmd = commands.add_parser(action)
         if action in ('update', 'rollback', 'run', 'history', 'restore', 'retain', 'backups', 'restore-backup', 'backup-policy', 'pin-backup', 'unpin-backup'):
@@ -578,7 +699,12 @@ if __name__ == '__main__':
             cmd.add_argument('--approve-dev-guest', action='store_true', required=True)
     args = vars(parser.parse_args())
     action = args.pop('action')
-    if action == 'list':
+    if action == 'key-status':
+        with catalog(args['root']) as db:
+            print(json.dumps(dict(key_id=db.key_id)))
+    elif action in ('encrypt-catalog', 'rotate-key'):
+        print(json.dumps(encrypt_catalog(args['root'], rotate=action == 'rotate-key')))
+    elif action == 'list':
         with catalog(args['root']) as db:
             print(json.dumps([dict(row) for row in db.execute('''SELECT installs.*, running.slot IS NOT NULL AS held
                 FROM installs LEFT JOIN running USING(id) ORDER BY installs.id''')]))

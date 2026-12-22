@@ -148,7 +148,71 @@ class Catalog(unittest.TestCase):
         self.assertEqual((restored['id'], restored['revision'], restored['generation']),
                          (self.key, 3, self.first['generation']))
 
+    def key_dir(self):
+        keys = self.work / 'keys'
+        keys.mkdir(mode=0o700)
+        env = patch.dict(os.environ, OZMA_CATALOG_KEYS=str(keys))
+        env.start()
+        self.addCleanup(env.stop)
+        return keys
+
+    def test_catalog_encryption_and_rotation(self):
+        keys = self.key_dir()
+        other = select(self.root, **self.first)['id']
+        original = b'private-setting-' * 256
+        backup = b'private-backup' * 100
+        with api['catalog'](self.root) as db:
+            api['write_settings'](db, self.key, original)
+            api['write_settings'](db, other, b'other')
+            db.execute('INSERT INTO backups VALUES (?,?,?,?)',
+                       (self.key, 1, hashlib.sha256(backup).hexdigest(), backup))
+        encrypt = api['encrypt_catalog']
+        old = encrypt(self.root)['key_id']
+        self.assertEqual((keys / old).stat().st_mode & 0o777, 0o600)
+        with api['catalog'](self.root) as db:
+            self.assertEqual(api['private_settings'](db, self.key), (1, original))
+            encrypted = db.execute('SELECT data FROM backups').fetchone()[0]
+            self.assertNotIn(backup, encrypted)
+            self.assertNotIn(original, db.execute('SELECT value FROM settings WHERE id=?', (self.key,)).fetchone()[0])
+        rotated = encrypt(self.root, rotate=True)
+        self.assertEqual(rotated['previous'], old)
+        current = keys / rotated['key_id']
+        current.rename(keys / 'missing')
+        with self.assertRaises(FileNotFoundError):
+            api['backups'](self.root, self.key, 1)
+        current.write_bytes((keys / old).read_bytes())
+        current.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, 'wrong catalog key'):
+            api['backups'](self.root, self.key, 1)
+        (keys / 'missing').replace(current)
+        with api['catalog'](self.root) as db:
+            self.assertNotEqual(db.execute('SELECT data FROM backups').fetchone()[0], encrypted)
+            self.assertEqual(api['private_settings'](db, self.key), (1, original))
+            db.execute('UPDATE settings SET value=(SELECT value FROM settings WHERE id=?) WHERE id=?',
+                       (self.key, other))
+            with self.assertRaisesRegex(ValueError, 'authentication failed'):
+                api['private_settings'](db, other)
+        with self.assertRaisesRegex(ValueError, 'authentication failed'):
+            encrypt(self.root, rotate=True)
+        with api['catalog'](self.root) as db:
+            self.assertEqual(db.key_id, rotated['key_id'])
+            self.assertEqual(api['private_settings'](db, self.key), (1, original))
+            db.execute('DELETE FROM encryption')
+        with self.assertRaisesRegex(ValueError, 'inconsistent catalog'):
+            api['backups'](self.root, self.key, 1)
+
+    def test_catalog_key_directory_policy(self):
+        keys = self.key_dir()
+        keys.chmod(0o755)
+        with self.assertRaises(PermissionError):
+            api['encrypt_catalog'](self.root)
+        with patch.dict(os.environ, OZMA_CATALOG_KEYS=str(self.root)):
+            with self.assertRaisesRegex(ValueError, 'outside catalog'):
+                api['encrypt_catalog'](self.root)
+
     def test_interrupted_live_save_is_replayed_under_exact_hold(self):
+        self.key_dir()
+        api['encrypt_catalog'](self.root)
         token = 'e' * 32
         other = select(self.root, **self.first)['id']
         with api['catalog'](self.root) as db:
@@ -168,6 +232,10 @@ class Catalog(unittest.TestCase):
         self.assertEqual(api['history'](self.root, self.key, 1)['entries'], [])
         with api['catalog'](self.root) as db:
             self.assertEqual(api['private_settings'](db, self.key), (0, b''))
+            self.assertNotEqual(db.execute('SELECT value FROM pending_settings').fetchone()[0], b'live')
+            self.assertNotEqual(db.execute('SELECT snapshot FROM pending_save').fetchone()[0], b'a:01\n')
+        with self.assertRaisesRegex(RuntimeError, 'busy'):
+            api['encrypt_catalog'](self.root, rotate=True)
         receipt = self.root / (token + '.stopped')
         receipt.write_text(f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n')
         receipt.chmod(0o600)

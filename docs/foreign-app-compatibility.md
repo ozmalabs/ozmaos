@@ -174,7 +174,7 @@ rename, check the published copy before retrying.
 ### Discover and restore SQLite backups
 
 By default, the catalog keeps the latest eight new helper publications as
-copies per installation independently of document retention. These plaintext
+copies per installation independently of document retention. These catalog
 copies in `catalog.sqlite` can outlive deletion of the original file and its
 document history. Existing history is not scanned. The application may call
 the helper directly or the operator may enable a backup after successful exit.
@@ -199,6 +199,38 @@ an interrupted publication. An unresolved storage error can block catalog
 access until repaired. Use a separate copy of `backup.db` for application
 recovery. The live database and its WAL remain untouched. Never use
 `backup-stage` for recovery.
+
+### Optional catalog payload encryption
+
+This protects **settings, retained backup payloads and pending save/restore
+payloads in SQLite**. The rest of the catalog, including identifiers, digests,
+sizes and policy, remains readable. OzmaFS documents and their history,
+including `backup.db` and the original database, remain plaintext. Temporary
+guest images, serial logs and stop receipts can also contain plaintext. Use
+encrypted volumes for the catalog and temporary storage if required. This
+feature assumes a trusted local account and does not prevent catalog rollback.
+
+Install Python `cryptography` (tested with 50.0.2). Back up the catalog and
+OzmaFS stores, stop guests, and use only the updated catalog writer. Set the
+key directory for every invocation, outside the catalog:
+
+```sh
+export OZMA_CATALOG_KEYS="$HOME/.local/share/ozma-catalog-keys"
+mkdir -p -m 700 "$OZMA_CATALOG_KEYS"
+python3 scripts/appimage_catalog.py "$CATALOG" encrypt-catalog
+python3 scripts/appimage_catalog.py "$CATALOG" key-status
+# Later, with the catalog idle:
+python3 scripts/appimage_catalog.py "$CATALOG" rotate-key
+```
+
+Encryption is off by default. Enabling it migrates existing settings and
+retained backups. AES-256-GCM binds payloads to their record context. Rotation
+writes and syncs a new private key before switching the encrypted rows and
+key identifier in one transaction. Missing or incorrect keys block access.
+Back up the key directory separately after enabling or rotating. Retain old
+keys for older backups; failed migrations can leave unused key files.
+Losing a required key can make recovery impossible. Migration does not
+securely erase previous plaintext copies or filesystem snapshots.
 
 ### Backup policy and pinned recovery points
 
