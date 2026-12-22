@@ -1,0 +1,45 @@
+# Snap and Flatpak on OzmaOS
+
+## Available: offline inventory
+
+Use the SDK's `spec/prose/ozmapack-compat.md` capture commands first.
+Supply the expected generation from that capture independently of the pack.
+Install PyYAML for Snap. With the updated SDK adjacent:
+
+```sh
+PYTHONPATH=../ozma-sdk/python python3 scripts/review-compat-pack.py snap snap.pack GENERATION
+PYTHONPATH=../ozma-sdk/python python3 scripts/review-compat-pack.py flatpak flatpak.pack GENERATION
+PYTHONPATH=../ozma-sdk/python python3 -m unittest scripts/test_review_compat_pack.py
+```
+
+The tool recomputes inventory and flags selected declarations for review.
+Every report has `launch=false` and empty grants. Missing flags never imply
+safety. There is no archive extraction, installation, author authentication,
+dependency resolver or application launcher here.
+
+## Provider design and research
+
+Keep [ozmad](ozmad.md) as the only host supervisor. Start execution research
+with Flatpak applications, followed by strict application snaps. After
+upstream identity and dependency verification, test the upstream runtime
+inside a managed Linux guest. Run snapd and its required service manager
+there. Give guests separate identities, no shared home or administrative
+sockets and only explicitly brokered access. Guest identity alone cannot
+authorize an application. Native support requires separate qualification:
+
+* [Flatpak](https://docs.flatpak.org/en/latest/under-the-hood.html): preserve
+  `/app`, `/usr`, extensions and per-installation data. Enforce [permissions](https://docs.flatpak.org/en/latest/sandbox-permissions.html),
+  filter bus traffic and broker portals for files, capture and devices.
+* [Snap](https://documentation.ubuntu.com/core/explanation/security-and-sandboxing/):
+  preserve revision/common data, base mounts, layouts and command chains.
+  Require enforceable filesystem, device, syscall and interface restrictions.
+  Exclude classic, devmode, privileged interfaces, daemons and hooks from
+  the initial native subset. Deny unknown mandatory semantics.
+* Test actual access as motivated by [Dunlap et al., SACMAT 2022](https://doi.org/10.1145/3532105.3535016).
+  Compare upstream behavior with controlled GUI and CLI fixtures. Verify
+  denied home, bus, device and cross-app access, consent revocation, cleanup,
+  publisher collisions and dependency substitution before enabling launch.
+* Borrow [Nix profile generation switching](https://nix.dev/manual/nix/stable/package-management/profiles)
+  for per-installation selection. Pin all runtime dependencies, checkpoint
+  compatible state and test interruption and revocation on rollback. Keep
+  application selection independent of [Core A/B](ozmapack-ab.md).

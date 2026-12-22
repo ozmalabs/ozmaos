@@ -30,6 +30,26 @@ index; reaching that index blocks further promotion pending rescue renewal.
 
 ## Storage and boot
 
+### Development QEMU runtime handoff
+
+Run with a trusted x86-64 Linux kernel, static BusyBox and sibling SDK `8722c75`:
+
+```sh
+cargo build --locked --release --target x86_64-unknown-linux-musl -p ozmad --bin ozmad --features qemu-smoke
+cargo build --locked --manifest-path ../ozma-sdk/rust/Cargo.toml --release --target x86_64-unknown-linux-musl -p ozmapack-boot --features deflate --example verified-copy
+PYTHONPATH=../ozma-sdk/python python3 scripts/qemu-ozmapack-smoke.py "$KERNEL" target/x86_64-unknown-linux-musl/release/ozmad "$BUSYBOX" ../ozma-sdk/rust/target/x86_64-unknown-linux-musl/release/examples/verified-copy NEW_OUTPUT_DIR
+```
+
+The initramfs holds two OZMARO01 projections and trusted fixture pins. The
+guest streams `init` into a temporary file and executes `ozmad` only after
+every block passes. Three independent boots check B, fallback to A after
+corrupting B's last executable block, and refusal with both damaged. Logs
+and generation IDs remain in the output directory. QEMU supplies the kernel
+directly. This tests a RAM copy, without signed firmware selection, native
+filesystem mounts, durable attempt accounting or protected floor changes.
+
+### Production target
+
 Each slot is an independently bootable, immutable OzmaPack release set.
 The selector binds slot, descriptor digest, package generation and security
 epoch. The running system reads the selected pack directly. An installer

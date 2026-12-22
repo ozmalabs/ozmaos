@@ -76,6 +76,8 @@ circular logs by default. Details are in
 
 The [native OzmaPack A/B proposal](docs/ozmapack-ab.md) describes how Core
 generations would be distributed, trialed and recovered.
+The [Snap and Flatpak compatibility guide](docs/foreign-app-compatibility.md)
+covers offline inventory and the proposed execution boundary.
 
 [`docs/ozmad.md`](docs/ozmad.md) defines the native host: `ozmad` as service
 manager, seat broker and boot-generation owner, with no systemd on the host.
