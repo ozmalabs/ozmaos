@@ -415,6 +415,7 @@ impl DisposableAdmission {
         artifact: &QemuVmArtifact,
         owner: WorkloadOwnerId,
         requirements: WorkloadRequirements,
+        deadline_seconds: u64,
     ) -> Result<WorkloadOwnerId, WorkloadError> {
         let (memory_mib, vcpus) = (artifact.memory_mib, artifact.vcpus);
         let claim = |units| ResourceClaim {
@@ -431,7 +432,7 @@ impl DisposableAdmission {
             artifact_digest: artifact.digest.clone(),
             requirements,
             expected_admission_revision: self.0.revision(),
-            lease_ttl_ms: 60_000,
+            lease_ttl_ms: deadline_seconds * 1000,
             claims: BTreeMap::from([
                 (
                     ResourceDimension::MemoryBytes,
@@ -494,16 +495,29 @@ pub fn reconcile_installation(
     backend.disposable = true;
     backend.capabilities().check_requirements(&requirements)?;
     let mut admission = DisposableAdmission::open(&root, installation.is_some())?;
+    let deadline_seconds = match std::fs::read_to_string(root.join("session.seconds")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 60,
+        Ok(value) if installation.is_some() => {
+            let seconds = value
+                .parse::<u64>()
+                .map_err(|_| WorkloadError::Invalid("session duration"))?;
+            if !(25..=3660).contains(&seconds) {
+                return Err(WorkloadError::Invalid("session duration"));
+            }
+            seconds + 60
+        }
+        _ => return Err(WorkloadError::Invalid("session policy")),
+    };
     let owner = admission.reserve(
         &mut store,
         &id,
         backend.artifact(&digest)?,
         owner,
         requirements,
+        deadline_seconds,
     )?;
     // Include cold TCG firmware and kernel startup in the outer deadline.
-    // The guest independently limits AppRun to eight seconds.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(deadline_seconds);
     let started = reconcile_workload(&mut store, &mut backend, &id);
     // Reap even when persisting the post-start observation failed. Never
     // attempt to adopt or kill a process from a previous invocation.
@@ -747,6 +761,7 @@ mod tests {
                 },
                 WorkloadOwnerId::parse("appimage-install:test").unwrap(),
                 Default::default(),
+                60,
             )
             .unwrap();
         assert_eq!(store.snapshot().owner(&id), Some(&owner));

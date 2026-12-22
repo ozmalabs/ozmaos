@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """Developer-only disposable x86-64 guest for explicitly approved CLI fixtures."""
 import argparse
+import json
 import os
 import re
+import runpy
 from pathlib import Path
 import shutil
 import socket
+import stat
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from ozma_sdk import Package
 from ozma_sdk.ozmapack_appimage import stage_guest_image
+
+graphics = runpy.run_path(str(Path(__file__).with_name('appimage_graphics.py')))
 
 
 class GuestExit(RuntimeError):
@@ -348,8 +353,8 @@ def share_channel(tmp, writable, shared_commit, shared_refresh=None):
 
 
 @contextmanager
-def stop_channel(tmp, requested):
-    if requested is None:
+def stop_channel(tmp, requested, ready_notify=None, heartbeat_notify=None):
+    if requested is None and ready_notify is None and heartbeat_notify is None:
         yield
         return
     done = threading.Event()
@@ -366,23 +371,52 @@ def stop_channel(tmp, requested):
                     continue
                 with conn:
                     conn.settimeout(0.1)
-                    # Wait until the guest UART is configured, including for early requests.
+                    # Read bounded, newline-terminated control messages.
                     ready = b''
+                    notified = False
+                    app_ready = False
                     while not done.is_set():
                         try:
-                            data = conn.recv(6 - len(ready))
+                            data = conn.recv(1)
                         except TimeoutError:
+                            if app_ready and requested is not None:
+                                requested()  # Evaluate health even before the cooperative wait.
                             continue
                         except OSError:
                             return
                         if not data:
                             return
                         ready += data
-                        if not b'ready\n'.startswith(ready):
+                        if len(ready) > 11:
                             return
-                        if ready == b'ready\n':
-                            break
-                    while not done.wait(0.1):
+                        if ready.endswith(b'\n'):
+                            if ready == b'app-ready\n' and (ready_notify is not None or heartbeat_notify is not None):
+                                try:
+                                    if not notified:
+                                        if ready_notify is not None:
+                                            ready_notify()
+                                        notified = True
+                                    app_ready = True
+                                    conn.sendall(b'accepted\n')
+                                except (RuntimeError, ValueError, sqlite3.Error, OSError):
+                                    return
+                                ready = b''
+                                continue
+                            if ready == b'heartbeat\n' and app_ready and heartbeat_notify is not None:
+                                try:
+                                    heartbeat_notify()
+                                    conn.sendall(b'accepted\n')
+                                except (RuntimeError, ValueError, sqlite3.Error, OSError):
+                                    return
+                                ready = b''
+                                continue
+                            if ready == b'ready\n':
+                                break
+                            return
+                        if not any(message.startswith(ready) for message in
+                                   (b'app-ready\n', b'ready\n', b'heartbeat\n')):
+                            return
+                    while requested is not None and not done.wait(0.1):
                         if requested():
                             try:
                                 conn.sendall(b'stop\n')
@@ -390,7 +424,7 @@ def stop_channel(tmp, requested):
                                 return
                             done.wait()
                             return
-                return
+                continue
 
         worker = threading.Thread(target=broker, name='appimage-stop')
         worker.start()
@@ -401,12 +435,30 @@ def stop_channel(tmp, requested):
             worker.join()
 
 
+APP_READY = '''#!/bin/sh
+set -eu
+exec 3<>/dev/ttyS3
+printf 'app-ready\\n' >&3
+IFS= read -r -t 3 response <&3
+test "$response" = accepted
+'''
+
+
 WAIT_STOP = '''#!/bin/sh
 set -eu
 exec 3<>/dev/ttyS3
 echo ready >&3
 IFS= read -r command <&3
 test "$command" = stop
+'''
+
+
+HEARTBEAT = '''#!/bin/sh
+set -eu
+exec 3<>/dev/ttyS3
+printf 'heartbeat\\n' >&3
+IFS= read -r -t 3 response <&3
+test "$response" = accepted
 '''
 
 
@@ -420,6 +472,66 @@ if test -x /bin/ozma-save || test -x /bin/appimage-fuse || test -x /bin/ozma-sha
     $bb stty -F /dev/ttyS1 raw -echo 115200
     $bb chmod 600 /dev/ttyS1
     if test -x /bin/ozma-save; then $bb chown 65534:65534 /dev/ttyS1; fi
+fi
+if test -x /bin/ozma-frame; then
+    if test -f /virtio-display; then
+        count=0
+        until test -c /dev/vport0p1; do
+            count=$((count+1))
+            if test "$count" -gt 100; then echo 'ozma-guest: missing virtio port'; $bb poweroff -f; exit 1; fi
+            $bb usleep 20000
+        done
+        $bb ln -s /dev/vport0p1 /dev/ozdisplay
+    else
+        $bb stty -F /dev/ttyS4 raw -echo 115200 min 0 time 40
+        $bb ln -s /dev/ttyS4 /dev/ozdisplay
+    fi
+    $bb chmod 600 /dev/ozdisplay
+    $bb chown 65534:65534 /dev/ozdisplay
+fi
+if test -x /bin/ozma-stream-record; then
+    count=0
+    until test -c /dev/vport0p5; do
+        count=$((count+1))
+        if test "$count" -gt 100; then echo 'ozma-guest: missing microphone port'; $bb poweroff -f; exit 1; fi
+        $bb usleep 20000
+    done
+    $bb ln -s /dev/vport0p5 /dev/ozinput
+    $bb chmod 600 /dev/ozinput
+    $bb chown 65534:65534 /dev/ozinput
+fi
+if test -x /bin/ozma-stream-play; then
+    count=0
+    until test -c /dev/vport0p4; do
+        count=$((count+1))
+        if test "$count" -gt 100; then echo 'ozma-guest: missing stream port'; $bb poweroff -f; exit 1; fi
+        $bb usleep 20000
+    done
+    $bb ln -s /dev/vport0p4 /dev/ozstream
+    $bb chmod 600 /dev/ozstream
+    $bb chown 65534:65534 /dev/ozstream
+fi
+if test -x /bin/ozma-play; then
+    count=0
+    until test -c /dev/vport0p3; do
+        count=$((count+1))
+        if test "$count" -gt 100; then echo 'ozma-guest: missing speaker port'; $bb poweroff -f; exit 1; fi
+        $bb usleep 20000
+    done
+    $bb ln -s /dev/vport0p3 /dev/ozspeaker
+    $bb chmod 600 /dev/ozspeaker
+    $bb chown 65534:65534 /dev/ozspeaker
+fi
+if test -f /virtio-clipboard; then
+    count=0
+    until test -c /dev/vport0p2; do
+        count=$((count+1))
+        if test "$count" -gt 100; then echo 'ozma-guest: missing clipboard port'; $bb poweroff -f; exit 1; fi
+        $bb usleep 20000
+    done
+    $bb ln -s /dev/vport0p2 /dev/ozclipboard
+    $bb chmod 600 /dev/ozclipboard
+    $bb chown 65534:65534 /dev/ozclipboard
 fi
 if test -x /bin/ozma-share-save; then
     $bb stty -F /dev/ttyS2 raw -echo 115200 min 0 time 40
@@ -451,6 +563,17 @@ elif test -f /settings; then
     $bb chown 65534:65534 /tmp/home/ozma-state
 fi
 $bb chmod 755 /image
+if test -x /bin/ozma-wayland; then
+    $bb mkdir -m 700 /tmp/wayland
+    $bb chown 65534:65534 /tmp/wayland
+    $bb su -s /bin/sh -c 'exec /bin/busybox setpriv --nnp /bin/busybox env -i OZMA_OUTPUT=GUEST_OUTPUT XDG_RUNTIME_DIR=/tmp/wayland /bin/ozma-wayland' nobody </dev/null >/dev/null 2>&1 &
+    count=0
+    until test -S /tmp/wayland/wayland-0; do
+        count=$((count+1))
+        if test "$count" -gt 100; then echo 'ozma-guest: compositor failed'; $bb poweroff -f; exit 1; fi
+        $bb usleep 20000
+    done
+fi
 if test -x /bin/ozma-share-save; then
     while read -r grant; do
         $bb chown 65534:65534 "/Shared/$grant"
@@ -458,8 +581,11 @@ if test -x /bin/ozma-share-save; then
 fi
 echo 'ozma-guest: starting'
 status=0
-$bb timeout -s KILL 8 $bb su -s /bin/sh -c '
+$bb timeout -s KILL GUEST_TIMEOUT $bb su -s /bin/sh -c '
     cd /tmp/home || exit 125
+    if test -x /bin/ozma-wayland; then
+        exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin HOME=/tmp/home TMPDIR=/tmp XDG_RUNTIME_DIR=/tmp/wayland WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland GSK_RENDERER=cairo QT_QUICK_BACKEND=software QT_OPENGL=software GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 QT_QPA_PLATFORM=wayland QT_WAYLAND_DISABLE_WINDOWDECORATION=1 QT_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt5/plugins:/usr/lib/x86_64-linux-gnu/qt6/plugins /image --appimage-extract-and-run
+    fi
     exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin HOME=/tmp/home TMPDIR=/tmp /image --appimage-extract-and-run
 ' nobody </dev/null >/dev/null 2>&1 || status=$?
 if test "$status" = 0 && test -x /bin/ozma-backup; then
@@ -516,7 +642,160 @@ def staging_parent():
     return parent
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None):
+def runtime_pins():
+    """Select a local pack or a delegated SDK cache object. Never fall back on failed refresh."""
+    def values(keys):
+        return [os.getenv('OZMA_RUNTIME_' + key) for key in keys]
+    pins = values(('PACK', 'HEAD', 'KEY', 'VERSION', 'PROFILE'))
+    distribution = values(('UPDATER', 'REPO', 'ROOT', 'STATE'))
+    if any(v is not None for v in distribution):
+        if not all(distribution) or not all(pins[1:]) or pins[0] is not None:
+            raise ValueError('provide one complete runtime distribution and independent pins')
+        updater, repo, anchor, state = map(Path, distribution)
+        if not all(path.is_absolute() for path in (updater, repo, anchor, state)):
+            raise ValueError('runtime distribution requires absolute paths')
+        receipt = json.loads(subprocess.check_output([updater, 'runtime', repo, anchor, state, pins[3],
+                                                     '--profile', pins[4], '--arch', 'x86_64'],
+                                                    timeout=180, stdin=subprocess.DEVNULL))
+        digest = receipt['sha256']
+        path = Path(receipt['path'])
+        if (receipt['version'] != pins[3] or not re.fullmatch('[0-9a-f]{64}', digest)
+                or path != state/'runtime-cache'/digest or path.is_symlink() or not path.is_file()
+                or path.stat().st_size != receipt['length']):
+            raise ValueError('unapproved runtime cache selection')
+        pins[0] = path
+    return pins
+
+def stage_portal(root, name):
+    from wayland_profiles import _copy, _closure
+    portal = root/'bin/ozma-portal'
+    flags = subprocess.check_output(['pkg-config','--cflags','--libs','gio-2.0'],text=True).split()
+    subprocess.run(['cc','-O2',Path(__file__).resolve().parents[1]/'sdk/guest-portal.c','-o',portal,*flags],check=True)
+    daemon = Path('/usr/bin/dbus-daemon')
+    _copy(daemon,root)
+    for path in set(_closure(portal)+_closure(daemon)):
+        if not (root/path.relative_to('/')).exists():
+            _copy(path,root)
+    (root/'etc/machine-id').write_text(os.urandom(16).hex()+'\n')
+    (root/'bus.conf').write_text('''<busconfig><type>session</type><listen>unix:path=/tmp/wayland/bus</listen>
+<auth>EXTERNAL</auth><policy context="default"><allow own="*"/><allow send_destination="*"/>
+<allow receive_sender="*"/></policy></busconfig>''')
+    wrapper = root/'bin/portal-launch'
+    wrapper.write_text('''#!/bin/sh
+set -eu
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/wayland/bus
+/usr/bin/dbus-daemon --config-file=/bus.conf --fork
+OZMA_PORTAL_DOCUMENT='''+name+''' /bin/ozma-portal >/tmp/wayland/ready &
+i=0
+until /bin/busybox grep -q '^ready$' /tmp/wayland/ready; do
+    i=$((i+1)); test "$i" -lt 100; /bin/busybox usleep 30000
+done
+exec /image "$@"
+''')
+    wrapper.chmod(0o755)
+
+def stage_foreign(root, pack_path, generation, ecosystem, command, base=None, extensions=(), *, graphical=False):
+    from ozma_sdk.ozmapack_guest import stage
+    projection = root.parent / 'projection'
+    guard = Path(__file__).resolve().parents[1] / 'target/foreign-guard'
+    if graphical:
+        guard = guard.with_name('foreign-guard-wayland')
+    if not guard.is_file() or guard.is_symlink():
+        raise RuntimeError('build target/foreign-guard first')
+    shutil.copyfile(guard, root / 'bin/foreign-guard')
+    (root / 'bin/foreign-guard').chmod(0o755)
+    if base is not None:
+        if ecosystem != 'snap' or extensions:
+            raise ValueError('base applies only to Snap')
+        from ozma_sdk.ozmapack_snap_base import stage_extended
+        env = {}
+        argv = stage_extended(pack_path, generation, projection, command, base=base,environment=env)
+        (projection / 'base/base.snap').rename(projection / 'base.snap')
+        (projection / 'base').rmdir()
+    else:
+        argv = [stage(pack_path, generation, projection, ecosystem, command, extensions=extensions)]
+    for item in projection.iterdir():
+        item.rename(root / item.name)
+    for subtree in ('app','usr'):
+        directory = root / subtree
+        if directory.is_dir():
+            directory.chmod(0o755)
+            for child in directory.rglob('*'):
+                if child.is_dir():
+                    child.chmod(0o755)
+    script = '#!/bin/sh\nset -eu\n'
+    if ecosystem == 'snap':
+        # Resolve only the system extractor's dependencies. The host never opens the SquashFS.
+        builder = runpy.run_path(str(Path(__file__).with_name('wayland_profiles.py')))
+        extractor = Path('/usr/bin/unsquashfs')
+        for dependency in builder['_closure'](extractor):
+            builder['_copy'](dependency, root)
+        shutil.copyfile(extractor, root / 'bin/unsquashfs')
+        (root / 'bin/unsquashfs').chmod(0o755)
+        if base and base['expected_name'] == 'core20' and argv[:-1] == ['/tmp/snap/snap/command-chain/snapcraft-runner']:
+            # Only the library subset needed by the qualified x86-64 CLI.
+            script += ('/bin/unsquashfs -strict-errors -processors 1 -no-xattrs -dest /tmp/base /base.snap '
+                       'usr/lib/x86_64-linux-gnu/ld-2.31.so usr/lib/x86_64-linux-gnu/libc-2.31.so '
+                       'usr/lib/x86_64-linux-gnu/libc.so.6\n'
+                       'export SNAP_BASE=/tmp/base SNAP_LIBRARY_PATH=/tmp/base/usr/lib/x86_64-linux-gnu\n')
+            argv.insert(-1, '/tmp/base/usr/lib/x86_64-linux-gnu/ld-2.31.so')
+        elif base and base['expected_name']=='core22' and argv==['/tmp/snap/bin/locales-launch','/tmp/snap/bin/tree-launch','/tmp/snap/bin/tree']:
+            lib = '/tmp/base/usr/lib/x86_64-linux-gnu'
+            loader = lib+'/ld-linux-x86-64.so.2'
+            bash = [loader,'/tmp/base/usr/bin/bash']
+            argv = bash + [argv[0]] + bash + [argv[1],loader,argv[2]]
+            for name in ('mkdir','touch','date'):
+                (root/'bin'/name).symlink_to('busybox')
+            script += ('/bin/unsquashfs -strict-errors -processors 1 -no-xattrs -dest /tmp/base /base.snap '
+                       'usr/bin/bash usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 '
+                       'usr/lib/x86_64-linux-gnu/libc.so.6 usr/lib/x86_64-linux-gnu/libtinfo.so.6*\n'
+                       f'export SNAP_BASE=/tmp/base SNAP_USER_COMMON=/tmp/home LANG=C LD_LIBRARY_PATH={lib}\n')
+        elif (root / 'base.snap').exists():
+            script += ('/bin/unsquashfs -strict-errors -processors 1 -no-xattrs -dest /tmp/base /base.snap\n'
+                       'export SNAP_BASE=/tmp/base LD_LIBRARY_PATH=/tmp/base/usr/lib/x86_64-linux-gnu:/tmp/base/lib/x86_64-linux-gnu\n')
+        script += ('LD_LIBRARY_PATH= /bin/unsquashfs -strict-errors -processors 1 -no-xattrs -dest /tmp/snap /image.snap\n'
+                   'export SNAP=/tmp/snap SNAP_USER_DATA=/tmp/home PATH=/tmp/snap/bin:/bin\n')
+        if base:
+            import shlex
+            script += ''.join('export '+shlex.quote(k+'='+v)+'\n' for k,v in sorted(env.items()))
+            if base['expected_name']=='core22':
+                script += 'export PATH=/tmp/snap/usr/sbin:/tmp/snap/usr/bin:/tmp/snap/sbin:/tmp/snap/bin:/bin\n'
+    else:
+        script += 'export PATH=/app/bin:/usr/bin:/bin LD_LIBRARY_PATH=/app/lib:/usr/lib\n'
+    # SDK validates every path component; quote independently at this shell boundary.
+    import shlex
+    (root / 'image').write_text(script + 'exec ' + shlex.join(argv) + '\n')
+
+
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, foreign=None, stream_input=False, stream_output=False, revoke_path=None, trusted_virgl=None, portal_document=None, isolated_virgl=False, sqlite_migration=None):
+    if foreign is not None and (any(v is not None for v in (installation, reserve, settings, documents, shared,
+            paste_file, copy_to, microphone, speaker, checkpoint, guest_group)) or live_mount or stream_input or stream_output
+            or (display_dir is not None and (not wayland or foreign[0] != 'flatpak'))):
+        raise ValueError('foreign development guests require an isolated grant-free launch')
+    if portal_document is not None and (not installation or not wayland or foreign or
+            not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',portal_document) or portal_document not in (documents or {})):
+        raise ValueError('portal requires an existing private document')
+    if sqlite_migration is not None:
+        version, database, table, before, after, base_version, direction = sqlite_migration
+        if (not installation or not reserve or settings is None or live_mount or foreign or wayland
+                or display_dir or shared or backup_source or stream_input or stream_output or microphone or speaker
+                or paste_file or copy_to or type(version) is not int or version<1
+                or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,63}',database)
+                or database not in (documents or {}) or any(database+s in documents for s in ('-wal','-shm','-journal'))
+                or any(not re.fullmatch('[A-Za-z_][A-Za-z0-9_]{0,63}',field) for field in (table,before,after))
+                or type(base_version) is not int or not 0<=base_version<2147483647 or direction not in ('up','down')):
+            raise ValueError('requires an offline private SQLite document and bounded rename')
+    if isolated_virgl and not trusted_virgl:
+        raise ValueError('isolated renderer requires an explicit GPU grant')
+    if trusted_virgl is not None and (foreign or not installation or not wayland or memory_mib != 1024
+                                      or os.getenv('OZMA_DISPLAY_TRANSPORT') != 'virtio' or not session_seconds):
+        raise ValueError('trusted virgl requires installed Wayland, virtio display, 1024 MiB and extended session')
+    if session_seconds is not None and (type(session_seconds) is not int or not 25 <= session_seconds <= 3660 or not installation or not wayland):
+        raise ValueError('extended sessions require a Wayland installation and 25..3660 seconds')
+    if wayland_clipboard and (not wayland or (paste_file is None and copy_to is None)):
+        raise ValueError('native clipboard requires Wayland and an explicit transfer grant')
+    if wayland and display_dir is None:
+        raise ValueError('--wayland requires --display-dir')
     if type(memory_mib) is not int or memory_mib not in (512, 768, 1024):
         raise ValueError('memory_mib must be 512, 768, or 1024')
     if type(vcpus) is not int or vcpus not in (1, 2):
@@ -544,18 +823,111 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         for name in ('bin', 'dev', 'etc', 'proc', 'tmp'):
             (root / name).mkdir(parents=True, mode=0o755)
             (root / name).chmod(0o755)
-        with Package.open(pack_path) as pack:
-            stage_guest_image(pack, root / 'image', generation=generation, sha256=sha256,
-                              architecture='x86_64', max_bytes=64 * 1024 * 1024)
+        if sqlite_migration is not None:
+            helper = Path(__file__).resolve().parents[1]/'target/release/sqlite-migrate'
+            shutil.copyfile(helper,root/'bin/sqlite-migrate')
+            (root/'bin/sqlite-migrate').chmod(0o755)
+            # No application code or SQL text is staged for this maintenance boot.
+            (root/'image').write_text(f'#!/bin/sh\nexec /bin/sqlite-migrate /tmp/home/Documents/{database} {table} {before} {after} {base_version} {direction}\n')
+        elif foreign is not None:
+            stage_foreign(root, pack_path, generation, *foreign, graphical=wayland)
+        else:
+            with Package.open(pack_path) as pack:
+                stage_guest_image(pack, root / 'image', generation=generation, sha256=sha256,
+                                  architecture='x86_64', max_bytes=64 * 1024 * 1024)
         shutil.copyfile(busybox, root / 'bin/busybox')
         (root / 'bin/busybox').chmod(0o755)
         (root / 'bin/sh').symlink_to('busybox')
         (root / 'etc/passwd').write_text('root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/tmp/home:/bin/sh\n')
         (root / 'etc/group').write_text('root:x:0:\nnogroup:x:65534:\n')
-        (root / 'init').write_text(INIT)
+        mode = os.getenv('OZMA_OUTPUT', '640x400')
+        if mode not in ('320x200', '640x400', '800x600'):
+            raise ValueError('unsupported output mode')
+        if session_seconds:
+            (Path(tmp) / 'session.seconds').write_text(str(session_seconds))
+        timeout = session_seconds or (24 if wayland or (root / 'base.snap').exists() else 8)
+        init = INIT.replace('GUEST_OUTPUT', mode).replace('GUEST_TIMEOUT', str(timeout))
+        if foreign is not None:
+            init = init.replace('/image --appimage-extract-and-run', '/bin/foreign-guard')
+        (root / 'init').write_text(init)
+        if wayland:
+            runtime = Path(__file__).resolve().parents[1] / 'target/wayland-runtime'
+            pins = runtime_pins()
+            if any(p is not None for p in pins):
+                if not all(pins):
+                    raise ValueError('signed runtime requires pack, head, key, version and profile')
+                from ozma_sdk.ozmapack_runtime import stage
+                bundle, head, key, version, profile = pins
+                with Package.open(bundle) as signed:
+                    signed.verify(expected=head)
+                    runtime = stage(signed, Path(tmp) / 'signed-runtime', public_key=Path(key).read_bytes(),
+                                    version=version, profile=profile, arch='x86_64', at=head)
+            if not (runtime / 'bin/ozma-wayland').is_file():
+                raise RuntimeError('run scripts/build-wayland-guest.py first')
+            for item in runtime.rglob('*'):
+                dest = root / item.relative_to(runtime)
+                if item.is_symlink() or not (item.is_dir() or item.is_file()):
+                    raise ValueError('unexpected runtime entry')
+                if item.is_dir():
+                    dest.mkdir(exist_ok=True)
+                    dest.chmod(0o755)
+                else:
+                    with dest.open('xb') as out, item.open('rb') as src:
+                        shutil.copyfileobj(src, out)
+                    dest.chmod(0o755 if item.stat().st_mode & 0o111 else 0o644)
+        if display_dir is not None:
+            if os.getenv('OZMA_DISPLAY_TRANSPORT', 'pci') not in ('pci', 'virtio'):
+                raise ValueError('invalid display transport')
+            if os.getenv('OZMA_DISPLAY_TRANSPORT') == 'virtio':
+                (root / 'virtio-display').touch()
+                (Path(tmp) / 'display.virtio').touch()
+            for helper in ('frame', 'input'):
+                path = root / ('bin/ozma-' + helper)
+                path.write_text(graphics[helper.upper()])
+                path.chmod(0o755)
         if stop_requested is not None:
             (root / 'bin/ozma-wait-stop').write_text(WAIT_STOP)
             (root / 'bin/ozma-wait-stop').chmod(0o755)
+        audio = runpy.run_path(str(Path(__file__).with_name('appimage_audio.py')))
+        for helper, enabled in [('play', stream_output), ('record', stream_input)]:
+            if enabled:
+                path = root / ('bin/ozma-stream-' + helper)
+                path.write_text(audio['STREAM_' + helper.upper()])
+                path.chmod(0o755)
+        if microphone is not None or speaker is not None:
+            staged = audio['stage'](Path(tmp), microphone, speaker)
+            if microphone is not None:
+                staged['microphone'].rename(root / 'microphone.wav')
+                (root / 'microphone.wav').chmod(0o444)
+            for helper, grant in [('play', speaker), ('record', microphone)]:
+                if grant is not None:
+                    path = root / ('bin/ozma-' + helper)
+                    path.write_text(audio[helper.upper()])
+                    path.chmod(0o755)
+        channel = runpy.run_path(str(Path(__file__).with_name('appimage_clipboard.py')))
+        paste = None
+        if paste_file is not None:
+            with os.fdopen(os.open(paste_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError('expected regular paste file')
+                paste = stream.read(4097).decode('utf-8')
+        if paste_file is not None or copy_to is not None:
+            (root / 'bin/ozma-copy').write_text(channel['COPY'])
+            (root / 'bin/ozma-copy').chmod(0o755)
+            (root / 'bin/ozma-paste').write_text(channel['PASTE'])
+            (root / 'bin/ozma-paste').chmod(0o755)
+            (root / 'virtio-clipboard').touch()
+            if wayland_clipboard:
+                if paste_file is not None:
+                    (root / 'native-paste').touch()
+                if copy_to is not None:
+                    (root / 'native-copy').touch()
+        if ready_notify is not None or heartbeat_notify is not None:
+            (root / 'bin/ozma-ready').write_text(APP_READY)
+            (root / 'bin/ozma-ready').chmod(0o755)
+        if heartbeat_notify is not None:
+            (root / 'bin/ozma-heartbeat').write_text(HEARTBEAT)
+            (root / 'bin/ozma-heartbeat').chmod(0o755)
         if live_mount:
             if checkpoint is None or settings is None:
                 raise ValueError('live mount requires catalog')
@@ -605,12 +977,30 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
                     (directory / name).mkdir(mode=0o700)
                 else:
                     (directory / name).write_bytes(data)
+        if portal_document is not None:
+            stage_portal(root,portal_document)
+            init = init.replace('/image --appimage-extract-and-run','/bin/portal-launch --appimage-extract-and-run')
+            (root/'init').write_text(init)
+        if trusted_virgl is not None:
+            from virtio_gpu_probe import probe, stage_gpu
+            node, modules = trusted_virgl
+            if not isolated_virgl:
+                probe(node)
+            setup = stage_gpu(root, Path(kernel), Path(modules))
+            # The GPU occupies virtio index zero in this device layout.
+            init = init.replace('/dev/vport0p','/dev/vport1p')
+            (root/'init').write_text(init.replace('$bb chmod 755 /image',setup+'$bb chmod 755 /image'))
+            (Path(tmp)/('isolated-virgl' if isolated_virgl else 'trusted-virgl')).write_text(str(node))
         (root / 'init').chmod(0o755)
         archive = Path(tmp) / 'initrd'
         names = sorted(str(p.relative_to(root)) for p in root.rglob('*'))
         with archive.open('xb') as out:
             subprocess.run(['cpio', '--quiet', '-o', '-H', 'newc', '--owner=0:0'],
                            input=('\n'.join(names) + '\n').encode(), cwd=root, stdout=out, check=True)
+        if trusted_virgl:
+            packed = archive.with_suffix('.zst')
+            subprocess.run(['zstd','-q','-1','-T1',archive,'-o',packed],check=True)
+            packed.replace(archive)
         manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
         qemu = shutil.which('qemu-system-x86_64')
         if not qemu or not manager.is_file():
@@ -628,7 +1018,17 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             command[1:1] = ['--memory-mib', str(memory_mib), '--vcpus', str(vcpus)]
         if installation is not None:
             command.append(installation)
-        with save_channel(tmp, checkpoint, live_mount, documents, settings, metadata, quota), share_channel(tmp, writable, shared_commit, shared_refresh):
+        gpu_context = nullcontext()
+        if isolated_virgl:
+            from isolated_virgl import renderer
+            gpu_context = renderer(tmp,node)
+        with (gpu_context as renderer_pid, save_channel(tmp, checkpoint, live_mount, documents, settings, metadata, quota),
+              share_channel(tmp, writable, shared_commit, shared_refresh),
+              graphics['display_channel'](tmp, display_dir, ready=ready_notify if wayland else None,
+                                          close_requested=stop_requested if wayland else None),
+              audio['speaker_channel'](tmp, speaker),
+              audio['stream_channel'](tmp, stream_input, stream_output, revoke_path=revoke_path),
+              channel['clipboard_channel'](tmp, paste, copy_to)):
             if reserve is not None:
                 receipt_args, on_stopped = reserve()
                 command.extend(receipt_args)
@@ -636,8 +1036,14 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
                 command.append('live-mount')
             if guest_group is not None:
                 leaf, inode = guest_group
+                if renderer_pid is not None:
+                    from appimage_cgroup import verify
+                    verify(leaf,inode)
+                    (leaf/'cgroup.procs').write_text(str(renderer_pid))
+                    if str(renderer_pid) not in (leaf/'cgroup.procs').read_text().split():
+                        raise RuntimeError('renderer cgroup assignment failed')
                 command[:0] = [sys.executable, '-I', Path(__file__).with_name('appimage_cgroup.py'), leaf, str(inode)]
-            with stop_channel(tmp, stop_requested):
+            with stop_channel(tmp, stop_requested, ready_notify, heartbeat_notify):
                 result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
         if reserve is not None:
             on_stopped()

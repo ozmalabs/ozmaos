@@ -43,7 +43,113 @@ use enrollment::{
 const SUPERVISOR_RESTART_LIMIT: u32 = 5;
 const BASE_BACKOFF_MS: u64 = 250;
 
+static SERVICE_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop_service(_: libc::c_int) {
+    SERVICE_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn appimage_service(args: &[std::ffi::OsString]) -> io::Result<i32> {
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::Ordering;
+    let [script, catalog, kernel, busybox, delegation] = args else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected CATALOG_SCRIPT CATALOG KERNEL BUSYBOX CGROUP_ROOT",
+        ));
+    };
+    let mut root = delegation.clone();
+    if delegation == "auto" {
+        let membership = std::fs::read_to_string("/proc/self/cgroup")?;
+        let relative = membership
+            .trim()
+            .strip_prefix("0::/")
+            .ok_or_else(|| io::Error::other("expected cgroup v2"))?;
+        let path = Path::new("/sys/fs/cgroup").join(relative).canonicalize()?;
+        if !path.starts_with("/sys/fs/cgroup")
+            || path.extension() != Some(std::ffi::OsStr::new("service"))
+            || std::fs::read_to_string(path.join("cgroup.procs"))?.trim()
+                != std::process::id().to_string()
+        {
+            return Err(io::Error::other(
+                "expected dedicated delegated user service",
+            ));
+        }
+        let launcher = path.join("launcher");
+        std::fs::create_dir_all(&launcher)?;
+        std::fs::write(launcher.join("cgroup.procs"), "0")?;
+        std::fs::write(path.join("cgroup.subtree_control"), "+cpu +memory +pids")?;
+        root = path.into_os_string();
+    }
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            stop_service as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            stop_service as *const () as libc::sighandler_t,
+        );
+    }
+    let parent = std::process::id();
+    let mut command = std::process::Command::new("/usr/bin/python3");
+    command
+        .arg(script)
+        .arg(catalog)
+        .arg("serve")
+        .args([kernel, busybox, &root]);
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent as i32 {
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
+            }
+            Ok(())
+        });
+    }
+    for attempt in 0..=3 {
+        if SERVICE_STOP.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let mut worker = command.spawn()?;
+        let status = loop {
+            if let Some(status) = worker.try_wait()? {
+                break status;
+            }
+            if SERVICE_STOP.load(Ordering::Relaxed) {
+                unsafe {
+                    libc::kill(worker.id() as i32, libc::SIGTERM);
+                }
+                return Ok(worker.wait()?.code().unwrap_or(1));
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        if status.success() || attempt == 3 {
+            return Ok(status.code().unwrap_or(1));
+        }
+        eprintln!("ozmad: catalog worker exited {status}; retrying");
+        thread::sleep(Duration::from_secs(1 << attempt));
+    }
+    unreachable!()
+}
+
 fn main() {
+    // Explicit development mode only. Never run a user-supplied launcher as init or root.
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--appimage-service")) {
+        if unsafe {
+            libc::getpid() == 1 || libc::geteuid() == 0 || libc::getuid() != libc::geteuid()
+        } {
+            eprintln!("AppImage service requires an unprivileged user");
+            std::process::exit(2);
+        }
+        let args: Vec<_> = env::args_os().skip(2).collect();
+        std::process::exit(appimage_service(&args).unwrap_or_else(|error| {
+            eprintln!("cannot start AppImage service: {error}");
+            1
+        }));
+    }
     if unsafe { libc::getpid() } == 1 && env::var_os("OZMA_TEST_WRAPPER").is_none() {
         if env::var_os("OZMA_SKIP_MOUNTS").is_none() {
             if let Err(error) = mount_early_filesystems() {

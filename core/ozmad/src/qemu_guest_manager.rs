@@ -188,19 +188,61 @@ impl QemuGuestManager {
                 "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
             ]);
         }
+        let gpu = paths.state_root.join("trusted-virgl");
+        let isolated = paths.state_root.join("isolated-virgl");
+        let mut machine = "q35,accel=tcg";
+        if disposable && isolated.try_exists()? {
+            use std::os::unix::fs::FileTypeExt;
+            let socket = paths.state_root.join("gpu.sock");
+            if gpu.try_exists()?
+                || config.memory_mib != 1024
+                || !paths.state_root.join("display.virtio").is_file()
+                || !fs::symlink_metadata(&socket)?.file_type().is_socket()
+            {
+                return Err(GuestError::InvalidConfig(
+                    "invalid isolated virgl admission",
+                ));
+            }
+            machine = "q35,accel=tcg,memory-backend=ozram";
+            command
+                .args([
+                    "-object",
+                    "memory-backend-memfd,id=ozram,size=1024M,share=on",
+                ])
+                .arg("-chardev")
+                .arg(format!("socket,id=ozgpu,path={}", socket.display()))
+                .args(["-device", "vhost-user-gpu-pci,chardev=ozgpu"]);
+        }
+        if disposable && gpu.try_exists()? {
+            use std::os::unix::fs::FileTypeExt;
+            let node = fs::read_to_string(gpu)?;
+            let suffix = node.strip_prefix("/dev/dri/renderD").unwrap_or("");
+            if suffix.is_empty()
+                || !suffix.bytes().all(|b| b.is_ascii_digit())
+                || config.memory_mib < 1024
+                || !paths.state_root.join("display.virtio").is_file()
+                || !fs::symlink_metadata(&node)?.file_type().is_char_device()
+            {
+                return Err(GuestError::InvalidConfig("invalid virgl admission"));
+            }
+            command
+                .arg("-display")
+                .arg(format!("egl-headless,rendernode={node}"))
+                .args(["-device", "virtio-gpu-gl-pci"]);
+        } else {
+            command.args(["-display", "none"]);
+        }
         command
             .arg("-no-user-config")
             .arg("-nodefaults")
             .arg("-machine")
-            .arg("q35,accel=tcg")
+            .arg(machine)
             .arg("-cpu")
             .arg(QEMU_CPU_MODEL)
             .arg("-m")
             .arg(config.memory_mib.to_string())
             .arg("-smp")
             .arg(config.vcpus.to_string())
-            .arg("-display")
-            .arg("none")
             .arg("-monitor")
             .arg("none")
             .arg("-no-reboot")
@@ -217,8 +259,74 @@ impl QemuGuestManager {
                     "null".to_string()
                 });
             }
-            while ports.last().is_some_and(|port| port == "null") {
-                ports.pop();
+            let display = paths.state_root.join("display.sock");
+            let clipboard = paths.state_root.join("clipboard.sock");
+            let speaker = paths.state_root.join("speaker.sock");
+            let stream = paths.state_root.join("audio-stream.sock");
+            let input = paths.state_root.join("audio-input.sock");
+            let virtio =
+                display.try_exists()? && paths.state_root.join("display.virtio").try_exists()?;
+            if virtio
+                || clipboard.try_exists()?
+                || speaker.try_exists()?
+                || stream.try_exists()?
+                || input.try_exists()?
+            {
+                command.args(["-device", "virtio-serial-pci,id=ozbus"]);
+            }
+            if input.try_exists()? {
+                command
+                    .arg("-chardev")
+                    .arg(format!("socket,id=ozinput,path={}", input.display()))
+                    .args([
+                        "-device",
+                        "virtserialport,bus=ozbus.0,nr=5,chardev=ozinput,name=org.ozma.input",
+                    ]);
+            }
+            if stream.try_exists()? {
+                command
+                    .arg("-chardev")
+                    .arg(format!("socket,id=ozstream,path={}", stream.display()))
+                    .args([
+                        "-device",
+                        "virtserialport,bus=ozbus.0,nr=4,chardev=ozstream,name=org.ozma.stream",
+                    ]);
+            }
+            if speaker.try_exists()? {
+                command
+                    .arg("-chardev")
+                    .arg(format!("socket,id=ozspeaker,path={}", speaker.display()))
+                    .args([
+                        "-device",
+                        "virtserialport,bus=ozbus.0,nr=3,chardev=ozspeaker,name=org.ozma.speaker",
+                    ]);
+            }
+            if clipboard.try_exists()? {
+                command
+                    .arg("-chardev")
+                    .arg(format!("socket,id=ozclip,path={}", clipboard.display()))
+                    .args([
+                        "-device",
+                        "virtserialport,bus=ozbus.0,nr=2,chardev=ozclip,name=org.ozma.clipboard",
+                    ]);
+            }
+            if display.try_exists()? {
+                // Reserve the four ISA UARTs so the PCI display port is always ttyS4.
+                command
+                    .arg("-chardev")
+                    .arg(format!("socket,id=ozdisplay,path={}", display.display()));
+                if virtio {
+                    command.args([
+                        "-device",
+                        "virtserialport,bus=ozbus.0,nr=1,chardev=ozdisplay,name=org.ozma.display",
+                    ]);
+                } else {
+                    command.args(["-device", "pci-serial,chardev=ozdisplay"]);
+                }
+            } else {
+                while ports.last().is_some_and(|port| port == "null") {
+                    ports.pop();
+                }
             }
             for port in ports {
                 command.arg("-serial").arg(port);

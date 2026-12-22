@@ -26,7 +26,7 @@ set -e
 /bin/busybox mount -t devtmpfs devtmpfs /dev || true
 ''']
     slots = {}
-    for slot in ('B', 'A'):
+    for slot in (args.trial_slot, 'A' if args.trial_slot=='B' else 'B'):
         with Package.create(root.parent / f'{slot}.pack') as pack:
             with pack.workspace(expected=pack.head) as w, args.ozmad.open('rb') as exe:
                 w.put('init', exe)
@@ -49,7 +49,7 @@ echo 'pack: rejected {slot}'
     return slots
 
 
-def boot(root, kernel, case, expected):
+def boot(root, kernel, case, expected, timeout=14):
     archive = root.parent / 'guest.cpio'
     names = sorted(str(p.relative_to(root)) for p in root.rglob('*'))
     assert 'bin/ozmad' not in names
@@ -59,11 +59,13 @@ def boot(root, kernel, case, expected):
     log = root.parent / f'{case}.log'
     with log.open('wb') as out:
         try:
-            subprocess.run(['qemu-system-x86_64', '-machine', 'q35,accel=tcg', '-cpu', 'max',
+            subprocess.run(['qemu-system-x86_64', '-no-user-config','-sandbox',
+                            'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny',
+                            '-machine', 'q35,accel=tcg', '-cpu', 'max',
                             '-m', '768', '-nic', 'none', '-display', 'none', '-serial', 'stdio',
                             '-no-reboot', '-kernel', str(kernel), '-initrd', str(archive),
                             '-append', 'console=ttyS0 panic=-1 rdinit=/init quiet'],
-                           stdout=out, stderr=subprocess.STDOUT, timeout=14, check=True)
+                           stdout=out, stderr=subprocess.STDOUT, timeout=timeout, check=True)
         except subprocess.TimeoutExpired:
             pass
     text = log.read_text(errors='replace')
@@ -80,17 +82,22 @@ def boot(root, kernel, case, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--timeout', type=int, choices=range(1,121), metavar='SECONDS', default=14)
+    parser.add_argument('--trial-slot',choices=('A','B'),default='B')
     for arg in ('kernel', 'ozmad', 'busybox', 'reader', 'out'):
         parser.add_argument(arg, type=Path)
     args = parser.parse_args()
+    if os.geteuid()==0:
+        parser.error('run the development guest as an unprivileged account')
     os.umask(0o022)
     args.out.mkdir()
     root = args.out / 'root'
     slots = build(root, args)
     (args.out / 'slots.json').write_text(json.dumps(slots, indent=2))
     healthy = ['ozmad: supervisor role=forked-child', 'ozmad-broker: owner-UID read-only health socket ready']
-    boot(root, args.kernel, 'trial', ['pack: verified B ' + slots['B']['generation'], *healthy])
-    for slot in ('B', 'A'):
+    trial, fallback = slots
+    boot(root, args.kernel, 'trial', [f'pack: verified {trial} ' + slots[trial]['generation'], *healthy], args.timeout)
+    for slot in (trial, fallback):
         with Image(root / slot, pin=slots[slot]['pin']) as reader:
             init = reader.resolve('init')
             offset, _ = init.direct_extent((init.size - 1) // reader.block_size)
@@ -99,9 +106,9 @@ def main():
             byte = image.read(1)[0]
             image.seek(offset)
             image.write(bytes([byte ^ 1]))
-        if slot == 'B':
-            boot(root, args.kernel, 'fallback', ['pack: rejected B', 'pack: verified A ' + slots['A']['generation'], *healthy])
-    boot(root, args.kernel, 'neither', ['pack: rejected B', 'pack: rejected A', 'pack: no eligible Core'])
+        if slot == trial:
+            boot(root, args.kernel, 'fallback', [f'pack: rejected {trial}', f'pack: verified {fallback} ' + slots[fallback]['generation'], *healthy], args.timeout)
+    boot(root, args.kernel, 'neither', [f'pack: rejected {trial}', f'pack: rejected {fallback}', 'pack: no eligible Core'], args.timeout)
 
 
 if __name__ == '__main__':

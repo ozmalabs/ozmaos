@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Host-local development catalog for approved OzmaPack AppImages."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import signal
+import threading
 import hashlib
 import json
 import os
@@ -150,9 +154,17 @@ def unseal(db, data, *context):
         raise ValueError('catalog authentication failed') from exc
 
 
+def trial_epoch(db):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_trials'").fetchone():
+        return 0
+    if db.execute("SELECT 1 FROM core_trials WHERE state='frozen'").fetchone():
+        raise RuntimeError('Core trial: catalog frozen')
+    return db.execute('SELECT count(*) FROM core_trials').fetchone()[0]
+
 def encrypt_catalog(root, rotate=False):
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     with catalog(root) as db:
+        trial_epoch(db)
         if rotate != bool(db.cipher):
             raise ValueError('unexpected catalog encryption state')
         if any(db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
@@ -249,6 +261,16 @@ def catalog(root, *, admission=False):
                       seq INTEGER PRIMARY KEY, id TEXT NOT NULL, revision INTEGER NOT NULL,
                       recovered INTEGER NOT NULL, stats TEXT NOT NULL, controls TEXT NOT NULL)''')
         db.execute('CREATE INDEX IF NOT EXISTS guest_history_id ON guest_history(id,seq)')
+        db.execute('''CREATE TABLE IF NOT EXISTS display_metadata(id TEXT, generation TEXT, details TEXT,
+                      PRIMARY KEY(id,generation))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS health_profiles(id TEXT PRIMARY KEY, epoch INTEGER,
+                      interval INTEGER, timeout INTEGER, restart INTEGER)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS lifecycle_events(seq INTEGER PRIMARY KEY, id TEXT,
+                      execution_id TEXT, stamp REAL, event TEXT)''')
+        db.execute('CREATE INDEX IF NOT EXISTS life_id ON lifecycle_events(id,seq)')
+        db.execute('''CREATE TABLE IF NOT EXISTS managed_apps(id TEXT PRIMARY KEY, revision INTEGER,
+                      boot TEXT, state TEXT, live INTEGER)''')
+        db.execute('CREATE TABLE IF NOT EXISTS managed_holds(token TEXT PRIMARY KEY, machine TEXT, boot TEXT)')
         db.execute('''CREATE TABLE IF NOT EXISTS restart_profiles(
                       id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, attempts INTEGER NOT NULL,
                       backoff_seconds INTEGER NOT NULL, suspended INTEGER NOT NULL DEFAULT 0,
@@ -292,6 +314,13 @@ def catalog(root, *, admission=False):
             db.execute('UPDATE execution_control SET deadline=requested+3 WHERE requested IS NOT NULL')
         if 'termination' not in {r['name'] for r in db.execute('PRAGMA table_info(guest_history)')}:
             db.execute('ALTER TABLE guest_history ADD COLUMN termination TEXT')
+        for table in ('execution_control', 'guest_history'):
+            if 'heartbeat_at' not in {r['name'] for r in db.execute(f'PRAGMA table_info({table})')}:
+                db.execute(f'ALTER TABLE {table} ADD COLUMN heartbeat_at REAL')
+                db.execute(f'ALTER TABLE {table} ADD COLUMN health_stop INTEGER DEFAULT 0')
+            if 'started_at' not in {r['name'] for r in db.execute(f'PRAGMA table_info({table})')}:
+                db.execute(f'ALTER TABLE {table} ADD COLUMN started_at REAL')
+                db.execute(f'ALTER TABLE {table} ADD COLUMN ready_at REAL')
         # Existing holds predate the guest stop listener. Expose them without enabling requests.
         db.execute('''INSERT INTO execution_control(token,execution_id)
                       SELECT token,lower(hex(randomblob(16))) FROM running
@@ -327,6 +356,8 @@ def catalog(root, *, admission=False):
             id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, keep INTEGER NOT NULL, source TEXT)''')
         db.execute('''CREATE TABLE IF NOT EXISTS backup_pins (
             id TEXT NOT NULL, point INTEGER NOT NULL, PRIMARY KEY(id, point))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS document_schema_steps(
+            id TEXT, version INTEGER, source_revision INTEGER, digest TEXT, PRIMARY KEY(id,version))''')
         db.execute('''CREATE TABLE IF NOT EXISTS pending_restore (
             id TEXT PRIMARY KEY, request TEXT NOT NULL, snapshot BLOB NOT NULL)''')
         # A restore put may have survived a catalog rollback. Resolve it before
@@ -382,6 +413,7 @@ def require_idle(db, key):
 
 
 def queue_removal(db, root, key):
+    db.execute('DELETE FROM display_metadata WHERE id=?', (key,))
     db.execute('DELETE FROM share_events WHERE owner=? OR recipient=?', (key, key))
     # Capture only paths owned by this installation before dropping the keys
     # and policy rows that identify them. Never sweep by filename prefix.
@@ -409,8 +441,8 @@ def queue_removal(db, root, key):
             raise RuntimeError('unsafe removal target')
         db.execute('INSERT INTO removed_stores VALUES (?,?,?,?)', (key, name, st.st_dev, st.st_ino))
     for table in ('settings', 'documents', 'quotas', 'resource_profiles', 'guest_stats', 'isolation_profiles',
-                  'guest_history', 'restart_profiles', 'document_keys', 'document_builds', 'document_epochs',
-                  'document_heads', 'retention', 'retired_stores', 'backups', 'backup_policy', 'backup_pins'):
+                  'guest_history', 'restart_profiles', 'health_profiles', 'lifecycle_events', 'managed_apps', 'document_keys', 'document_builds', 'document_epochs',
+                  'document_heads', 'document_schema_steps', 'retention', 'retired_stores', 'backups', 'backup_policy', 'backup_pins'):
         db.execute(f'DELETE FROM {table} WHERE id=?', (key,))
 
 
@@ -444,6 +476,12 @@ def uninstall(root, key, revision, *, delete_data=False):
     with catalog(root) as db:
         row = selected(db, key, revision)
         require_idle(db, key)
+        if os.getenv('OZMA_NATIVE_INSTALL') == '1' and not delete_data:
+            db.commit()
+            manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
+            return json.loads(subprocess.check_output(
+                [manager, 'lifecycle', root, 'uninstall-retain', key, str(revision), row['generation'], row['digest']], timeout=10))
+        db.execute('DELETE FROM managed_apps WHERE id=?', (key,))
         if delete_data:
             queue_removal(db, root, key)
         else:
@@ -471,9 +509,16 @@ def reinstall(root, key, revision, source, generation, digest):
                   digest=digest, reattach=True)
 
 
-def select(root, *, source=None, generation=None, digest=None, key=None, revision=None, reattach=False):
+def select(root, *, source=None, generation=None, digest=None, key=None, revision=None, reattach=False, metadata=None):
     """Install, update or explicitly reapprove the retained previous generation."""
     with catalog(root) as db, tempfile.TemporaryDirectory(dir=root) as tmp:
+        trial_epoch(db)
+        if metadata is not None:
+            if key or reattach:
+                raise ValueError('metadata requires fresh install')
+            validator = runpy.run_path(str(Path(__file__).with_name('appimage_metadata.py')))
+            with Path(metadata).open('rb') as stream:
+                details = validator['validate'](stream.read(validator['MAX_SIDECAR']+1))
         if reattach:
             saved = retained_install(db, key, revision)
             require_idle(db, key)
@@ -516,6 +561,16 @@ def select(root, *, source=None, generation=None, digest=None, key=None, revisio
             os.fsync(fd)
         finally:
             os.close(fd)
+        if (reattach or prior) and os.getenv('OZMA_NATIVE_INSTALL') == '1':
+            if prior and generation == prior['generation']:
+                raise ValueError('already selected')
+            # Publish only the verified pack here. All grant and selection changes
+            # belong to the same Rust transaction, including the audit events.
+            db.commit()
+            manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
+            operation = 'reinstall' if reattach else ('rollback' if source is None else 'update')
+            return json.loads(subprocess.check_output(
+                [manager, 'lifecycle', root, operation, key, str(revision), generation, digest], timeout=10))
         if reattach:
             db.execute('INSERT INTO installs VALUES (?,?,?,?,NULL,NULL)', (key, revision + 1, generation, digest))
             db.execute('DELETE FROM retained_installs WHERE id=?', (key,))
@@ -523,18 +578,32 @@ def select(root, *, source=None, generation=None, digest=None, key=None, revisio
             if generation == prior['generation']:
                 raise ValueError('already selected')
             audit_invalidations(db, key)
+            db.execute('DELETE FROM managed_apps WHERE id=?', (key,))
             db.execute('DELETE FROM grants WHERE owner=? OR recipient=?', (key, key))
             db.execute('''UPDATE installs SET revision=revision+1, previous_generation=generation,
                           previous_digest=digest, generation=?, digest=? WHERE id=?''',
                        (generation, digest, key))
+        elif os.getenv('OZMA_NATIVE_INSTALL') == '1':
+            # Publish the verified package first. Rust checks it again under the
+            # catalog lock before making a new installation visible.
+            db.commit()
+            manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
+            body = json.dumps(details).encode() if metadata is not None else None
+            return json.loads(subprocess.check_output(
+                [manager, 'select-fresh', root, generation, digest, *(['-'] if body else [])],
+                input=body, timeout=10))
         else:
             key = secrets.token_hex(16)
+            if metadata is not None:
+                db.execute('INSERT INTO display_metadata VALUES(?,?,?)', (key, generation, json.dumps(details)))
             db.execute('INSERT INTO installs VALUES (?,1,?,?,NULL,NULL)', (key, generation, digest))
         return dict(db.execute('SELECT * FROM installs WHERE id=?', (key,)).fetchone())
 
 
 def collect_packages(root, apply=False):
     with catalog(root) as db:
+        if apply:
+            trial_epoch(db)
         if apply and db.execute('SELECT 1 FROM running').fetchone():
             raise RuntimeError('catalog busy')
         candidates = db.execute('''SELECT * FROM managed_packs AS p WHERE NOT EXISTS (
@@ -1243,11 +1312,11 @@ def record_sample(db, key, revision, leaf, termination='receipt'):
         except OSError:
             controls[name] = None
     db.execute('INSERT OR REPLACE INTO guest_stats VALUES (?,?,?)', (key, revision, stats))
-    control = db.execute('''SELECT execution_id,requested FROM running JOIN execution_control USING(token)
+    control = db.execute('''SELECT execution_id,requested,started_at,ready_at,heartbeat_at,health_stop FROM running JOIN execution_control USING(token)
                             WHERE id=? AND revision=?''', (key, revision)).fetchone()
-    db.execute('''INSERT INTO guest_history(id,revision,recovered,stats,controls,execution_id,stop_requested_at,termination)
-                  VALUES (?,?,?,?,?,?,?,?)''',
-               (key, revision, int(time.time()), stats, json.dumps(controls), *(control or (None, None)), termination))
+    db.execute('''INSERT INTO guest_history(id,revision,recovered,stats,controls,execution_id,stop_requested_at,
+                                           started_at,ready_at,heartbeat_at,health_stop,termination) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
+               (key, revision, int(time.time()), stats, json.dumps(controls), *(control or (None,) * 6), termination))
     db.execute('''DELETE FROM guest_history WHERE id=? AND seq IN
                   (SELECT seq FROM guest_history WHERE id=? ORDER BY seq DESC LIMIT -1 OFFSET 32)''', (key, key))
 
@@ -1257,16 +1326,140 @@ def telemetry_history(root, key, revision):
         selected(db, key, revision)
         return [dict(seq=row['seq'], revision=row['revision'], recovered=row['recovered'],
                      execution_id=row['execution_id'], stop_requested_at=row['stop_requested_at'],
+                     started_at=row['started_at'], ready_at=row['ready_at'],
+                     heartbeat_at=row['heartbeat_at'], health_stop=bool(row['health_stop']),
                      termination=row['termination'],
                      exit_code=row['exit_code'],
                      stats=json.loads(row['stats']), controls=json.loads(row['controls']))
                 for row in db.execute('SELECT * FROM guest_history WHERE id=? ORDER BY seq DESC', (key,))]
 
 
+def execution_phase(row):
+    if row['requested'] is not None:
+        return 'stopping'
+    if row['ready_at'] is not None:
+        return 'ready'
+    return 'starting' if row['supervised'] and row['started_at'] is not None else 'running'
+
+
+def event(db, key, execution, name):
+    db.execute('INSERT INTO lifecycle_events VALUES(NULL,?,?,?,?)', (key, execution, time.time(), name))
+    db.execute('''DELETE FROM lifecycle_events WHERE seq IN (SELECT seq FROM lifecycle_events
+                  WHERE id=? ORDER BY seq DESC LIMIT -1 OFFSET 128)''', (key,))
+
+
+def lifecycle_log(root, key, revision):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        return [dict(row) for row in db.execute('SELECT * FROM lifecycle_events WHERE id=? ORDER BY seq DESC', (key,))]
+
+
+def health_state(db, key):
+    row = db.execute('SELECT * FROM health_profiles WHERE id=?', (key,)).fetchone()
+    if not row:
+        return dict(epoch=0, interval=0, timeout=0, restart=False)
+    return dict(epoch=row['epoch'], interval=row['interval'], timeout=row['timeout'], restart=bool(row['restart']))
+
+
+def health_policy(root, key, revision):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        return health_state(db, key)
+
+
+def set_health(root, key, revision, epoch, interval, timeout, restart=False):
+    if (any(type(n) is not int for n in (epoch, interval, timeout)) or type(restart) is not bool or
+            not (1 <= interval < timeout <= 60 or (interval == timeout == 0 and not restart))):
+        raise ValueError('invalid heartbeat policy')
+    with catalog(root) as db:
+        selected(db, key, revision)
+        if health_state(db, key)['epoch'] != epoch:
+            raise ValueError('stale health epoch')
+        if db.execute('SELECT 1 FROM running WHERE id=?', (key,)).fetchone():
+            raise RuntimeError('installation in use')
+        db.execute('INSERT OR REPLACE INTO health_profiles VALUES(?,?,?,?,?)', (key, epoch+1, interval, timeout, restart))
+        return health_state(db, key)
+
+
+def health_status(row, policy):
+    if not policy['interval']:
+        return 'disabled'
+    if row['requested'] is not None:
+        return 'stopping'
+    if row['heartbeat_at'] is None:
+        return 'starting'
+    age = time.time() - row['heartbeat_at']
+    if age >= policy['timeout']:
+        return 'unresponsive'
+    return 'degraded' if age >= policy['interval'] else 'healthy'
+
+
+def notify_heartbeat(root, key, token):
+    with catalog(root) as db:
+        row = db.execute('''SELECT * FROM running JOIN execution_control USING(token)
+                            WHERE id=? AND token=? AND ready_at IS NOT NULL''', (key, token)).fetchone()
+        if not row:
+            raise RuntimeError('execution not ready')
+        if health_status(row, health_state(db, key)) in ('degraded', 'unresponsive'):
+            event(db, key, row['execution_id'], 'heartbeat-resumed')
+        db.execute('UPDATE execution_control SET heartbeat_at=? WHERE token=?', (time.time(), token))
+
+
+def notify_ready(root, key, revision, token):
+    with catalog(root) as db:
+        row = db.execute('SELECT execution_id,ready_at FROM execution_control WHERE token=?', (token,)).fetchone()
+        now = time.time()
+        changed = db.execute('''UPDATE execution_control SET ready_at=coalesce(ready_at,?),heartbeat_at=coalesce(heartbeat_at,?)
+                                WHERE token=? AND supervised=1 AND started_at IS NOT NULL
+                                AND token IN (SELECT token FROM running WHERE id=? AND revision=?)''',
+                             (now, now, token, key, revision))
+        if not changed.rowcount:
+            raise RuntimeError('stale execution readiness notification')
+        if row['ready_at'] is None:
+            event(db, key, row['execution_id'], 'ready')
+
+
+def wait_ready(root, key, revision, execution_id, timeout=10):
+    if type(timeout) is not int or not 0 <= timeout <= 60:
+        raise ValueError('timeout must be 0 to 60 seconds')
+    deadline = time.monotonic() + timeout
+    # Read fresh snapshots without retaining a lock while the guest publishes readiness.
+    st = root.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise PermissionError('requires private locally owned catalog')
+    db = sqlite3.connect((root / 'catalog.sqlite').resolve().as_uri() + '?mode=ro', uri=True,
+                         timeout=0, factory=CatalogConnection)
+    db.row_factory = sqlite3.Row
+    try:
+        while True:
+            try:
+                db.execute('BEGIN')
+                unlock(db, root)
+                row = db.execute('''SELECT requested,supervised,started_at,ready_at FROM running
+                                    JOIN execution_control USING(token) WHERE id=? AND revision=? AND execution_id=?''',
+                                 (key, revision, execution_id)).fetchone()
+                if not row:
+                    raise ValueError('stale execution')
+                phase = execution_phase(row)
+                if phase != 'starting':
+                    return dict(execution_id=execution_id, status=phase, ready_at=row['ready_at'])
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+            finally:
+                db.rollback()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return dict(execution_id=execution_id, status='timeout', ready_at=None)
+            time.sleep(min(0.1, remaining))
+    finally:
+        db.close()
+
+
 def executions(root):
     with catalog(root) as db:
         result = []
-        for row in db.execute('''SELECT slot,id,revision,execution_id,requested,deadline,supervised,leaf,inode
+        for row in db.execute('''SELECT slot,id,revision,execution_id,requested,deadline,supervised,leaf,inode,started_at,ready_at,heartbeat_at
                                  FROM running JOIN execution_control USING(token)
                                  LEFT JOIN guest_groups USING(token) ORDER BY slot'''):
             stats = None
@@ -1281,6 +1474,8 @@ def executions(root):
             result.append(dict(id=row['id'], revision=row['revision'], slot=row['slot'],
                                execution_id=row['execution_id'], constrained=bool(row['leaf']),
                                supervised=bool(row['supervised']), stats=stats,
+                               started_at=row['started_at'], ready_at=row['ready_at'], phase=execution_phase(row),
+                               health=health_status(row, health_state(db, row['id'])), heartbeat_at=row['heartbeat_at'],
                                deadline=row['deadline'], overdue=row['deadline'] is not None and time.time() >= row['deadline'],
                                stop_requested=row['requested'] is not None))
         return result
@@ -1299,8 +1494,10 @@ def request_stop(root, key, revision, execution_id, grace_seconds=3):
             raise RuntimeError('requires supervised cgroup execution')
         groups['verify'](Path(row['leaf']), row['inode'])
         now = time.time()
-        db.execute('''UPDATE execution_control SET requested=?,deadline=?
-                      WHERE execution_id=? AND requested IS NULL''', (int(now), now + grace_seconds, execution_id))
+        if db.execute('''UPDATE execution_control SET requested=coalesce(requested,?),deadline=coalesce(deadline,?),health_stop=0
+                         WHERE execution_id=? AND (requested IS NULL OR health_stop=1)''',
+                      (int(now), now + grace_seconds, execution_id)).rowcount:
+            event(db, key, execution_id, 'stop-requested')
         deadline = db.execute('SELECT deadline FROM execution_control WHERE execution_id=?', (execution_id,)).fetchone()[0]
         return dict(execution_id=execution_id, stop_requested=True, deadline=deadline)
 
@@ -1339,12 +1536,26 @@ def force_stop(root, key, revision, execution_id):
             os.close(target)
 
 
-def stop_pending(root, token):
-    # The serial listener only needs a read snapshot; avoid running catalog recovery here.
+def stop_pending(root, token, monitor=False):
+    # Poll read-only until an overdue heartbeat needs transactional confirmation.
     db = sqlite3.connect((root / 'catalog.sqlite').resolve().as_uri() + '?mode=ro', uri=True, timeout=0.2)
     try:
-        return bool(db.execute('SELECT 1 FROM execution_control WHERE token=? AND requested IS NOT NULL',
-                               (token,)).fetchone())
+        db.row_factory = sqlite3.Row
+        row = db.execute('''SELECT requested,heartbeat_at,timeout FROM execution_control JOIN running USING(token)
+                            LEFT JOIN health_profiles USING(id) WHERE token=?''', (token,)).fetchone()
+        if not row or row['requested'] is not None:
+            return bool(row)
+        if monitor and row['heartbeat_at'] is not None and time.time() >= row['heartbeat_at'] + row['timeout']:
+            with catalog(root) as writer:
+                active = writer.execute('SELECT * FROM running JOIN execution_control USING(token) WHERE token=?',
+                                        (token,)).fetchone()
+                if active and health_status(active, health_state(writer, active['id'])) == 'unresponsive':
+                    now = time.time()
+                    writer.execute('UPDATE execution_control SET requested=?,deadline=?,health_stop=1 WHERE token=?',
+                                   (int(now), now+3, token))
+                    event(writer, active['id'], active['execution_id'], 'health-stop')
+                    return True
+        return False
     except sqlite3.OperationalError as exc:
         if exc.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             return False
@@ -1418,6 +1629,10 @@ def recover_one(root, expected_token):
         if not re.fullmatch('[0-9a-f]{32}', token):
             raise RuntimeError('invalid run token')
         path = root / (token + '.stopped')
+        if os.getenv('OZMA_NATIVE_INSTALL') == '1':
+            helper = Path(__file__).resolve().parents[1]/'target/release/examples/appimage-guest'
+            if subprocess.check_output([helper,'catalog-idle',root,key,str(revision),token],timeout=5).strip() != b'held':
+                raise RuntimeError('native recovery binding changed')
         expected = f'ozma-appimage-stopped-v1 {key} {revision} {token}\n'.encode()
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -1477,11 +1692,14 @@ def recover_receipt(db, root, key, revision, token, stream, expected):
 
 def release_hold(db, held):
     key, token = held['id'], held['token']
+    execution = db.execute('SELECT execution_id FROM execution_control WHERE token=?', (token,)).fetchone()
+    event(db, key, execution[0], 'released')
     if db.pool_id and not db.execute('DELETE FROM ledger.claims WHERE catalog=? AND token=? AND installation=?',
                                      (db.pool_id, token, key)).rowcount:
         raise RuntimeError('missing admission claim')
     db.execute('DELETE FROM running WHERE slot=? AND token=?', (held['slot'], token))
     db.execute('DELETE FROM execution_control WHERE token=?', (token,))
+    db.execute('DELETE FROM managed_holds WHERE token=?', (token,))
 
 
 def private_settings(db, key):
@@ -1698,7 +1916,147 @@ def set_restart(root, key, revision, epoch, attempts, backoff_seconds):
         return dict(epoch=epoch + 1, attempts=attempts, backoff_seconds=backoff_seconds, suspended=False)
 
 
-def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=False):
+def boot_identity():
+    machine = Path('/etc/machine-id').read_text().strip()
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    if not re.fullmatch('[a-f0-9]{32}', machine) or not re.fullmatch('[a-f0-9-]{36}', boot):
+        raise RuntimeError('missing host identity')
+    return machine, boot
+
+
+def manage(root, key, revision, *, enabled, live_mount=False):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        if enabled:
+            require_idle(db, key)
+            if db.execute("SELECT 1 FROM managed_apps WHERE id=? AND state='launching'", (key,)).fetchone():
+                raise RuntimeError('managed launch already pending')
+            db.execute('INSERT OR REPLACE INTO managed_apps VALUES (?,?,NULL,?,?)',
+                       (key, revision, 'queued', live_mount))
+        else:
+            db.execute('DELETE FROM managed_apps WHERE id=?', (key,))
+        return dict(id=key, enabled=enabled)
+
+
+def managed(root):
+    with catalog(root) as db:
+        return [dict(r) for r in db.execute('SELECT * FROM managed_apps ORDER BY id')]
+
+
+def reconcile_boot(root, identity):
+    machine, boot = identity
+    with catalog(root, admission=True) as db:
+        for held in db.execute('''SELECT running.* FROM running JOIN managed_holds USING(token)
+                                  WHERE machine=? AND boot<>?''', (machine, boot)).fetchall():
+            token, key = held['token'], held['id']
+            if (root / (token + '.stopped')).exists():
+                # Preserve a valid final publication even though the old kernel group is gone.
+                db.execute('DELETE FROM guest_groups WHERE token=?', (token,))
+                continue
+            finish_save(db, root, key, token)
+            execution = db.execute('SELECT execution_id FROM execution_control WHERE token=?', (token,)).fetchone()[0]
+            event(db, key, execution, 'host-reboot')
+            db.execute('DELETE FROM guest_groups WHERE token=?', (token,))
+            release_hold(db, held)
+        db.execute("UPDATE managed_apps SET state='interrupted' WHERE state='launching' AND boot=?", (boot,))
+    recover(root)
+
+
+def claim_service(root, identity, busy=()):
+    with catalog(root) as db:
+        if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='core_trials'").fetchone()
+                and db.execute("SELECT 1 FROM core_trials WHERE state='frozen'").fetchone()):
+            return None
+    if os.environ.get('OZMA_NATIVE_SCHEDULER') == '1':
+        manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
+        return json.loads(subprocess.check_output([manager, 'scheduler-claim', root, identity[1], *busy], timeout=6))
+    boot = identity[1]
+    with catalog(root) as db:
+        state = budget_state(db)
+        # Include jobs staging or backing off, without counting their live holds twice.
+        pending = db.execute('''SELECT id FROM managed_apps WHERE boot=? AND state='launching'
+                                AND id NOT IN (SELECT id FROM running)''', (boot,)).fetchall()
+        if state['available'] <= len(pending):
+            return None
+        remaining_ram = state['max_memory_mib'] - state['memory_mib']
+        remaining_cpu = state['max_cpu_millis'] - state['cpu_millis']
+        for row in pending:
+            profile = resource_profile(db, row['id'])
+            remaining_ram -= profile['memory_mib']
+            remaining_cpu -= profile['vcpus'] * 1000
+        candidates = db.execute('''SELECT m.* FROM managed_apps m JOIN installs i USING(id)
+                             WHERE i.revision=m.revision AND (m.boot IS NULL OR m.boot<>?)
+                             AND m.id NOT IN (SELECT id FROM running) ORDER BY m.id''', (boot,))
+        for work in candidates:
+            if work['id'] in busy:
+                continue
+            profile = resource_profile(db, work['id'])
+            if profile['memory_mib'] <= remaining_ram and profile['vcpus'] * 1000 <= remaining_cpu:
+                db.execute("UPDATE managed_apps SET boot=?,state='launching' WHERE id=?", (boot, work['id']))
+                return dict(work)
+    return None
+
+
+def service_step(root, kernel, busybox, cgroup_root, identity, work=None):
+    work = work or claim_service(root, identity)
+    if not work:
+        return False
+    key, boot = work['id'], identity[1]
+    try:
+        result = supervise(root, key, work['revision'], kernel, busybox, cgroup_root=cgroup_root,
+                           live_mount=bool(work['live']), managed_identity=identity)
+        state = result['status']
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, sqlite3.Error) as error:
+        print(f'{key}: {error}', flush=True)
+        state = 'error'
+    with catalog(root) as db:
+        db.execute('UPDATE managed_apps SET state=? WHERE id=? AND revision=? AND boot=?',
+                   (state, key, work['revision'], boot))
+    return True
+
+
+def serve(root, kernel, busybox, cgroup_root, boot_provider=None):
+    if os.geteuid() == 0:
+        raise PermissionError('use an unprivileged development account')
+    if str(cgroup_root) == 'auto':
+        # Only for a dedicated systemd service with Delegate=yes, never a shared scope.
+        relative = Path('/proc/self/cgroup').read_text().strip().removeprefix('0::/')
+        cgroup_root = (Path('/sys/fs/cgroup') / relative).resolve(strict=True)
+        if (not cgroup_root.is_relative_to('/sys/fs/cgroup') or not cgroup_root.name.endswith('.service')
+                or cgroup_root.stat().st_uid != os.geteuid()
+                or (cgroup_root / 'cgroup.procs').read_text().split() != [str(os.getpid())]):
+            raise RuntimeError('auto requires a dedicated delegated user service')
+        launcher = cgroup_root / 'launcher'
+        launcher.mkdir(exist_ok=True)
+        (launcher / 'cgroup.procs').write_text('0')
+        (cgroup_root / 'cgroup.subtree_control').write_text('+cpu +memory +pids')
+    with catalog(root):
+        pass
+    identity = boot_identity()
+    done = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: done.set())
+    with os.fdopen(os.open(root / 'service.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if boot_provider:
+            from appimage_update_gate import resume_frozen
+            resume_frozen(root,*boot_provider)
+        reconcile_boot(root, identity)
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix='managed') as workers:
+            jobs = {}
+            while not done.is_set():
+                for future in list(jobs):
+                    if future.done():
+                        future.result()
+                        del jobs[future]
+                work = claim_service(root, identity, jobs.values()) if len(jobs) < 4 else None
+                if work:
+                    future = workers.submit(service_step, root, kernel, busybox, cgroup_root, identity, work)
+                    jobs[future] = work['id']
+                else:
+                    done.wait(0.5)
+
+
+def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=False, display_dir=None, managed_identity=None, wayland=False, session_seconds=None):
     if cgroup_root is None:
         raise ValueError('supervision requires --cgroup-root')
     with catalog(root) as db:
@@ -1706,11 +2064,18 @@ def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=F
         policy = restart_state(db, key)
     if policy['suspended']:
         raise RuntimeError('restart suspended; reset with set-restart')
+    manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
+    def decide(operation, *values):
+        return json.loads(subprocess.check_output([manager, operation, *(str(v).lower() for v in values)], timeout=5))
     for index in range(policy['attempts'] + 1):
         if index:
-            time.sleep(policy['backoff_seconds'] * 2**(index - 1))
+            time.sleep(decide('restart-delay', policy['backoff_seconds'], index)['delay_seconds'])
         execution_id = secrets.token_hex(16)
         code = launch(root, key, revision, kernel, busybox, cgroup_root=cgroup_root, live_mount=live_mount,
+                      **({'session_seconds': session_seconds} if session_seconds is not None else {}),
+                      **({'wayland': True} if wayland else {}),
+                      **({'managed_identity': managed_identity} if managed_identity else {}),
+                      **({'display_dir': display_dir} if display_dir is not None else {}),
                       supervision=(policy, execution_id))
         with catalog(root) as db:
             selected(db, key, revision)
@@ -1723,26 +2088,25 @@ def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=F
                 raise RuntimeError('missing confirmed guest completion')
             db.execute('UPDATE guest_history SET exit_code=? WHERE seq=?', (code, sample['seq']))
             result = dict(attempts=index+1, exit_code=code, execution_id=execution_id)
-            if sample['stop_requested_at'] is not None:
-                return dict(result, status='stopped')
-            if code == 0:
-                return dict(result, status='success')
-            if code >= 124 or json.loads(sample['stats']).get('oom_kill'):
-                return dict(result, status='failed')
-            if index == policy['attempts']:
-                if index:
+            status = decide('restart-decision', policy['attempts'], index, code, bool(sample['health_stop']),
+                            sample['stop_requested_at'] is not None, bool(json.loads(sample['stats']).get('oom_kill')))['status']
+            if status != 'retry-scheduled':
+                if status == 'suspended':
                     db.execute('UPDATE restart_profiles SET suspended=1 WHERE id=?', (key,))
-                return dict(result, status='suspended' if index else 'failed')
+                    event(db, key, execution_id, 'suspended')
+                return dict(result, status=status)
+            event(db, key, execution_id, 'retry-scheduled')
             policy = current
 
 
-def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None):
+def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, stream_input=False, stream_output=False, revoke_path=None, trusted_virgl=None, portal_document=None, isolated_virgl=False, sqlite_migration=None):
     module = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))
     runner = module['run']
     execution_id = supervision[1] if supervision else secrets.token_hex(16)
     token = secrets.token_hex(16)
     recover(root)
     with catalog(root) as db:
+        original_epoch = trial_epoch(db)
         base, keep = policy(db, key)
         compact = (keep and document_state(db, key)['latest'] - base > keep
                    and not db.execute('SELECT 1 FROM running').fetchone())
@@ -1761,10 +2125,19 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
         admission_epoch = budget_state(db)['epoch']
         profile = resource_profile(db, key)
         isolation_policy = isolation_state(db, key)
+        health = health_state(db, key)
+        if health['interval'] and cgroup_root is None:
+            raise RuntimeError('health monitoring requires --cgroup-root')
+        monitor = bool(supervision and supervision[0]['attempts'] and health['restart'])
         if cgroup_root is None and (isolation_policy['priority'] != 'normal' or isolation_policy['swap_mib'] is not None):
             raise RuntimeError('configured isolation requires --cgroup-root')
         sharing = resolve_shares(db, root, key, revision) if live_mount else None
         document_selection = document_state(db, key)
+        if sqlite_migration is not None:
+            if document_selection['version'] != sqlite_migration[0]:
+                raise ValueError('stale migration document version')
+            if db.execute('SELECT 1 FROM grants WHERE owner=? OR recipient=?',(key,key)).fetchone():
+                raise ValueError('revoke shares before migration')
         quota = quota_policy(db, key)
         backup = backup_policy(db, key)
         if backup['source'] and not live_mount:
@@ -1781,6 +2154,10 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
         # may have taken the slot after recovery committed.
         recover(root)
         with catalog(root, admission=True) as db:
+            if trial_epoch(db) != original_epoch:
+                raise RuntimeError('Core trial during guest staging')
+            if sqlite_migration is not None and db.execute('SELECT 1 FROM grants WHERE owner=? OR recipient=?',(key,key)).fetchone():
+                raise ValueError('sharing changed during migration staging')
             if selected(db, key, revision) != row:
                 raise RuntimeError('installation changed')
             if supervision and restart_state(db, key) != supervision[0]:
@@ -1802,6 +2179,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
                 raise RuntimeError('resource profile changed during staging')
             if isolation_state(db, key) != isolation_policy:
                 raise RuntimeError('isolation policy changed during staging')
+            if health_state(db, key) != health:
+                raise RuntimeError('health policy changed during staging')
             if any(guest['id'] == key for guest in state['guests']):
                 raise RuntimeError('installation in use; catalog guest budget occupied')
             occupied = {guest['slot'] for guest in state['guests']}
@@ -1826,10 +2205,16 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
                 db.execute('INSERT INTO ledger.claims VALUES (?,?,?,?,?)',
                            (db.pool_id, token, key, profile['memory_mib'], profile['vcpus']))
             db.execute('INSERT INTO running VALUES (?,?,?,?)', (slot, key, revision, token))
-            db.execute('INSERT INTO execution_control(token,execution_id,supervised) VALUES (?,?,?)',
-                       (token, execution_id, cgroup_root is not None))
+            if managed_identity:
+                if not db.execute('''SELECT 1 FROM managed_apps WHERE id=? AND revision=? AND boot=?
+                                     AND state='launching' AND live=?''', (key, revision, managed_identity[1], live_mount)).fetchone():
+                    raise RuntimeError('service authorization changed')
+                db.execute('INSERT INTO managed_holds VALUES (?,?,?)', (token, *managed_identity))
+            db.execute('INSERT INTO execution_control(token,execution_id,supervised,started_at) VALUES (?,?,?,?)',
+                       (token, execution_id, cgroup_root is not None, time.time()))
             db.execute('INSERT OR IGNORE INTO restart_profiles(id,epoch,attempts,backoff_seconds) VALUES (?,0,0,1)', (key,))
             db.execute('UPDATE restart_profiles SET last_execution=? WHERE id=?', (execution_id, key))
+            event(db, key, execution_id, 'reserved')
             if cgroup_root is not None:
                 guest_group.extend(groups['create'](cgroup_root, token, profile, isolation_policy))
                 db.execute('INSERT INTO guest_groups VALUES (?,?,?)', (token, str(guest_group[0]), guest_group[1]))
@@ -1863,8 +2248,22 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
     try:
         runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
                kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
+               **({k:v for k,v in dict(session_seconds=session_seconds, microphone=microphone, speaker=speaker).items() if v is not None}),
+               **({'stream_input': stream_input, 'stream_output': stream_output, 'revoke_path': revoke_path}
+                  if stream_input or stream_output else {}),
+               **({'wayland_clipboard': True} if wayland_clipboard else {}),
+               **({'paste_file': paste_file} if paste_file is not None else {}),
+               **({'copy_to': copy_to} if copy_to is not None else {}),
+               **({'wayland': True} if wayland else {}),
+               **({'trusted_virgl': trusted_virgl} if trusted_virgl else {}),
+               **({'isolated_virgl': True} if isolated_virgl else {}),
+               **({'sqlite_migration': sqlite_migration} if sqlite_migration is not None else {}),
+               **({'portal_document': portal_document} if portal_document else {}),
                checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
-               **({'guest_group': guest_group, 'stop_requested': lambda: stop_pending(root, token)}
+               **({'display_dir': display_dir} if display_dir is not None else {}),
+               **({'heartbeat_notify': lambda: notify_heartbeat(root, key, token)} if health['interval'] else {}),
+               **({'guest_group': guest_group, 'stop_requested': lambda: stop_pending(root, token, monitor),
+                   'ready_notify': lambda: notify_ready(root, key, revision, token)}
                   if cgroup_root is not None else {}),
                **({'memory_mib': profile['memory_mib'], 'vcpus': profile['vcpus']} if profile['epoch'] else {}),
                **({'live_mount': True, 'metadata': metadata, 'backup_source': backup['source'],
@@ -1887,6 +2286,32 @@ if __name__ == '__main__':
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('budget')
     commands.add_parser('executions')
+    commands.add_parser('managed')
+    service = commands.add_parser('serve')
+    service.add_argument('--boot-provider',nargs=2,type=Path,metavar=('PLANS','SOCKET'))
+    for name in ('kernel', 'busybox', 'cgroup_root'):
+        service.add_argument(name, type=Path)
+    for action in ('enable-service', 'disable-service'):
+        cmd = commands.add_parser(action)
+        cmd.add_argument('key')
+        cmd.add_argument('revision', type=int)
+        if action == 'enable-service':
+            cmd.add_argument('--approve-dev-guest', required=True, action='store_true')
+            cmd.add_argument('--live-mount', action='store_true')
+    for action in ('health-policy', 'set-health', 'lifecycle-log'):
+        cmd = commands.add_parser(action)
+        cmd.add_argument('key')
+        cmd.add_argument('revision', type=int)
+        if action == 'set-health':
+            cmd.add_argument('epoch', type=int)
+            cmd.add_argument('interval', type=int)
+            cmd.add_argument('timeout', type=int)
+            cmd.add_argument('--restart', action='store_true')
+    wait = commands.add_parser('wait-ready')
+    wait.add_argument('key')
+    wait.add_argument('revision', type=int)
+    wait.add_argument('execution_id')
+    wait.add_argument('--timeout', type=int, default=10)
     stop = commands.add_parser('request-stop')
     stop.add_argument('key')
     stop.add_argument('revision', type=int)
@@ -1962,6 +2387,20 @@ if __name__ == '__main__':
             cmd.add_argument('epoch', type=int)
             cmd.add_argument('kib', type=int)
     commands.add_parser('collect-packages').add_argument('--apply', action='store_true')
+    commands.add_parser('desktop-list')
+    migrate = commands.add_parser('migrate-sqlite',help='run an offline guest column rename on a private document')
+    migrate.add_argument('key')
+    migrate.add_argument('revision',type=int)
+    migrate.add_argument('version',type=int)
+    migrate.add_argument('database')
+    migrate.add_argument('table')
+    migrate.add_argument('before')
+    migrate.add_argument('after')
+    migrate.add_argument('base_version',type=int)
+    migrate.add_argument('direction',choices=('up','down'))
+    migrate.add_argument('kernel')
+    migrate.add_argument('busybox')
+    migrate.add_argument('--approve-dev-guest',action='store_true',required=True)
     rotate = commands.add_parser('rotate-documents')
     rotate.add_argument('key')
     rotate.add_argument('revision', type=int)
@@ -1990,11 +2429,31 @@ if __name__ == '__main__':
             cmd.add_argument('target', type=int)
         if action in ('install', 'update'):
             cmd.add_argument('source', type=Path)
+        if action == 'install':
+            cmd.add_argument('--metadata', type=Path)
         if action in ('install', 'update', 'rollback'):
             cmd.add_argument('generation')
             cmd.add_argument('digest')
         if action in ('run', 'supervise'):
+            cmd.add_argument('--display-dir', type=Path)
+            cmd.add_argument('--wayland', action='store_true')
+            cmd.add_argument('--session-seconds', type=int)
             cmd.add_argument('--live-mount', action='store_true')
+            if action == 'run':
+                cmd.add_argument('--wayland-clipboard', action='store_true')
+                cmd.add_argument('--portal-document', help='expose an existing private basename through the guest FileChooser')
+                cmd.add_argument('--trusted-virgl', nargs=2, metavar=('RENDER_NODE','MODULE_ROOT'),
+                                 help='grant this trusted development guest a virtual GPU')
+                cmd.add_argument('--isolated-virgl',action='store_true',help='require a separate renderer with --trusted-virgl')
+                cmd.add_argument('--microphone', type=Path)
+                cmd.add_argument('--speaker', type=Path)
+                cmd.add_argument('--stream-input', action='store_true', help='grant live PipeWire microphone for up to 60s')
+                cmd.add_argument('--stream-output', action='store_true', help='grant live PipeWire playback for up to 60s')
+                cmd.add_argument('--revoke-path', type=Path, help='create this file to revoke the live streams')
+                cmd.add_argument('--record-microphone-seconds', type=int)
+                cmd.add_argument('--play-on-speakers', action='store_true')
+                cmd.add_argument('--paste-file', type=Path)
+                cmd.add_argument('--copy-to', type=Path)
             cmd.add_argument('--cgroup-root', type=Path, required=action == 'supervise')
             cmd.add_argument('kernel')
             cmd.add_argument('busybox')
@@ -2002,6 +2461,8 @@ if __name__ == '__main__':
     args = vars(parser.parse_args())
     action = args.pop('action')
     lifecycle = {'budget': budget, 'set-budget': set_budget,
+                 'managed': managed,
+                 'health-policy': health_policy, 'set-health': set_health, 'lifecycle-log': lifecycle_log,
                  'restart-policy': restart_policy, 'set-restart': set_restart,
                  'executions': executions, 'request-stop': request_stop,
                  'telemetry': telemetry,
@@ -2010,7 +2471,16 @@ if __name__ == '__main__':
                  'grant': grant, 'shares': shares, 'revoke': revoke, 'share-log': share_log,
                  'retained': retained, 'collect-removed': collect_removed, 'uninstall': uninstall,
                  'purge': purge, 'reinstall': reinstall}
-    if action == 'force-stop':
+    if action == 'serve':
+        serve(**args)
+    elif action in ('enable-service', 'disable-service'):
+        args.pop('approve_dev_guest', None)
+        print(json.dumps(manage(**args, enabled=action == 'enable-service')))
+    elif action == 'wait-ready':
+        result = wait_ready(**args)
+        print(json.dumps(result))
+        raise SystemExit(0 if result['status'] == 'ready' else 1)
+    elif action == 'force-stop':
         args.pop('confirm_data_loss')
         print(json.dumps(force_stop(**args)))
     elif action in ('pool', 'set-pool'):
@@ -2035,8 +2505,16 @@ if __name__ == '__main__':
         print(json.dumps(encrypt_catalog(args['root'], rotate=action == 'rotate-key')))
     elif action == 'list':
         with catalog(args['root']) as db:
-            print(json.dumps([dict(row) for row in db.execute('''SELECT installs.*, running.slot IS NOT NULL AS held
-                FROM installs LEFT JOIN running USING(id) ORDER BY installs.id''')]))
+            print(json.dumps([dict(row) for row in db.execute('''SELECT installs.*, running.slot IS NOT NULL AS held,
+                display_metadata.details FROM installs LEFT JOIN running USING(id)
+                LEFT JOIN display_metadata USING(id,generation) ORDER BY installs.id''')]))
+    elif action == 'migrate-sqlite':
+        del args['approve_dev_guest']
+        migration = tuple(args.pop(field) for field in ('version','database','table','before','after','base_version','direction'))
+        launch(**args,sqlite_migration=migration)
+    elif action == 'desktop-list':
+        with catalog(args['root']) as db:
+            print(json.dumps([dict(row) for row in db.execute('SELECT id,revision FROM installs ORDER BY id LIMIT 256')]))
     elif action == 'history':
         print(json.dumps(history(**args)))
     elif action == 'restore':
@@ -2060,6 +2538,12 @@ if __name__ == '__main__':
         raise SystemExit(0 if result['status'] in ('success', 'stopped') else 1)
     elif action == 'run':
         del args['approve_dev_guest']
-        launch(**args)
+        audio = runpy.run_path(str(Path(__file__).with_name('appimage_audio.py')))
+        with catalog(args['root']) as db:
+            trial_epoch(db)
+            selected(db, args['key'], args['revision'])
+        with audio['devices'](args.pop('microphone'), args.pop('speaker'),
+                              args.pop('record_microphone_seconds'), args.pop('play_on_speakers')) as (mic, out):
+            launch(**args, microphone=mic, speaker=out)
     else:
         print(json.dumps(select(**args)))

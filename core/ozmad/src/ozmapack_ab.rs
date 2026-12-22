@@ -1,7 +1,8 @@
-//! Pure A/B planning for externally authenticated Core generations. No boot I/O.
+//! A/B planning and ordered operations on externally authenticated Core generations.
 use crate::platform_update_authority::{
-    BootMetadataSnapshot as Snapshot, BootMetadataState as State,
-    GenerationReference as Generation, PlatformUpdateError as Error, RollbackFloorState as Floor,
+    advance_rollback_floor, commit_boot_metadata, BootMetadataSnapshot as Snapshot,
+    BootMetadataState as State, BootMetadataTransactions, GenerationReference as Generation,
+    PlatformUpdateError as Error, ProtectedRollbackFloor, RollbackFloorState as Floor,
 };
 
 fn floor(g: &Generation) -> Floor {
@@ -92,6 +93,124 @@ pub fn reconcile(
     Err(Error::CommitOutcomeUnknown)
 }
 
+/// Only a terminal, independently authenticated platform readback can release
+/// the application fence. Never treat the promoted selector alone as success.
+pub fn catalog_outcome(
+    appraised: &Snapshot,
+    old: &Floor,
+    observed: &Snapshot,
+    protected: &Floor,
+) -> Result<String, Error> {
+    if matches!(
+        reconcile(appraised, old, observed, protected),
+        Ok(Action::Complete)
+    ) {
+        return Ok(observed.state.active.generation_id.clone());
+    }
+    // Validate the original consumed trial before accepting explicit fallback.
+    if !matches!(
+        reconcile(appraised, old, appraised, old),
+        Ok(Action::Promote(_))
+    ) || protected != old
+        || appraised.revision.checked_add(1) != Some(observed.revision)
+        || observed.state.trial.is_some()
+        || observed.state.trial_one_shot
+        || observed.state.active != appraised.state.active
+        || observed.state.recovery != appraised.state.recovery
+    {
+        return Err(Error::CommitOutcomeUnknown);
+    }
+    observed.state.validate(protected)?;
+    Ok(observed.state.active.generation_id.clone())
+}
+
+/// A trusted platform appraisal, bound by the caller to the consumed trial.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Appraisal {
+    Accept,
+    Reject,
+}
+
+/// Re-read after every transition. A retry must use the same independently
+/// persisted appraisal and old floor. Never retry an uncertain write inline.
+pub fn finish_trial(
+    metadata: &mut impl BootMetadataTransactions,
+    protected: &mut impl ProtectedRollbackFloor,
+    appraised: &Snapshot,
+    old: &Floor,
+    decision: Appraisal,
+) -> Result<(Snapshot, Floor), Error> {
+    for _ in 0..3 {
+        let observed = metadata.inspect()?;
+        let current = protected.read_floor()?;
+        if catalog_outcome(appraised, old, &observed, &current).is_ok() {
+            let expected = match decision {
+                Appraisal::Accept => appraised
+                    .state
+                    .trial
+                    .as_ref()
+                    .ok_or(Error::InvalidMetadata)?,
+                Appraisal::Reject => &appraised.state.active,
+            };
+            if &observed.state.active != expected
+                || metadata.inspect()? != observed
+                || protected.read_floor()? != current
+            {
+                return Err(Error::CommitOutcomeUnknown);
+            }
+            return Ok((observed, current));
+        }
+        match reconcile(appraised, old, &observed, &current)? {
+            Action::Promote(mut next) => {
+                if decision == Appraisal::Reject {
+                    next.active = appraised.state.active.clone();
+                }
+                commit_boot_metadata(protected, metadata, &observed, &next)?;
+            }
+            Action::Advance(next) if decision == Appraisal::Accept => {
+                advance_rollback_floor(protected, &observed, old, &next)?;
+            }
+            _ => return Err(Error::CommitOutcomeUnknown),
+        }
+    }
+    Err(Error::CommitOutcomeUnknown)
+}
+
+/// Serve a single catalog challenge using a provider-owned plan binding and
+/// signing key. Read-only: clients cannot trigger a promotion by requesting
+/// evidence. The caller supplies the authenticated consumed trial and old floor
+/// stored by the platform under this exact plan, never client-supplied JSON.
+pub fn signed_catalog_readback(
+    metadata: &mut impl BootMetadataTransactions,
+    protected: &mut impl ProtectedRollbackFloor,
+    plan: &[u8; 32],
+    appraised: &Snapshot,
+    old: &Floor,
+    request: &[u8],
+    key: &ed25519_dalek::SigningKey,
+) -> Result<Vec<u8>, Error> {
+    use ed25519_dalek::Signer;
+    let packet = request
+        .strip_prefix(b"ozma-core-readback-v1\0")
+        .ok_or(Error::InvalidTransaction)?;
+    if packet.len() != 64 || &packet[..32] != plan {
+        return Err(Error::InvalidTransaction);
+    }
+    let observed = metadata.inspect()?;
+    let current = protected.read_floor()?;
+    catalog_outcome(appraised, old, &observed, &current)?;
+    if metadata.inspect()? != observed || protected.read_floor()? != current {
+        return Err(Error::CommitOutcomeUnknown);
+    }
+    let body=serde_json::to_vec(&serde_json::json!({"appraised":appraised,"old":old,"observed":observed,"protected":current}))
+        .map_err(|_|Error::InvalidMetadata)?;
+    if body.len() > 65536 {
+        return Err(Error::InvalidMetadata);
+    }
+    let signature = key.sign(&[request, body.as_slice()].concat());
+    Ok([signature.to_bytes().as_slice(), body.as_slice()].concat())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +247,18 @@ mod tests {
                 state,
             };
             let new = floor(&candidate);
+            assert!(catalog_outcome(&prior, &old, &after, &old).is_err());
+            assert_eq!(
+                catalog_outcome(&prior, &old, &after, &new).unwrap(),
+                candidate.generation_id
+            );
+            let mut fallback = after.clone();
+            fallback.state.active = prior.state.active.clone();
+            assert_eq!(
+                catalog_outcome(&prior, &old, &fallback, &old).unwrap(),
+                old.generation_id
+            );
+            assert!(catalog_outcome(&prior, &old, &fallback, &new).is_err());
             assert_eq!(
                 reconcile(&prior, &old, &after, &old),
                 Ok(Action::Advance(new.clone()))

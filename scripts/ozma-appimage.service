@@ -1,0 +1,16 @@
+[Unit]
+Description=OzmaOS trusted AppImage development supervisor
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/ozma/appimage.env
+ExecStart=/usr/bin/env ${OZMAD} --appimage-service ${CATALOG_SCRIPT} ${CATALOG} ${KERNEL} ${BUSYBOX} auto
+Delegate=yes
+OOMPolicy=continue
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=180
+UMask=0077
+
+[Install]
+WantedBy=default.target
