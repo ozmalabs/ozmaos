@@ -98,8 +98,15 @@ empty file; for replacement, write a temporary document and rename it. A lost
 reply leaves the outcome uncertain and disables further mutations. Check
 history after stop recovery. Restoring documents leaves settings alone.
 
+When an open file is unlinked or replaced by rename, existing descriptors
+continue to read and modify the old inode. New opens see the current path.
+The old inode reports zero links. Its bytes and entry count against the guest
+quota until FUSE releases the last open handle. Subsequent writes to that
+inode stay in guest memory and disappear on final release or guest shutdown.
+Earlier committed versions remain subject to the history retention policy.
+
 This development mount has one writer and no external refresh,
-open-unlinked file support, persistent metadata or database compatibility
+persistent metadata or database compatibility
 guarantee. Large or frequent writes can exhaust the watchdog or retained
 history. The host also stores compact changes when they save space, as described below.
 The default snapshot mode described below remains available without

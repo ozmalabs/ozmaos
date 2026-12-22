@@ -36,6 +36,20 @@ if test -s ../ozma-state; then
     if $bb dd if=/dev/zero of=note bs=1 seek=65536 count=1 conv=notrunc; then exit 44; fi
     test "$($bb cat note)" = data
     $bb rm note
+    exec 5<file1 6>>file1
+    $bb rm file1
+    test ! -e file1
+    printf fresh > file1
+    printf hidden >&6
+    test "$($bb cat <&5)" = datahidden
+    test "$($bb cat file1)" = fresh
+    exec 5<&- 6>&-
+    exec 5<file2 6>>file2
+    $bb mv file1 file2
+    printf detached >&6
+    test "$($bb cat <&5)" = datadetached
+    test "$($bb cat file2)" = fresh
+    exec 5<&- 6>&-
     exit 0
 fi
 for n in 1 2 3 4 5 6 7 8 9; do printf data > "file$n"; done
@@ -67,9 +81,14 @@ exit 23
             self.assertFalse((root / ('documents-' + key)).exists())
             catalog_api['launch'](*args, live_mount=True)
             latest = catalog_api['history'](root, key, 1)['latest']
-            self.assertEqual(latest, head + 5)
-            self.assertEqual(set(catalog_api['read_documents'](root, key, latest)),
-                             {f'file{i}' for i in range(1, 9)})
+            self.assertEqual(latest, head + 9)
+            final = catalog_api['read_documents'](root, key, latest)
+            self.assertEqual(set(final), {f'file{i}' for i in range(2, 9)})
+            self.assertEqual(final['file2'], b'fresh')
+            for revision in range(head + 1, latest + 1):
+                for data in catalog_api['read_documents'](root, key, revision).values():
+                    self.assertNotIn(b'hidden', data)
+                    self.assertNotIn(b'detached', data)
 
     def test_guest(self):
         for status in (0, 23, 'timeout'):

@@ -21,6 +21,56 @@ struct Home {
     channel: File,
     sequence: u64,
     failed: bool,
+    handles: Handles,
+}
+
+// FUSE issues one release per successful open/create, including when the
+// application duplicates a descriptor. Inode numbers are never reused.
+#[derive(Default)]
+struct Handles {
+    opens: BTreeMap<u64, usize>,
+    detached: BTreeMap<u64, Vec<u8>>,
+}
+
+impl Handles {
+    fn open(&mut self, ino: u64) {
+        *self.opens.entry(ino).or_default() += 1;
+    }
+
+    fn release(&mut self, ino: u64) -> Result<(), i32> {
+        let count = self.opens.get_mut(&ino).ok_or(libc::EBADF)?;
+        *count -= 1;
+        if *count == 0 {
+            self.opens.remove(&ino);
+            self.detached.remove(&ino);
+        }
+        Ok(())
+    }
+
+    fn check_budget(&self, files: &Files, replacement: Option<(u64, usize)>) -> Result<(), i32> {
+        let linked: usize = files.range(4..).map(|(_, (_, data))| data.len()).sum();
+        let hidden: usize = self
+            .detached
+            .iter()
+            .map(|(&id, data)| {
+                replacement
+                    .filter(|(ino, _)| *ino == id)
+                    .map_or(data.len(), |(_, len)| len)
+            })
+            .sum();
+        if linked + hidden > LIMIT || files.range(4..).count() + self.detached.len() > 32 {
+            return Err(libc::ENOSPC);
+        }
+        Ok(())
+    }
+
+    fn detach_removed(&mut self, before: &mut Files, after: &Files) {
+        for (&id, (_, data)) in before.range_mut(4..) {
+            if self.opens.contains_key(&id) && !after.contains_key(&id) {
+                self.detached.insert(id, std::mem::take(data));
+            }
+        }
+    }
 }
 
 fn name(s: &OsStr) -> Result<String, i32> {
@@ -131,6 +181,7 @@ impl Home {
             return Ok(());
         }
         let frame = delta(&self.files, &files, self.sequence)?;
+        self.handles.check_budget(&files, None)?;
         let mut ack = [0; 10];
         if self
             .channel
@@ -142,6 +193,8 @@ impl Home {
             self.failed = true;
             return Err(libc::EIO);
         }
+        // Keep the old inode only once unlink/rename is durably acknowledged.
+        self.handles.detach_removed(&mut self.files, &files);
         self.files = files;
         self.sequence += 1;
         Ok(())
@@ -159,12 +212,46 @@ impl Home {
             }
         }
     }
+    fn contents(&self, ino: u64) -> Option<&Vec<u8>> {
+        self.files
+            .get(&ino)
+            .map(|(_, data)| data)
+            .or_else(|| self.handles.detached.get(&ino))
+    }
+
+    fn update_bytes(
+        &mut self,
+        ino: u64,
+        size: usize,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), i32> {
+        if size > LIMIT {
+            return Err(libc::ENOSPC);
+        }
+        if self.failed {
+            return Err(libc::EIO);
+        }
+        let update = |bytes: &mut Vec<u8>| {
+            bytes.resize(size, 0);
+            bytes[offset..offset + data.len()].copy_from_slice(data);
+        };
+        if self.handles.detached.contains_key(&ino) {
+            self.handles.check_budget(&self.files, Some((ino, size)))?;
+            update(self.handles.detached.get_mut(&ino).unwrap());
+            return Ok(());
+        }
+        let mut files = self.files.clone();
+        update(&mut files.get_mut(&ino).ok_or(libc::ENOENT)?.1);
+        self.commit(files)
+    }
+
     fn attr(&self, ino: u64) -> Option<FileAttr> {
         let dir = ino == 1 || self.prefix(ino).is_some();
         let size = if dir {
             0
         } else {
-            self.files.get(&ino)?.1.len() as u64
+            self.contents(ino)?.len() as u64
         };
         let t = SystemTime::UNIX_EPOCH;
         Some(FileAttr {
@@ -181,7 +268,11 @@ impl Home {
                 FileType::RegularFile
             },
             perm: if dir { 0o700 } else { 0o600 },
-            nlink: if dir { 2 } else { 1 },
+            nlink: if dir {
+                2
+            } else {
+                u32::from(!self.handles.detached.contains_key(&ino))
+            },
             uid: 65534,
             gid: 65534,
             rdev: 0,
@@ -237,7 +328,29 @@ impl Filesystem for Home {
         r.ok()
     }
     fn open(&mut self, _: &Request<'_>, ino: u64, _: i32, r: ReplyOpen) {
+        if self.prefix(ino).is_some() || ino == 1 {
+            return r.error(libc::EISDIR);
+        }
+        if !self.files.contains_key(&ino) {
+            return r.error(libc::ENOENT);
+        }
+        self.handles.open(ino);
         r.opened(ino, 1)
+    }
+    fn release(
+        &mut self,
+        _: &Request<'_>,
+        ino: u64,
+        _: u64,
+        _: i32,
+        _: Option<u64>,
+        _: bool,
+        r: ReplyEmpty,
+    ) {
+        match self.handles.release(ino) {
+            Ok(()) => r.ok(),
+            Err(e) => r.error(e),
+        }
     }
     fn read(
         &mut self,
@@ -250,7 +363,7 @@ impl Filesystem for Home {
         _: Option<u64>,
         r: ReplyData,
     ) {
-        let Some((_, data)) = self.files.get(&ino) else {
+        let Some(data) = self.contents(ino) else {
             return r.error(libc::ENOENT);
         };
         let start = (offset as usize).min(data.len());
@@ -268,17 +381,11 @@ impl Filesystem for Home {
         _: Option<u64>,
         r: ReplyWrite,
     ) {
-        let mut files = self.files.clone();
-        let Some((_, bytes)) = files.get_mut(&ino) else {
+        let Some(bytes) = self.contents(ino) else {
             return r.error(libc::ENOENT);
         };
         let end = (offset as usize).saturating_add(data.len());
-        if end > LIMIT {
-            return r.error(libc::ENOSPC);
-        }
-        bytes.resize(end.max(bytes.len()), 0);
-        bytes[offset as usize..end].copy_from_slice(data);
-        match self.commit(files) {
+        match self.update_bytes(ino, end.max(bytes.len()), offset as usize, data) {
             Ok(()) => r.written(data.len() as u32),
             Err(e) => r.error(e),
         }
@@ -304,19 +411,14 @@ impl Filesystem for Home {
         if self.prefix(ino).is_some() || mode.is_some() || uid.is_some() || gid.is_some() {
             return r.error(libc::EPERM);
         }
-        let mut files = self.files.clone();
-        let Some((_, data)) = files.get_mut(&ino) else {
-            return r.error(libc::ENOENT);
-        };
         if let Some(len) = size {
-            if len > LIMIT as u64 {
-                return r.error(libc::ENOSPC);
+            if let Err(e) = self.update_bytes(ino, len as usize, 0, &[]) {
+                return r.error(e);
             }
-            data.resize(len as usize, 0);
         }
-        match self.commit(files) {
-            Ok(()) => r.attr(&TTL, &self.attr(ino).unwrap()),
-            Err(e) => r.error(e),
+        match self.attr(ino) {
+            Some(attr) => r.attr(&TTL, &attr),
+            None => r.error(libc::ENOENT),
         }
     }
     fn create(
@@ -338,6 +440,7 @@ impl Filesystem for Home {
         match self.commit(files) {
             Ok(()) => {
                 self.next += 1;
+                self.handles.open(ino);
                 r.created(&TTL, &self.attr(ino).unwrap(), 0, ino, 1)
             }
             Err(e) => r.error(e),
@@ -493,6 +596,7 @@ fn main() -> std::io::Result<()> {
             channel,
             sequence: 1,
             failed: false,
+            handles: Handles::default(),
         },
         "/tmp/home",
         &[
@@ -508,6 +612,50 @@ fn main() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detached_data_counts_until_last_release() {
+        let mut before = Files::from([(4, ("old".into(), vec![1; LIMIT]))]);
+        let mut after = Files::from([(5, ("old".into(), vec![2]))]);
+        let mut handles = Handles::default();
+        handles.open(4);
+        handles.open(4);
+        handles.detach_removed(&mut before, &after);
+        handles.release(4).unwrap();
+        assert_eq!(handles.check_budget(&after, None), Err(libc::ENOSPC));
+        assert!(handles.check_budget(&after, Some((4, LIMIT - 1))).is_ok());
+        after.get_mut(&5).unwrap().1.clear();
+        for id in 6..37 {
+            after.insert(id, (id.to_string(), vec![]));
+        }
+        assert_eq!(handles.check_budget(&after, None), Err(libc::ENOSPC));
+        handles.release(4).unwrap();
+        assert!(handles.check_budget(&after, None).is_ok());
+        assert!(handles.detached.is_empty());
+        assert_eq!(handles.release(4), Err(libc::EBADF));
+    }
+
+    #[test]
+    fn detached_truncate_and_write_do_not_reach_channel() {
+        let mut home = Home {
+            files: Files::from([(5, ("new".into(), vec![42]))]),
+            next: 6,
+            channel: File::open("/dev/null").unwrap(),
+            sequence: 7,
+            failed: false,
+            handles: Handles::default(),
+        };
+        home.handles.open(4);
+        home.handles.detached.insert(4, vec![1, 2, 3]);
+        assert_eq!(home.attr(4).unwrap().nlink, 0);
+        home.update_bytes(4, 1, 0, &[]).unwrap();
+        home.update_bytes(4, 3, 2, &[7]).unwrap();
+        assert_eq!(home.contents(4).unwrap(), &[1, 0, 7]);
+        assert_eq!(home.contents(5).unwrap(), &[42]);
+        assert_eq!(home.sequence, 7);
+        home.handles.release(4).unwrap();
+        assert!(home.attr(4).is_none());
+    }
 
     #[test]
     fn tiny_edit_and_rename_do_not_resend_payload() {
