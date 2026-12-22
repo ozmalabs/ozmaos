@@ -472,9 +472,20 @@ if test -x /bin/ozma-save || test -x /bin/appimage-fuse || test -x /bin/ozma-sha
     if test -x /bin/ozma-save; then $bb chown 65534:65534 /dev/ttyS1; fi
 fi
 if test -x /bin/ozma-frame; then
-    $bb stty -F /dev/ttyS4 raw -echo 115200 min 0 time 40
-    $bb chmod 600 /dev/ttyS4
-    $bb chown 65534:65534 /dev/ttyS4
+    if test -f /virtio-display; then
+        count=0
+        until test -c /dev/vport0p1; do
+            count=$((count+1))
+            if test "$count" -gt 100; then echo 'ozma-guest: missing virtio port'; $bb poweroff -f; exit 1; fi
+            $bb usleep 20000
+        done
+        $bb ln -s /dev/vport0p1 /dev/ozdisplay
+    else
+        $bb stty -F /dev/ttyS4 raw -echo 115200 min 0 time 40
+        $bb ln -s /dev/ttyS4 /dev/ozdisplay
+    fi
+    $bb chmod 600 /dev/ozdisplay
+    $bb chown 65534:65534 /dev/ozdisplay
 fi
 if test -x /bin/ozma-share-save; then
     $bb stty -F /dev/ttyS2 raw -echo 115200 min 0 time 40
@@ -506,6 +517,17 @@ elif test -f /settings; then
     $bb chown 65534:65534 /tmp/home/ozma-state
 fi
 $bb chmod 755 /image
+if test -x /bin/ozma-wayland; then
+    $bb mkdir -m 700 /tmp/wayland
+    $bb chown 65534:65534 /tmp/wayland
+    $bb su -s /bin/sh -c 'exec /bin/busybox setpriv --nnp /bin/busybox env -i XDG_RUNTIME_DIR=/tmp/wayland /bin/ozma-wayland' nobody </dev/null >/dev/null 2>&1 &
+    count=0
+    until test -S /tmp/wayland/wayland-0; do
+        count=$((count+1))
+        if test "$count" -gt 100; then echo 'ozma-guest: compositor failed'; $bb poweroff -f; exit 1; fi
+        $bb usleep 20000
+    done
+fi
 if test -x /bin/ozma-share-save; then
     while read -r grant; do
         $bb chown 65534:65534 "/Shared/$grant"
@@ -515,6 +537,9 @@ echo 'ozma-guest: starting'
 status=0
 $bb timeout -s KILL 8 $bb su -s /bin/sh -c '
     cd /tmp/home || exit 125
+    if test -x /bin/ozma-wayland; then
+        exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin HOME=/tmp/home TMPDIR=/tmp XDG_RUNTIME_DIR=/tmp/wayland WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland /image --appimage-extract-and-run
+    fi
     exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin HOME=/tmp/home TMPDIR=/tmp /image --appimage-extract-and-run
 ' nobody </dev/null >/dev/null 2>&1 || status=$?
 if test "$status" = 0 && test -x /bin/ozma-backup; then
@@ -571,7 +596,9 @@ def staging_parent():
     return parent
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None, wayland=False):
+    if wayland and display_dir is None:
+        raise ValueError('--wayland requires --display-dir')
     if type(memory_mib) is not int or memory_mib not in (512, 768, 1024):
         raise ValueError('memory_mib must be 512, 768, or 1024')
     if type(vcpus) is not int or vcpus not in (1, 2):
@@ -608,7 +635,27 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         (root / 'etc/passwd').write_text('root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/tmp/home:/bin/sh\n')
         (root / 'etc/group').write_text('root:x:0:\nnogroup:x:65534:\n')
         (root / 'init').write_text(INIT)
+        if wayland:
+            runtime = Path(__file__).resolve().parents[1] / 'target/wayland-runtime'
+            if not (runtime / 'bin/ozma-wayland').is_file():
+                raise RuntimeError('run scripts/build-wayland-guest.py first')
+            for item in runtime.rglob('*'):
+                dest = root / item.relative_to(runtime)
+                if item.is_symlink() or not (item.is_dir() or item.is_file()):
+                    raise ValueError('unexpected runtime entry')
+                if item.is_dir():
+                    dest.mkdir(exist_ok=True)
+                    dest.chmod(0o755)
+                else:
+                    with dest.open('xb') as out, item.open('rb') as src:
+                        shutil.copyfileobj(src, out)
+                    dest.chmod(0o755 if item.stat().st_mode & 0o111 else 0o644)
         if display_dir is not None:
+            if os.getenv('OZMA_DISPLAY_TRANSPORT', 'pci') not in ('pci', 'virtio'):
+                raise ValueError('invalid display transport')
+            if os.getenv('OZMA_DISPLAY_TRANSPORT') == 'virtio':
+                (root / 'virtio-display').touch()
+                (Path(tmp) / 'display.virtio').touch()
             for helper in ('frame', 'input'):
                 path = root / ('bin/ozma-' + helper)
                 path.write_text(graphics[helper.upper()])

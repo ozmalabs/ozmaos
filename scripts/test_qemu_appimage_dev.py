@@ -21,6 +21,58 @@ catalog_api = runpy.run_path(str(Path(__file__).with_name('appimage_catalog.py')
 @unittest.skipUnless(all(os.getenv(k) for k in ('APPIMAGE_TEST_RUNTIME', 'OZMA_KERNEL', 'OZMA_BUSYBOX')),
                      'requires trusted x86-64 kernel, static BusyBox and AppImage runtime')
 class Guest(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('OZMA_WAYLAND_CLIENT'), 'requires unmodified weston-simple-shm')
+    def test_wayland_client(self):
+        self.wayland_fixture(Path(os.environ['OZMA_WAYLAND_CLIENT']), False)
+
+    @unittest.skipUnless(os.getenv('OZMA_WAYLAND_CLIENT'), 'requires built Wayland fixture')
+    def test_wayland_seat(self):
+        self.wayland_fixture(Path(__file__).resolve().parents[1] / 'target/wayland-input-test', True)
+
+    def wayland_fixture(self, client, input_test):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            tree = work / 'AppDir'
+            tree.mkdir()
+            (tree / 'client').write_bytes(client.read_bytes())
+            (tree / 'client').chmod(0o755)
+            script = tree / 'AppRun'
+            script.write_text('''#!/bin/sh
+"${0%/*}/client" &
+pid=$!
+/bin/busybox sleep 4
+/bin/busybox kill -INT "$pid" || exit 55
+wait "$pid"
+''')
+            if input_test:
+                script.write_text('#!/bin/sh\nexec "${0%/*}/client"\n')
+            script.chmod(0o755)
+            subprocess.run(['mksquashfs', tree, work / 'fs', '-quiet', '-no-progress', '-processors', '1'], check=True)
+            image = work / 'app'
+            image.write_bytes(Path(os.environ['APPIMAGE_TEST_RUNTIME']).read_bytes() + (work / 'fs').read_bytes())
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            pack = work / 'pack'
+            generation = import_appimage(image, pack, sha256=digest, architecture='x86_64')['generation']
+            root = work / 'catalog'
+            key = catalog_api['select'](root, source=pack, generation=generation, digest=digest)['id']
+            display = work / 'display'
+            display.mkdir(mode=0o700)
+            spawn = subprocess.run
+            def inject(args, **kwargs):
+                if input_test and Path(args[0]).name == 'appimage-guest' and args[1] not in ('documents','sealed-documents'):
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                        for packet in (b'key down a\n', b'mouse 12 34 0\n'):
+                            sender.sendto(packet, str(display / 'input.sock'))
+                return spawn(args, **kwargs)
+            with patch('subprocess.run', side_effect=inject):
+                catalog_api['launch'](root, key, 1, os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'],
+                                      display_dir=display, wayland=True)
+            frame = (display / 'frame.ppm').read_bytes()
+            self.assertEqual(frame[:15], b'P6\n640 400\n255\n')
+            self.assertEqual(len(frame), 768015)
+            if not input_test:
+                self.assertGreater(len(set(frame[15:])), 3)
+
     @unittest.skipUnless(os.getenv('OZMA_TEST_CGROUP_ROOT'), 'requires cgroup delegation')
     def test_health_restart_display_input(self):
         with tempfile.TemporaryDirectory() as tmp:

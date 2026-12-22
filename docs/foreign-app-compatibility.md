@@ -978,8 +978,10 @@ includes the last heartbeat and whether health requested shutdown.
 ### Development user service and reboot reconciliation
 
 Build `cargo build --locked --release -p ozmad --bin ozmad --example appimage-guest`.
-The non-root `ozmad --appimage-service` entry point replaces itself with the
-catalog supervisor using `/usr/bin/python3`. It does not change PID 1. Use
+The non-root `ozmad --appimage-service` entry point stays resident, starts
+the catalog worker using `/usr/bin/python3`, forwards termination and retries
+worker failures up to three times (1, 2 and 4 seconds). Systemd's service
+restart policy is separate. This does not change PID 1. Use
 an existing delegation or install the example `scripts/ozma-appimage.service`
 as a user unit. For the unit, create `~/.config/ozma/appimage.env` with
 absolute paths for `OZMAD`, `CATALOG_SCRIPT`, `CATALOG`, `KERNEL`, `BUSYBOX`
@@ -1024,8 +1026,11 @@ python3 scripts/appimage_catalog.py "$CATALOG" run "$ID" "$INSTALL_REVISION" "$K
 ```
 
 Rebuild the release `appimage-guest` bridge. The trusted kernel must support
-the PCI serial driver and at least five UARTs. Graphics use `display.sock`
-on ttyS4, leaving ttyS2 available for writable documents and ttyS3 for health.
+the PCI serial driver and at least five UARTs for the default transport.
+Alternatively set `OZMA_DISPLAY_TRANSPORT=virtio` with built-in virtio PCI
+and console drivers to use a dedicated virtserialport on `/dev/vport0p1`.
+Both use `display.sock` and `/dev/ozdisplay`, leaving ttyS2 available for
+writable documents and ttyS3 for health. Missing virtio support fails startup.
 Use the following inside a guest with packed, row-major RGB files:
 
 ```sh
@@ -1042,8 +1047,35 @@ the published image. Updates reduce serial traffic; the host still writes a
 complete PPM. Input returns one queued `key down|up KEYSYM`, `mouse X Y MASK`
 or `none` line. The resizable viewer samples every 100 ms, skips unchanged
 frames and uses integer zoom from 1× to 4×. Input is best effort. The UART
-can be slow for large raw frames. This is a cooperative framebuffer interface,
-without Wayland, X11 or clipboard support.
+can be slow for large raw frames. Raw helpers and the Wayland compositor
+are alternative producers. Do not drive the same display from both.
+
+### Single-window Wayland guest
+
+On an x86-64 glibc development host, install a C compiler, libwayland-dev,
+wayland-protocols, wayland-scanner, zlib development headers, libxkbcommon,
+fontconfig and a sans font. Build from the trusted checkout. `XDG_SHELL_XML`
+may override the installed stable xdg-shell XML path.
+
+```sh
+python3 scripts/build-wayland-guest.py
+OZMA_DISPLAY_TRANSPORT=virtio python3 scripts/appimage_catalog.py "$CATALOG" run \
+  "$ID" "$INSTALL_REVISION" "$KERNEL" "$BUSYBOX" --approve-dev-guest \
+  --display-dir "$DISPLAY_DIR" --wayland
+```
+
+This stages the locally built compositor, its libraries, the Wayland client
+library, a US keymap and one font in the disposable initramfs. The builder
+only runs `ldd` on trusted system libraries and the local compositor. Review
+licensing before redistributing a runtime. The guest compositor and application
+run as the same unprivileged guest account. The client's normal Wayland socket
+stays inside the VM. A single xdg-shell toplevel may present XRGB8888 or
+premultiplied ARGB8888 shared memory up to 640×400 on a black canvas.
+Basic US key codes and pointer input are supported. This prototype lacks full
+modifier handling, multiple surfaces, popups, clipboard, GPU buffers, X11 and
+toolkit dependency resolution. The eight-second watchdog still applies.
+For the two QEMU regressions set `OZMA_WAYLAND_CLIENT` to a trusted
+`weston-simple-shm` binary after building the runtime and input fixture.
 
 `python3 scripts/appimage_manager.py "$CATALOG"` opens a separate local
 console to inspect jobs, health and memory, queue or disable snapshot-mode
@@ -1055,6 +1087,12 @@ the selected revision's resource, isolation, restart and heartbeat settings.
 Apply one policy at a time; reopen to obtain current epochs. The console uses
 the same catalog CLI, local account and environment. It confers no additional
 privileges. The digest checks bytes, not publisher identity.
+
+For optional catalog labels place a JSON object in `FILE.AppImage.json`
+beside the image and approve it separately. Fields are `name`, `version`,
+`publisher` and an optional `icon` (base64 PNG data URI, up to 128×128).
+The manager marks these values unverified. They are plaintext display data
+scoped to the installation and generation and purged with installation data.
 
 ### Slot recovery
 
@@ -1141,9 +1179,10 @@ in a VM. Run `python3 -m unittest scripts/test_qemu_appimage_dev.py`.
 ## Host-approved offline Flatpak inventory
 
 For a local Flatpak archive repository, provide a trusted host approval file
-with exactly three string fields: `ref` (full application ref), `commit`
+with three required string fields: `ref` (full application ref), `commit`
 (pinned OSTree SHA-256) and `keyring_sha256` (digest of the enrolled public
-key file). Protect the approval independently from the repository. The host
+key file). Optional `runtime_commit` pins the signed direct runtime declared
+by the application. Protect the approval independently from the repository. The host
 is responsible for its currency and revocation. Never accept approval from
 the removable media supplying the application.
 
@@ -1154,8 +1193,21 @@ PYTHONPATH=../ozma-sdk/python python3 scripts/import-flatpak.py REPO NEW.pack ap
 Use the SDK's offline worker restrictions and `ostree` dependency. The report
 binds the checked repository ref and commit to the resulting pack generation
 for operator review. It grants no launch rights. A later generic inventory
-review cannot reconstruct source verification from the pack alone. The runtime
-and extension closure is still unresolved.
+review cannot reconstruct source verification from the pack alone. With the
+additional pin the pack includes `compat:flatpak-runtime`, a nested OzmaPack.
+Extensions, recursive dependencies and execution remain unresolved.
+
+## Offline Snap signature verification
+
+```sh
+PYTHONPATH=../ozma-sdk/python python3 -m ozma_sdk.ozmapack_snap \
+  sample.snap sample.snap.sig enrolled.gpg NEW.pack --fingerprint "$PIN"
+```
+
+Supply a detached OpenPGP signature and independently pinned signing key.
+The SDK checks the exact bytes using `gpgv` and inspects `meta/snap.yaml`
+using `unsquashfs`. This is inert operator-approved import only. It does
+not verify Snap Store assertions or authorize installation or execution.
 
 ## Provider design and research
 

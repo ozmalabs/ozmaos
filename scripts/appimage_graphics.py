@@ -39,7 +39,7 @@ else
     size=$(($3 * $4 * 3))
 fi
 test "$($bb wc -c < "$file")" -eq "$size"
-exec 3<>/dev/ttyS4
+exec 3<>/dev/ozdisplay
 if test "${OZMA_FRAME_GZIP:-0}" = 1; then
     tmp=$($bb mktemp /tmp/frame.XXXXXX)
     trap '$bb rm -f "$tmp"' EXIT
@@ -54,7 +54,7 @@ test "$ack" = ok
 '''
 INPUT = r'''#!/bin/sh
 set -eu
-exec 3<>/dev/ttyS4
+exec 3<>/dev/ozdisplay
 printf 'input\n' >&3
 IFS= read -r -t 3 response <&3
 printf '%s\n' "$response"

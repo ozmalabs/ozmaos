@@ -15,6 +15,7 @@ class Manager(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         root, key = fixture.root, fixture.key
+        (fixture.work / 'two.AppImage.json').write_text('{"name":"Viewer","version":"1.0","publisher":"Test"}')
         window = manager.tk.Tk()
         errors = []
 
@@ -52,6 +53,9 @@ class Manager(unittest.TestCase):
         self.assertFalse(errors, errors)
         with catalog.api['catalog'](root) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM installs').fetchone()[0], 2)
+            row = db.execute('SELECT details FROM display_metadata JOIN installs USING(id,generation) WHERE digest=?',
+                             (fixture.second['digest'],)).fetchone()
+            self.assertIn('Viewer', row[0])
             self.assertFalse(db.execute('SELECT 1 FROM running').fetchone())
         for policy, field, expected in [('resources', 'memory_mib', 768), ('isolation', 'priority', 'interactive'),
                                         ('restart_policy', 'attempts', 2), ('health_policy', 'timeout', 5)]:

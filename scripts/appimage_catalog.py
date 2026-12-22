@@ -253,6 +253,8 @@ def catalog(root, *, admission=False):
                       seq INTEGER PRIMARY KEY, id TEXT NOT NULL, revision INTEGER NOT NULL,
                       recovered INTEGER NOT NULL, stats TEXT NOT NULL, controls TEXT NOT NULL)''')
         db.execute('CREATE INDEX IF NOT EXISTS guest_history_id ON guest_history(id,seq)')
+        db.execute('''CREATE TABLE IF NOT EXISTS display_metadata(id TEXT, generation TEXT, details TEXT,
+                      PRIMARY KEY(id,generation))''')
         db.execute('''CREATE TABLE IF NOT EXISTS health_profiles(id TEXT PRIMARY KEY, epoch INTEGER,
                       interval INTEGER, timeout INTEGER, restart INTEGER)''')
         db.execute('''CREATE TABLE IF NOT EXISTS lifecycle_events(seq INTEGER PRIMARY KEY, id TEXT,
@@ -401,6 +403,7 @@ def require_idle(db, key):
 
 
 def queue_removal(db, root, key):
+    db.execute('DELETE FROM display_metadata WHERE id=?', (key,))
     db.execute('DELETE FROM share_events WHERE owner=? OR recipient=?', (key, key))
     # Capture only paths owned by this installation before dropping the keys
     # and policy rows that identify them. Never sweep by filename prefix.
@@ -491,9 +494,15 @@ def reinstall(root, key, revision, source, generation, digest):
                   digest=digest, reattach=True)
 
 
-def select(root, *, source=None, generation=None, digest=None, key=None, revision=None, reattach=False):
+def select(root, *, source=None, generation=None, digest=None, key=None, revision=None, reattach=False, metadata=None):
     """Install, update or explicitly reapprove the retained previous generation."""
     with catalog(root) as db, tempfile.TemporaryDirectory(dir=root) as tmp:
+        if metadata is not None:
+            if key or reattach:
+                raise ValueError('metadata requires fresh install')
+            validator = runpy.run_path(str(Path(__file__).with_name('appimage_metadata.py')))
+            with Path(metadata).open('rb') as stream:
+                details = validator['validate'](stream.read(validator['MAX_SIDECAR']+1))
         if reattach:
             saved = retained_install(db, key, revision)
             require_idle(db, key)
@@ -550,6 +559,8 @@ def select(root, *, source=None, generation=None, digest=None, key=None, revisio
                        (generation, digest, key))
         else:
             key = secrets.token_hex(16)
+            if metadata is not None:
+                db.execute('INSERT INTO display_metadata VALUES(?,?,?)', (key, generation, json.dumps(details)))
             db.execute('INSERT INTO installs VALUES (?,1,?,?,NULL,NULL)', (key, generation, digest))
         return dict(db.execute('SELECT * FROM installs WHERE id=?', (key,)).fetchone())
 
@@ -1994,7 +2005,7 @@ def serve(root, kernel, busybox, cgroup_root):
                     done.wait(0.5)
 
 
-def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=False, display_dir=None, managed_identity=None):
+def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=False, display_dir=None, managed_identity=None, wayland=False):
     if cgroup_root is None:
         raise ValueError('supervision requires --cgroup-root')
     with catalog(root) as db:
@@ -2007,6 +2018,7 @@ def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=F
             time.sleep(policy['backoff_seconds'] * 2**(index - 1))
         execution_id = secrets.token_hex(16)
         code = launch(root, key, revision, kernel, busybox, cgroup_root=cgroup_root, live_mount=live_mount,
+                      **({'wayland': True} if wayland else {}),
                       **({'managed_identity': managed_identity} if managed_identity else {}),
                       **({'display_dir': display_dir} if display_dir is not None else {}),
                       supervision=(policy, execution_id))
@@ -2036,7 +2048,7 @@ def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=F
             policy = current
 
 
-def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None):
+def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False):
     module = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))
     runner = module['run']
     execution_id = supervision[1] if supervision else secrets.token_hex(16)
@@ -2175,6 +2187,7 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
     try:
         runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
                kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
+               **({'wayland': True} if wayland else {}),
                checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
                **({'display_dir': display_dir} if display_dir is not None else {}),
                **({'heartbeat_notify': lambda: notify_heartbeat(root, key, token)} if health['interval'] else {}),
@@ -2330,11 +2343,14 @@ if __name__ == '__main__':
             cmd.add_argument('target', type=int)
         if action in ('install', 'update'):
             cmd.add_argument('source', type=Path)
+        if action == 'install':
+            cmd.add_argument('--metadata', type=Path)
         if action in ('install', 'update', 'rollback'):
             cmd.add_argument('generation')
             cmd.add_argument('digest')
         if action in ('run', 'supervise'):
             cmd.add_argument('--display-dir', type=Path)
+            cmd.add_argument('--wayland', action='store_true')
             cmd.add_argument('--live-mount', action='store_true')
             cmd.add_argument('--cgroup-root', type=Path, required=action == 'supervise')
             cmd.add_argument('kernel')
@@ -2387,8 +2403,9 @@ if __name__ == '__main__':
         print(json.dumps(encrypt_catalog(args['root'], rotate=action == 'rotate-key')))
     elif action == 'list':
         with catalog(args['root']) as db:
-            print(json.dumps([dict(row) for row in db.execute('''SELECT installs.*, running.slot IS NOT NULL AS held
-                FROM installs LEFT JOIN running USING(id) ORDER BY installs.id''')]))
+            print(json.dumps([dict(row) for row in db.execute('''SELECT installs.*, running.slot IS NOT NULL AS held,
+                display_metadata.details FROM installs LEFT JOIN running USING(id)
+                LEFT JOIN display_metadata USING(id,generation) ORDER BY installs.id''')]))
     elif action == 'history':
         print(json.dumps(history(**args)))
     elif action == 'restore':

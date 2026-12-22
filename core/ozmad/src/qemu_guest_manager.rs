@@ -222,8 +222,17 @@ impl QemuGuestManager {
                 // Reserve the four ISA UARTs so the PCI display port is always ttyS4.
                 command
                     .arg("-chardev")
-                    .arg(format!("socket,id=ozdisplay,path={}", display.display()))
-                    .args(["-device", "pci-serial,chardev=ozdisplay"]);
+                    .arg(format!("socket,id=ozdisplay,path={}", display.display()));
+                if paths.state_root.join("display.virtio").try_exists()? {
+                    command.args([
+                        "-device",
+                        "virtio-serial-pci,id=ozbus",
+                        "-device",
+                        "virtserialport,bus=ozbus.0,nr=1,chardev=ozdisplay,name=org.ozma.display",
+                    ]);
+                } else {
+                    command.args(["-device", "pci-serial,chardev=ozdisplay"]);
+                }
             } else {
                 while ports.last().is_some_and(|port| port == "null") {
                     ports.pop();

@@ -1,12 +1,21 @@
 """Local operator console for a trusted AppImage development catalog."""
 import argparse
 import json
+import runpy
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
+
+metadata = runpy.run_path(str(Path(__file__).with_name('appimage_metadata.py')))
+
+def read_metadata(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('metadata must be a regular file')
+    with path.open('rb') as stream:
+        return metadata['validate'](stream.read(metadata['MAX_SIDECAR'] + 1))
 
 
 def main():
@@ -27,6 +36,7 @@ def main():
     status = tk.StringVar()
     ttk.Label(window, textvariable=status).pack(anchor='w')
     active = {}
+    icons = {}
 
     def command(*parts):
         reply = subprocess.run(cli + list(map(str, parts)), capture_output=True, text=True, timeout=10)
@@ -45,8 +55,28 @@ def main():
                 ram = (run.get('stats') or {}).get('memory_current_bytes')
                 values = (item['revision'], services.get(key, 'off'), run.get('phase', 'idle'),
                           run.get('health', '—'), '—' if ram is None else round(ram / 1024**2))
+                details = json.loads(item['details']) if item.get('details') else {}
+                label = '[Unverified] ' + details.get('name', '') if details else key
+                if details.get('version'):
+                    label += ' · ' + details['version']
+                if details.get('publisher'):
+                    label += ' · ' + details['publisher']
+                if details:
+                    label += ' · ' + key
                 if not table.exists(key):
-                    table.insert('', 'end', iid=key, text=key)
+                    table.insert('', 'end', iid=key, text=label)
+                else:
+                    table.item(key, text=label)
+                table.item(key, image='')
+                icons.pop(key, None)
+                if details.get('icon'):
+                    try:
+                        encoded = details['icon'].split(',', 1)[1]
+                        icon = tk.PhotoImage(data=encoded, format='png')
+                        icons[key] = icon.subsample(max(1, (max(icon.width(), icon.height()) + 17) // 18))
+                        table.item(key, image=icons[key])
+                    except (tk.TclError, IndexError):
+                        pass
                 table.item(key, values=values)
             for key in set(table.get_children()) - {r['id'] for r in installs}:
                 table.delete(key)
@@ -115,7 +145,17 @@ def main():
                     stderr=subprocess.PIPE, timeout=60))
                 if messagebox.askyesno('Review AppImage', f"{source}\nSHA-256: {digest.strip()}\n"
                                         f"Generation: {info['generation']}\nInstall without launching or granting access?"):
-                    result = command('install', package, info['generation'], digest.strip())
+                    sidecar = Path(source + '.json')
+                    details = None
+                    if sidecar.is_file() and messagebox.askyesno('Unverified metadata', f'Use labels and icon from {sidecar}?'):
+                        details = read_metadata(sidecar)
+                        details.pop('verification')
+                    options = []
+                    if details is not None:
+                        target = Path(tmp) / 'metadata.json'
+                        target.write_text(json.dumps(details, ensure_ascii=False), encoding='utf-8')
+                        options = ['--metadata', target]
+                    result = command('install', package, info['generation'], digest.strip(), *options)
                     messagebox.showinfo('Installed', result['id'])
         except subprocess.CalledProcessError as error:
             detail = error.stderr.decode(errors='replace').strip() or 'Package import failed'
