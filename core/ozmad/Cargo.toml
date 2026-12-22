@@ -87,6 +87,10 @@ name = "o1-p2-dev-endpoint"
 path = "src/bin/o1-p2-dev-endpoint.rs"
 required-features = ["qemu-smoke"]
 
+[[example]]
+name = "native-attachment"
+path = "examples/native-attachment.rs"
+
 [dependencies]
 ozmaos-session-contracts = { path = "../../contracts/session" }
 ozmaos-broker-contracts = { path = "../../contracts/broker" }

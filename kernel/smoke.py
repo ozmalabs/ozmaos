@@ -3,7 +3,6 @@
 
 import argparse
 import os
-import secrets
 import shutil
 import socket
 import subprocess
@@ -12,6 +11,7 @@ import threading
 import time
 from pathlib import Path
 
+from identities import enroll, identity, provision
 from ozma_sdk.ozmapack import Package
 from ozma_sdk.ozmapack_kernel import capture, stage
 from prepare import COMMIT, TAG, prepare
@@ -25,11 +25,16 @@ $b mount -t sysfs sys /sys
 $b mount -t devtmpfs dev /dev
 echo 1 >/proc/sys/net/ipv6/conf/all/disable_ipv6
 $b ip link set eth0 up
-if $b insmod /bad.ko secret=$($b cat /secret); then exit 1; fi
+if $b insmod /bad.ko; then exit 1; fi
 echo 'tampered module refused'
 $b insmod /quic.ko
-$b insmod /ozma.ko secret=$($b cat /secret)
-$b rm /secret
+/loader mapping > /mapping
+exec 3<>/dev/vport0p1
+echo 'bootstrap ready'
+/tls --role SIDE --cert /local.der --key /key.der --peer-cert /peer.der --codec /mapping --revocations /revoked --secret-out /attachment <&3 >&3
+$b rm /key.der
+/loader
+echo 'TLS attachment admitted'
 /guest ROLE
 $b sleep 1
 $b rmmod ozma
@@ -38,9 +43,13 @@ $b poweroff -f
 """
 
 
-def run(out, sdk, busybox, work):
+def capture_kernel(out, sdk, package):
     if os.geteuid() == 0:
         raise PermissionError("use an unprivileged account")
+    if (
+        os.getenv("OZMA_QUIC_INTEROP") or os.getenv("OZMA_STATUS_PROBE")
+    ) and not os.getenv("OZMA_QUIC_BUILD"):
+        raise ValueError("external QUIC checks require OZMA_QUIC_BUILD")
     prepare((out / "source").resolve(strict=True), check_only=True)
     if TAG not in (out / "include/config/kernel.release").read_text():
         raise ValueError("unexpected kernel release")
@@ -50,10 +59,37 @@ def run(out, sdk, busybox, work):
         "config": out / ".config",
         "ozma.ko": out / "ozma.ko",
         "uapi": sdk / "include/ozma/native_socket.h",
+        "reliable_uapi": sdk / "include/ozma/native_reliable.h",
+        "reliable_source": sdk / "native/reliable.c",
+        "carrier_uapi": sdk / "include/ozma/native_carrier.h",
+        "mapping_loader": out / "mapping_loader",
+        "attachment": out / "attachment",
+        "probe_module": out / "quic.ko",
     }
-    work.mkdir(mode=0o700)
-    package = work / "kernel.pack"
-    staged = work / "staged"
+    if os.getenv("OZMA_QUIC_BUILD"):
+        artifacts = Path(os.environ["OZMA_QUIC_BUILD"]) / "artifacts"
+        # Only sign an explicitly supplied, locally reviewed candidate.
+        signed = out / "candidate-quic.ko"
+        shutil.copyfile(artifacts / "quic.unsigned.ko", signed)
+        if signed.read_bytes().endswith(b"~Module signature appended~\n"):
+            raise ValueError("expected an unsigned external build artifact")
+        subprocess.run(
+            [
+                out / "scripts/sign-file",
+                "sha256",
+                out / "certs/signing_key.pem",
+                out / "certs/signing_key.x509",
+                signed,
+            ],
+            check=True,
+        )
+        paths.update(
+            {
+                "quic.ko": signed,
+                "quic_uapi": artifacts / "quic-uapi.h",
+                "tls_helper": artifacts / "libquic.so.1.0.0",
+            }
+        )
     with Package.create(package) as pack:
         head = capture(
             pack,
@@ -63,17 +99,41 @@ def run(out, sdk, busybox, work):
             signer_cert=out / "certs/signing_key.x509",
         )["head"]
     print("development kernel head:", head, flush=True)
+    return head
+
+
+def run(out, sdk, busybox, work):
+    work.mkdir(mode=0o700)
+    package = work / "kernel.pack"
+    staged = work / "staged"
+    head = capture_kernel(out, sdk, package)
     with Package.open(package) as pack:
         stage(pack, staged, tag=TAG, commit=COMMIT, head=head)
+    boot(out, staged, busybox, work)
+
+
+def boot(out, staged, busybox, work):
+    if os.geteuid() == 0:
+        raise PermissionError("use an unprivileged account")
+    if (staged / "quic.ko").exists():
+        from quic.pinned import run as qualify
+
+        qualify(Path(os.environ["OZMA_QUIC_BUILD"]), staged, busybox, work / "quic")
     with tempfile.TemporaryDirectory(dir=work) as temp:
         root = Path(temp)
         for directory in ("bin", "sys", "proc", "dev", "ozma"):
             (root / directory).mkdir()
         shutil.copy(busybox, root / "bin/busybox")
         shutil.copy(staged / "uapi", root / "ozma/native_socket.h")
+        shutil.copy(staged / "reliable_uapi", root / "ozma/native_reliable.h")
+        shutil.copy(staged / "reliable_source", root / "reliable.c")
+        shutil.copy(staged / "carrier_uapi", root / "ozma/native_carrier.h")
+        for origin, target in [("attachment", "tls"), ("mapping_loader", "loader")]:
+            shutil.copy(staged / origin, root / target)
+            (root / target).chmod(0o700)
         shutil.copy(staged / "ozma.ko", root / "ozma.ko")
         # Negative capability probe only: no TLS helper for this upstream stub.
-        shutil.copy(out / "quic.ko", root / "quic.ko")
+        shutil.copy(staged / "probe_module", root / "quic.ko")
         bad = bytearray((root / "ozma.ko").read_bytes())
         bad[len(bad) // 2] ^= 1
         (root / "bad.ko").write_bytes(bad)
@@ -86,13 +146,33 @@ def run(out, sdk, busybox, work):
                 "-I",
                 root,
                 HERE / "guest.c",
+                root / "reliable.c",
                 "-o",
                 root / "guest",
             ],
             check=True,
         )
-        (root / "secret").write_text(secrets.token_hex(32))
+        identities = {role: identity(role) for role in (1, 2)}
+        # Derive admission from the locally reviewed mapping. Never execute the
+        # package's loader on the host. A different guest mapping fails enrollment.
+        with tempfile.TemporaryDirectory(dir=work) as build:
+            local_loader = Path(build) / "local-loader"
+            subprocess.run(["cc", HERE / "load.c", "-o", local_loader], check=True)
+            enrollment = enroll(
+                identities, subprocess.check_output([local_loader, "mapping"])
+            )
+        channels = []
         processes = []
+        serials = []
+        if os.getenv("OZMA_SERIAL_RELAY"):
+            serials = [
+                subprocess.Popen(
+                    [os.environ["OZMA_SERIAL_RELAY"]],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                )
+                for _ in range(2)
+            ]
         hosts = []
         threads = []
         counts = [0, 0]
@@ -106,30 +186,57 @@ def run(out, sdk, busybox, work):
                     frame = src.read(size)
                     if frame[12:14] != b"\x88\xb5":
                         continue
+                    if serials:
+                        relay_process = serials[index]
+                        payload = frame[14:]
+                        record = len(payload).to_bytes(2, "big") + payload
+                        relay_process.stdin.write(record)
+                        relay_process.stdin.flush()
+                        received = relay_process.stdout.read(len(record))
+                        if received != record:
+                            return
+                        frame = frame[:14] + received[2:]
                     if (
-                        len(frame) != 114
+                        not 114 <= len(frame) <= 1134
                         or frame[14:18] != b"OZD1"
                         or frame[94:98] in (b"ping", b"pong")
                     ):
                         return
                     try:
-                        # First inject a corrupted tag, then a valid frame and a replay.
-                        corrupt = frame[:-1] + bytes([frame[-1] ^ 1])
-                        hosts[1 - index].sendall(
-                            prefix + corrupt + (prefix + frame) * 2
-                        )
+                        if counts[index] == 0:
+                            # First inject a wrong mapping, corrupted tag and replay.
+                            corrupt = frame[:-1] + bytes([frame[-1] ^ 1])
+                            mismatch = frame[:14] + b"BAD!" + frame[18:]
+                            hosts[1 - index].sendall(
+                                prefix
+                                + mismatch
+                                + prefix
+                                + corrupt
+                                + (prefix + frame) * 2
+                            )
+                        elif counts[index] > 1:
+                            # Drop the first record and first ACK, forcing independent retries.
+                            hosts[1 - index].sendall(prefix + frame)
                     except BrokenPipeError:
                         return
                     counts[index] += 1
 
         try:
             for role in (1, 2):
-                (root / "init").write_text(INIT.replace("ROLE", str(role)))
+                provision(root, identities, role, enrollment)
+                (root / "init").write_text(
+                    INIT.replace("ROLE", str(role)).replace(
+                        "SIDE", "initiator" if role == 1 else "responder"
+                    )
+                )
                 (root / "init").chmod(0o755)
                 names = sorted(str(p.relative_to(root)) for p in root.rglob("*"))
                 host, link = socket.socketpair()
                 hosts.append(host)
+                channel, port = socket.socketpair()
+                channels.append(channel)
                 with (
+                    port,
                     link,
                     tempfile.TemporaryFile(dir=work) as archive,
                     (work / f"{role}.log").open("wb") as log,
@@ -161,6 +268,12 @@ def run(out, sdk, busybox, work):
                                 "none",
                                 "-serial",
                                 "stdio",
+                                "-chardev",
+                                f"socket,id=boot,fd={port.fileno()}",
+                                "-device",
+                                "virtio-serial-pci",
+                                "-device",
+                                "virtserialport,chardev=boot,name=org.ozma.attachment,nr=1",
                                 "-kernel",
                                 staged / "bzImage",
                                 "-initrd",
@@ -172,12 +285,34 @@ def run(out, sdk, busybox, work):
                                 "-device",
                                 f"virtio-net-pci,netdev=private,mac=02:00:00:00:00:0{role}",
                             ],
-                            pass_fds=(link.fileno(), archive.fileno()),
+                            pass_fds=(link.fileno(), archive.fileno(), port.fileno()),
                             stdout=log,
                             stderr=subprocess.STDOUT,
                         )
                     )
             deadline = time.monotonic() + 25
+
+            def bridge(index):
+                try:
+                    while data := channels[index].recv(4096):
+                        channels[1 - index].sendall(data)
+                except OSError:
+                    return
+
+            for role in (1, 2):
+                while b"bootstrap ready" not in (work / f"{role}.log").read_bytes():
+                    if (
+                        processes[role - 1].poll() is not None
+                        or time.monotonic() > deadline
+                    ):
+                        raise RuntimeError(
+                            f"guest {role} did not open bootstrap channel"
+                        )
+                    time.sleep(0.05)
+            for index in range(2):
+                thread = threading.Thread(target=bridge, args=(index,))
+                thread.start()
+                threads.append(thread)
             for role in (1, 2):
                 while b"native socket ready" not in (work / f"{role}.log").read_bytes():
                     if (
@@ -200,7 +335,10 @@ def run(out, sdk, busybox, work):
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait()
-            for host in hosts:
+            for proc in serials:
+                proc.kill()
+                proc.wait()
+            for host in hosts + channels:
                 host.close()
             for thread in threads:
                 thread.join(2)
@@ -210,19 +348,22 @@ def run(out, sdk, busybox, work):
                 "Key was rejected by service",
                 "tampered module refused",
                 "QUIC BLOCKED:",
+                "TLS attachment admitted",
+                "record delivery verified",
                 f"AF_OZMA peer {role} verified",
                 "native cleanup passed",
             ):
                 if (
                     marker not in text
-                    or "ozma fixture: rejected auth=1 sequence=1" not in text
-                    or counts[role - 1] != 1
+                    or "ozma fixture: rejected auth=1 sequence=1 mapping=1" not in text
+                    or counts[0] < 4
+                    or counts[1] < 3
                     or any(e in text for e in ("BUG:", "WARNING:", "Kernel panic"))
                 ):
                     raise RuntimeError(
                         f"peer {role}: check {marker} and serial log: {text[-1000:]}"
                     )
-        print("native Ethernet passed:", counts, "QUIC blocked: EOPNOTSUPP")
+        print("native Ethernet passed:", counts, "in-tree QUIC bind: EOPNOTSUPP")
 
 
 if __name__ == "__main__":

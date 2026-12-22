@@ -12,7 +12,8 @@ Use a dedicated work directory on a local filesystem. Requirements include
 Git, GCC with static libc, make, bc, bison, flex, libelf and OpenSSL development
 files, Python 3.12 with cryptography, the SDK checkout with `ozmapack_kernel`,
 QEMU x86-64, cpio and static BusyBox with ip, insmod, rmmod and poweroff.
-The tested Rust environment was rustc 1.100.1 with rust-src, bindgen-cli
+Install the Rust target `x86_64-unknown-linux-musl` for the ozmad attachment
+example. The tested Rust environment was rustc 1.100.1 with rust-src, bindgen-cli
 0.72.1 and libclang 18. Run as an unprivileged user from the OzmaOS root:
 
 ```sh
@@ -24,6 +25,13 @@ kernel/build.sh "$work/linux" "$work/out"
 rustc --edition 2021 --test kernel/ozma/transport.rs -o "$work/transport-test"
 "$work/transport-test"
 kernel/smoke.py "$work/out" "$SDK" "$BUSYBOX" "$work/run"
+export OZMA_ATTACHMENT="$work/out/attachment"
+PYTHONPATH="$SDK/python:$PWD/kernel" python3 -m unittest test_attachment test_slots
+cc -Wall -Werror -I"$SDK/include" kernel/serial.c -lutil -o "$work/serial"
+export OZMA_SERIAL_RELAY="$work/serial"
+kernel/build.sh "$work/linux" "$work/second"
+# Optionally set OZMA_QUIC_BUILD as described in quic/README.md before trials.
+python3 kernel/trials.py "$work/out" "$work/second" "$SDK" "$BUSYBOX" "$work/trials"
 ```
 
 `prepare.py` checks the tag and commit, exact patch inputs and tracked edits.
@@ -39,8 +47,20 @@ the returned generation head on reopen, stages into a fresh directory and
 boots the staged kernel twice. The local head is a round-trip check; a
 distributor must authenticate the expected head independently. The SDK
 checks module signature trailers; the guest loader verifies signatures.
-The QUIC negative probe uses a separate signed build artifact. No QUIC
-bundle is published without a matching helper and UAPI.
+Each native bundle includes the enrollment helper, local mapping loader,
+SDK headers, reliable record source and an in-tree module for a negative
+capability probe. The [external candidate](quic/README.md) adds the signed
+transport, matching TLS library and UAPI. The test harness compiles trusted
+fixture sources and resolves local libraries on the build host; use only
+reviewed inputs. Keep all output directories private.
+
+`trials.py` requires two different kernel images, even when built from the
+same pin. It signs the slot name, commit, tag and independent pack head with a
+disposable Ed25519 key, tests B, explicitly rolls back to A, then corrupts B's
+manifest to exercise fallback and corrupts A's to require dual rejection.
+`slots.py` consumes manifests next to the packs, an independent public key
+and heads. Always use a fresh work directory. These are direct kernel boots
+with an ephemeral test authority. No firmware selector or floor changes occur.
 
 ## What is tested
 
@@ -51,28 +71,40 @@ socket option before use. Socket creation and binding require CAP_NET_ADMIN
 in the initial namespace. Each guest binds a fixture node ID and service,
 checks duplicate and foreign binds, rejects an unknown route, and exchanges
 one ping/pong over virtio-net. A private socketpair relay forwards only the
-experimental EtherType and injects a corrupt tag and replay in each direction.
-The runner checks both rejection counters, receive timeout, clean unload,
-rejection of a modified module and serial logs. No TAP or host IP route is used.
+experimental EtherType and injects a wrong mapping, corrupt tag and replay
+in each direction. A local eBPF socket filter checks the mapping prefix on
+both paths. The kernel checks authentication and sequence separately. The
+SDK then sends an acknowledged record. The relay drops its first transmission
+and its first ACK. The receiver delivers once and acknowledges a duplicate.
+`OZMA_SERIAL_RELAY` additionally round-trips sealed bytes through a raw PTY
+before forwarding. No TAP or host IP route is used.
 
-One pair uses a fresh random fixture secret in disposable initramfs images.
+The harness issues signed offline development enrollment credentials for
+both ephemeral certificate IDs, scoped to a service and the digest of the
+locally built BPF instructions. The ozmad `native-attachment` example verifies
+the credential and signed offer, checks expiry and a local revocation list,
+then runs mutually pinned TLS 1.3 over a separate virtio-serial stream.
+Both peers check ALPN and confirm the ordered IDs, services and mapping
+digest before exporting a key. Wrong credentials, authority, mapping and
+revocation are exercised separately. The private one-use parameter file is
+removed before `finit_module`; the key is absent from command-line arguments.
 The kernel ChaCha20-Poly1305 API authenticates an 80-byte test header and
 protects the payload. Each sender uses a distinct nonce range. Never reload
 with the same secret. Sequence checks drop reordered datagrams. This fixed
-test mapping, module argument provisioning, hard-coded two-peer routing and
-1024-byte payload limit apply only to trusted fixtures. They establish no
-enrolled identity, service authorization or codec interoperability.
+test mapping, two-peer routing and 1024-byte payload limit apply only to
+trusted fixtures. The TLS helper exits after provisioning; it cannot
+revoke an active link, supervise channel closure or rotate keys.
 
 ## Remaining gates
 
-1. Bind socket admission to ozmad identity, policy, revocation and TLS exporter
-   keys. Replace the fixture mapping with the negotiated SDK BPF codec ABI,
-   verify per-attachment programs and test ordering, loss and retransmission.
-2. Select a transport-complete QUIC source and matching TLS helper. At this
+1. Integrate live enrollment, durable revocation, channel lifetime and key
+   renewal with the running daemon. Implement the negotiated SDK BPF codec
+   ABI (`struct_ops` and kfuncs). The local socket filter is a format check.
+2. Qualify the external source and its TLS helper for mesh policy. At this
    pin `net/quic/socket.c` returns `-EOPNOTSUPP` for bind, connect, sendmsg
    and recvmsg. Both IPv4 socket types reproduced the bind failure. The
    smoke test checks that limitation explicitly. It cannot qualify QUIC.
-3. Validate both endpoint roles, peer rejection, ALPN, streams, datagrams
-   and dashboard status on a signed Core generation and after A/B rollback.
+3. Extend independent peer, revocation and `StatusRead` fixture coverage to
+   an enrolled live dashboard subscription on the production Core selector.
    Add physical carrier and board qualification separately. This direct
    kernel boot does not exercise Secure Boot or the platform rollback floor.

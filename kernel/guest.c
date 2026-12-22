@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <sys/time.h>
 #include <ozma/native_socket.h>
+#include <ozma/native_reliable.h>
 
 #define CHECK(x) do { if (!(x)) { perror(#x); exit(1); } } while (0)
 
@@ -26,14 +27,19 @@ int main(int argc, char **argv)
 		close(fd);
 	}
 	puts("QUIC BLOCKED: bind EOPNOTSUPP for stream and datagram");
-	memset(node, role, sizeof(node));
+	FILE *ids = fopen("/nodes", "rb");
+	CHECK(ids && fread(node, sizeof(node), 1, ids) == 1);
 	CHECK(!ozma_address(&local, node, 8000 + role));
-	memset(node, 3 - role, sizeof(node));
+	CHECK(fread(node, sizeof(node), 1, ids) == 1);
+	fclose(ids);
 	CHECK(!ozma_address(&remote, node, 8003 - role));
 	fd = ozma_socket();
 	other = ozma_socket();
 	CHECK(fd >= 0 && other >= 0);
 	CHECK(ozma_bind(fd, &remote) < 0 && errno == EADDRNOTAVAIL);
+	struct sockaddr_ozma wrong = local;
+	wrong.service = htons(9999);
+	CHECK(ozma_bind(fd, &wrong) < 0 && errno == EADDRNOTAVAIL);
 	CHECK(!ozma_bind(fd, &local));
 	CHECK(ozma_bind(other, &local) < 0 && errno == EADDRINUSE);
 	close(other);
@@ -50,11 +56,16 @@ int main(int argc, char **argv)
 		if (role == 2)
 			CHECK(ozma_send(fd, &source, "pong", 4) == 4);
 	}
-	timeout.tv_sec = 0;
-	timeout.tv_usec = 300000;
-	CHECK(!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
-	/* The relay repeats this same authenticated packet. */
-	CHECK(ozma_recv(fd, &source, payload, sizeof(payload)) < 0 && errno == EAGAIN);
+	struct ozma_reliable session;
+	CHECK(!ozma_reliable_init(&session, fd, &remote, 250, 1000));
+	if (role == 1) {
+		CHECK(!ozma_reliable_send(&session, "receipt", 7, 8000));
+	} else {
+		CHECK(ozma_reliable_receive(&session, payload, sizeof(payload), 8000) == 7);
+		CHECK(!memcmp(payload, "receipt", 7));
+		CHECK(!ozma_reliable_linger(&session, 1000));
+	}
+	puts("record delivery verified");
 	close(fd);
 	printf("AF_OZMA peer %d verified\n", role);
 	return 0;

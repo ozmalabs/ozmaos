@@ -2,6 +2,7 @@
 /* Private QEMU link only. Never reuse the fixture secret across boots. */
 #include <crypto/chacha20poly1305.h>
 #include <linux/etherdevice.h>
+#include <linux/filter.h>
 #include <linux/hex.h>
 #include <linux/if_arp.h>
 #include <linux/module.h>
@@ -12,21 +13,27 @@
 #define HEADER 80
 #define TAG CHACHA20POLY1305_AUTHTAG_SIZE
 #define TYPE cpu_to_be16(0x88b5)
-extern bool ozma_encode(u8 *out, u8 local, u64 serial, __be16 src, __be16 dst);
-extern u64 ozma_accept(const u8 *input, u8 peer, u64 last);
+extern bool ozma_encode(u8 *out, u8 local, u64 serial, __be16 src, __be16 dst, const u8 *nodes);
+extern u64 ozma_accept(const u8 *input, u8 peer, u64 last, const u8 *nodes);
 
-static char secret[65];
+static char secret[65], local_node[65], peer_node[65];
 module_param_string(secret, secret, sizeof(secret), 0);
+module_param_string(local_node, local_node, sizeof(local_node), 0);
+module_param_string(peer_node, peer_node, sizeof(peer_node), 0);
+static int codec_fd = -1;
+module_param(codec_fd, int, 0);
+static struct bpf_prog *codec;
+static u8 nodes[2][32];
 static u8 key[32], local_id, peer_mac[ETH_ALEN] = { 2, 0, 0, 0, 0, 0 };
 static atomic64_t serial = ATOMIC64_INIT(0);
 static u64 last;
-static unsigned int rejected_auth, rejected_sequence;
+static unsigned int rejected_auth, rejected_sequence, rejected_mapping;
 static struct sk_buff_head pending;
 static struct packet_type handler;
 
 int ozma_local(const struct sockaddr_ozma *addr)
 {
-	return addr->service && !memchr_inv(addr->node, local_id, 32);
+	return addr->service == htons(8000 + local_id) && !memcmp(addr->node, nodes[local_id - 1], 32);
 }
 
 int ozma_wire_xmit(const struct sockaddr_ozma *src, const struct sockaddr_ozma *dst,
@@ -38,7 +45,7 @@ int ozma_wire_xmit(const struct sockaddr_ozma *src, const struct sockaddr_ozma *
 	s64 n;
 	int status;
 
-	if (!dst->service || memchr_inv(dst->node, 3 - local_id, 32))
+	if (dst->service != htons(8003 - local_id) || memcmp(dst->node, nodes[2 - local_id], 32))
 		return -EHOSTUNREACH;
 	if (!netif_running(dev))
 		return -ENETDOWN;
@@ -48,7 +55,7 @@ int ozma_wire_xmit(const struct sockaddr_ozma *src, const struct sockaddr_ozma *
 	skb_reserve(skb, LL_RESERVED_SPACE(dev));
 	h = skb_put(skb, HEADER + len + TAG);
 	n = atomic64_fetch_add_unless(&serial, 1, S64_MAX);
-	if (n == S64_MAX || !ozma_encode(h, local_id, n + 1, src->service, dst->service)) {
+	if (n == S64_MAX || !ozma_encode(h, local_id, n + 1, src->service, dst->service, nodes[0])) {
 		kfree_skb(skb);
 		return -EOVERFLOW;
 	}
@@ -56,6 +63,10 @@ int ozma_wire_xmit(const struct sockaddr_ozma *src, const struct sockaddr_ozma *
 	skb->dev = dev;
 	skb->protocol = TYPE;
 	skb_reset_network_header(skb);
+	if (bpf_prog_run_save_cb(codec, skb) != skb->len) {
+		kfree_skb(skb);
+		return -EPROTO;
+	}
 	if (dev_hard_header(skb, dev, ntohs(TYPE), peer_mac, NULL, skb->len) < 0) {
 		kfree_skb(skb);
 		return -EINVAL;
@@ -75,12 +86,16 @@ static void receive(struct work_struct *work)
 		const u8 *h = skb->data;
 		u64 seq;
 
+		if (bpf_prog_run_save_cb(codec, skb) != skb->len) {
+			rejected_mapping++;
+			goto drop;
+		}
 		if (!chacha20poly1305_decrypt(data, h + HEADER, skb->len - HEADER,
 					     h, HEADER, get_unaligned_be64(h + 72), key)) {
 			rejected_auth++;
 			goto drop;
 		}
-		seq = ozma_accept(h, 3 - local_id, last);
+		seq = ozma_accept(h, 3 - local_id, last, nodes[0]);
 		if (!seq) {
 			rejected_sequence++;
 			goto drop;
@@ -137,6 +152,18 @@ int ozma_wire_start(void)
 		return -ENODEV;
 	}
 	local_id = dev->dev_addr[5];
+	if (strlen(local_node) != 64 || strlen(peer_node) != 64 ||
+	    hex2bin(nodes[local_id - 1], local_node, 32) || hex2bin(nodes[2 - local_id], peer_node, 32) ||
+	    !memchr_inv(nodes[0], 0, 32) || !memchr_inv(nodes[1], 0, 32) ||
+	    !memcmp(nodes[0], nodes[1], 32) || codec_fd < 0) {
+		dev_put(dev);
+		return -EINVAL;
+	}
+	codec = bpf_prog_get_type(codec_fd, BPF_PROG_TYPE_SOCKET_FILTER);
+	if (IS_ERR(codec)) {
+		dev_put(dev);
+		return PTR_ERR(codec);
+	}
 	peer_mac[5] = 3 - local_id;
 	skb_queue_head_init(&pending);
 	handler.dev = dev;
@@ -150,7 +177,8 @@ void ozma_wire_stop(void)
 {
 	dev_remove_pack(&handler);
 	cancel_work_sync(&rx);
-	pr_info("ozma fixture: rejected auth=%u sequence=%u\n", rejected_auth, rejected_sequence);
+	pr_info("ozma fixture: rejected auth=%u sequence=%u mapping=%u\n", rejected_auth, rejected_sequence, rejected_mapping);
+	bpf_prog_put(codec);
 	skb_queue_purge(&pending);
 	dev_put(handler.dev);
 	memzero_explicit(key, sizeof(key));

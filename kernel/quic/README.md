@@ -1,0 +1,55 @@
+# External QUIC development build
+
+This directory contains the local-source build entry point for the pinned
+`lxin/quic` external QUIC module. It builds in a private copy and uses the
+selected kernel build output as a read-only Kbuild target. It never installs,
+loads, or vendors the module into the kernel checkout.
+
+Use the extracted `lxin/quic` snapshot `a8132140d1544fa3a9a0f14081153dda53a5b7d8`.
+The normalized GNU tar digest including file modes is pinned to
+`f42c8497bdd02f8c25caddd21c6bd1f5b7376748ad77935f3628e238fa092d2b`.
+Install GNU autotools, libtool, GnuTLS development headers, pkg-config,
+modinfo and the tools in the parent README. Use private directories and the
+same `work`, `SDK` and `BUSYBOX` variables as the parent build:
+
+```sh
+kernel/quic/build.sh "$QUIC_SOURCE" "$work/linux" "$work/out" "$work/external"
+export OZMA_QUIC_BUILD="$work/external"
+python3 kernel/quic/smoke.py --artifacts "$OZMA_QUIC_BUILD/artifacts" --out "$work/func" --busybox "$BUSYBOX"
+kernel/smoke.py "$work/out" "$SDK" "$BUSYBOX" "$work/with-quic"
+```
+
+`build.sh` applies the existing authenticated-client patch and adapts the
+external kernel API to this pin. Its replacement for the removed socket
+memory pressure predicate compares queued writes with the send budget;
+production requires separate pressure and congestion qualification.
+The functional test uses upstream PSK fixtures in a NIC-free guest. The
+parent runner signs the reviewed unsigned copy for each selected slot and
+packages it with its TLS library and UAPI. `pinned.py` tests TLS 1.3, exact
+ALPN `ozma/1`, hostname, trust chain and SHA-256 SPKI pin before exchanging
+stream and datagram data. A separate guest expects the wrong pin to fail.
+The in-tree module and the external module are loaded in separate guests.
+No fallback is allowed. The local QUIC server does not authenticate mesh
+membership or provide dashboard authorization.
+
+For the independent peer tests install Go 1.22 and set
+`OZMA_QUIC_INTEROP=1`. The runner uses the repository's pinned quic-go
+client and server against kernel endpoints in both roles, inside one
+NIC-free guest per case. To also exercise the existing synthetic dashboard
+session, build the Rust runtime probe and set its path before `trials.py`:
+
+```sh
+export OZMA_QUIC_INTEROP=1
+RUSTFLAGS="-Lnative=$OZMA_QUIC_BUILD/build/source/libquic/.libs" \
+  CARGO_TARGET_DIR="$work/status" cargo build --locked --release -p ozmad \
+  --features qemu-smoke,kernel-quic-helper --bin qemu-2b-runtime-status-e2e
+export OZMA_STATUS_PROBE="$work/status/release/qemu-2b-runtime-status-e2e"
+```
+
+The status tests use a root-owned development policy with `ozma-status/1`,
+the generated server pin and a bounded revocation window. The revoked case
+requires the independent server to observe no application request. This is
+a synthetic `StatusRead` and does not establish a live dashboard subscription.
+On the positive path the Rust runtime returned one online snapshot. On the
+revoked path the handshake completed, lease issuance failed, and the Go
+server observed the peer close without opening a status stream.

@@ -15,8 +15,11 @@ kmake rustavailable
 kmake tinyconfig
 "$src/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$here/qemu.config"
 kmake olddefconfig
-for item in RUST=y MODULE_SIG_FORCE=y VIRTIO_NET=y IP_QUIC=m CRYPTO_LIB_CHACHA20POLY1305=y; do
+for item in RUST=y MODULE_SIG_FORCE=y VIRTIO_NET=y VIRTIO_CONSOLE=y BPF_SYSCALL=y IP_QUIC=m CRYPTO_LIB_CHACHA20POLY1305=y; do
     grep -qx "CONFIG_$item" "$out/.config" || { echo "missing $item" >&2; exit 1; }
 done
 kmake bzImage modules
 bash "$here/module.sh" "$out"
+export CARGO_TARGET_DIR="$out/cargo"
+cargo build --locked --release --manifest-path "$here/../Cargo.toml" --target x86_64-unknown-linux-musl -p ozmad --example native-attachment
+install -m 700 "$out/cargo/x86_64-unknown-linux-musl/release/examples/native-attachment" "$out/attachment"

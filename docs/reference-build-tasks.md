@@ -180,7 +180,9 @@ service authorization or delivery.
 **Development update:** the [pinned QEMU kernel](../kernel/README.md) builds
 and runs a signed native Ethernet fixture. On `next-20261221` the signed
 upstream QUIC module registers sockets but both bind probes return
-`EOPNOTSUPP`. The transport and trust qualification gate remains blocked.
+`EOPNOTSUPP`. The [external development candidate](../kernel/quic/README.md)
+uses a separate signed module and matching TLS helper. Certificate-pinned
+loopback and raw Ethernet fixtures do not qualify the dashboard trust gate.
 
 **Original 0B inspection result:** the inspected Ozma transport adapter is explicitly a
 stub: readiness is false and bind/connect return `NotImplemented`. The current
