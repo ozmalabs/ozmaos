@@ -130,6 +130,10 @@ bb=/bin/busybox
 cd "$HOME/Documents"
 if test -s ../ozma-state; then
     test "$($bb cat ../ozma-state)" = saved
+    test "$($bb stat -c %s large)" = 120001
+    test "$($bb stat -f -c %b .)" = 256
+    test "$($bb stat -f -c %a .)" = 21
+    $bb rm large
     test -d archive/empty
     test "$($bb stat -c %a archive/empty)" = 500
     test "$($bb stat -c %a archive/deep/note)" = 400
@@ -138,7 +142,7 @@ if test -s ../ozma-state; then
     test "$($bb cat archive/deep/note)" = data
     $bb mv archive/deep/note note
     $bb rmdir archive/deep archive/empty archive
-    if $bb dd if=/dev/zero of=note bs=1 seek=65536 count=1 conv=notrunc; then exit 44; fi
+    if $bb dd if=/dev/zero of=note bs=1 seek=131072 count=1 conv=notrunc; then exit 44; fi
     test "$($bb cat note)" = data
     $bb rm note
     exec 5<file1 6>>file1
@@ -165,6 +169,7 @@ $bb chmod 400 drafts/deep/note
 $bb touch -d @1700000000 drafts/deep/note
 if $bb rmdir drafts/deep; then exit 45; fi
 $bb mv drafts archive
+$bb dd if=/dev/zero of=large bs=1 seek=120000 count=1
 printf saved > ../ozma-state
 exit 23
 ''')
@@ -178,18 +183,23 @@ exit 23
             root = work / 'catalog'
             key = catalog_api['select'](root, source=pack, generation=generation, digest=digest)['id']
             args = (root, key, 1, os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'])
+            command = ['python3', Path(__file__).with_name('appimage_catalog.py'), root]
+            subprocess.check_output(command + ['set-quota', key, '1', '0', '128'])
             with self.assertRaisesRegex(RuntimeError, 'exit=23'):
                 catalog_api['launch'](*args, live_mount=True)
+            usage = json.loads(subprocess.check_output(command + ['usage', key, '1']))
+            self.assertEqual(usage['used_bytes'], 120037)
+            self.assertEqual(usage['available_bytes'], 131072 - 120037)
             with catalog_api['catalog'](root) as db:
                 self.assertEqual(catalog_api['private_settings'](db, key)[1], b'saved')
                 head = catalog_api['document_revision'](db, key)
-                self.assertEqual(len(catalog_api['read_documents'](root, key, head)), 12)
+                self.assertEqual(len(catalog_api['read_documents'](root, key, head)), 13)
             policy = catalog_api['retain'](root, key, 1, head, 3)
             self.assertEqual(policy['pruned_through'], head - 3)
             self.assertFalse((root / ('documents-' + key)).exists())
             catalog_api['launch'](*args, live_mount=True)
             latest = catalog_api['history'](root, key, 1)['latest']
-            self.assertEqual(latest, head + 10)
+            self.assertEqual(latest, head + 11)
             final = catalog_api['read_documents'](root, key, latest)
             self.assertEqual(set(final), {f'file{i}' for i in range(2, 9)})
             self.assertEqual(final['file2'], b'fresh')

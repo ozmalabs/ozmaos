@@ -39,7 +39,7 @@ fn record_stop(
     File::open(root)?.sync_all()
 }
 
-const MAX_SNAPSHOT: usize = 133 * 1024;
+const MAX_SNAPSHOT: usize = 517 * 1024;
 
 fn valid_snapshot(snapshot: &[u8]) -> bool {
     if snapshot.len() > MAX_SNAPSHOT || (!snapshot.is_empty() && !snapshot.ends_with(b"\n")) {
@@ -84,7 +84,7 @@ fn valid_snapshot(snapshot: &[u8]) -> bool {
             })
             || !names.insert(name)
             || names.len() > 32
-            || total > 131072
+            || total > 524288
             || data.len() % 2 != 0
             || !data
                 .bytes()
@@ -464,10 +464,10 @@ mod tests {
         let files = (0..33).map(|n| format!("file{n}:00\n")).collect::<String>();
         assert!(!valid_snapshot(files.as_bytes()));
         assert!(valid_snapshot(
-            format!("a:{}\n", "ff".repeat(65536)).as_bytes()
+            format!("a:{}\n", "ff".repeat(262144)).as_bytes()
         ));
         assert!(!valid_snapshot(
-            format!("a:{}\nb:ff\n", "ff".repeat(65536)).as_bytes()
+            format!("a:{}\nb:ff\n", "ff".repeat(262144)).as_bytes()
         ));
     }
 

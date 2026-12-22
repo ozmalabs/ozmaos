@@ -169,6 +169,7 @@ class Catalog(unittest.TestCase):
         foreign = self.root / ('a' * 64 + '.pack')
         foreign.write_bytes(b'unmanaged')
         self.assertEqual(collect(self.root)['generations'], [self.first['generation']])
+        self.assertEqual(collect(self.root)['eligible_bytes'], old.stat().st_size)
         self.assertTrue(old.exists())
         link = self.work / 'alias'
         os.link(old, link)
@@ -619,6 +620,56 @@ class Catalog(unittest.TestCase):
             db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, 'a' * 32))
         with self.assertRaisesRegex(RuntimeError, 'occupied'):
             api['retain'](self.root, self.key, 1, 0, 2)
+
+    def test_document_quota_restore_and_accounting(self):
+        args = self.root, self.key, 1
+        usage = api['storage_usage']
+        self.assertEqual(usage(*args)['quota_bytes'], 65536)
+        for invalid in [15, 257]:
+            with self.assertRaisesRegex(ValueError, 'invalid quota'):
+                usage(*args, 0, invalid)
+        usage(*args, 0, 256)
+        self.assertEqual(usage(self.root, select(self.root, **self.first)['id'], 1)['quota_bytes'], 65536)
+        with self.assertRaisesRegex(ValueError, 'stale quota'):
+            usage(*args, 0, 32)
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, '1' * 32, b'big:' + b'ff' * 262144 + b'\n')
+        self.assertEqual(usage(*args)['available_bytes'], 0)
+        with self.assertRaisesRegex(ValueError, 'below current'):
+            usage(*args, 1, 16)
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, '2' * 32, b'small:00\n')
+            data = b'x' * 16384
+            db.execute('INSERT INTO backups VALUES (?,?,?,?)',
+                       (self.key, 1, hashlib.sha256(data).hexdigest(), data))
+        report = usage(*args, 1, 16)
+        self.assertEqual(report['retained_revisions'], 2)
+        self.assertGreater(report['store_blob_bytes'], 524288)
+        self.assertEqual(report['backup_storage_bytes'], 16384)
+        with self.assertRaisesRegex(ValueError, 'quota exceeded'):
+            api['restore'](*args, 2, 1)
+        with self.assertRaisesRegex(ValueError, 'quota exceeded'):
+            api['restore_backup'](*args, 2, 1)
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, 'a' * 32))
+        with self.assertRaisesRegex(RuntimeError, 'in use'):
+            usage(*args, 2, 128)
+        with self.assertRaisesRegex(ValueError, 'quota exceeded'):
+            api['save_live'](*args, 'a' * 32, b'big:' + b'00' * 16385 + b'\n')
+        with api['catalog'](self.root) as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM pending_save').fetchone())
+            self.assertIsNone(db.execute('SELECT 1 FROM pending_restore').fetchone())
+
+    def test_quota_change_during_staging(self):
+        args = self.root, self.key, 1
+        def stale(*unused, reserve, quota, **kwargs):
+            self.assertEqual(quota, 65536)
+            api['storage_usage'](*args, 0, 128)
+            api['storage_usage'](*args, 1, 64)
+            reserve()
+        with patch('runpy.run_path', return_value={'run': stale}):
+            with self.assertRaisesRegex(RuntimeError, 'quota changed'):
+                launch(*args, None, None, live_mount=True)
 
     def test_backup_policy_pins_and_pruning(self):
         args = (self.root, self.key, 1)

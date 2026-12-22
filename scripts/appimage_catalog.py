@@ -149,6 +149,8 @@ def catalog(root):
             id TEXT PRIMARY KEY, version INTEGER NOT NULL,
             value BLOB NOT NULL CHECK(length(value) <= 4096))''')
         db.execute('CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, revision INTEGER NOT NULL)')
+        db.execute('''CREATE TABLE IF NOT EXISTS quotas (id TEXT PRIMARY KEY, epoch INTEGER NOT NULL,
+                      kib INTEGER NOT NULL CHECK(kib BETWEEN 16 AND 256))''')
         db.execute('''CREATE TABLE IF NOT EXISTS document_keys (
             id TEXT PRIMARY KEY, wrapped BLOB NOT NULL, retired_base INTEGER)''')
         db.execute('CREATE TABLE IF NOT EXISTS document_builds (id TEXT PRIMARY KEY)')
@@ -260,6 +262,7 @@ def collect_packages(root, apply=False):
             SELECT 1 FROM installs AS i WHERE p.generation=i.generation OR p.generation=i.previous_generation)
             ORDER BY generation''').fetchall()
         eligible, skipped = [], []
+        eligible_bytes = 0
         for generation, device, inode, digest in candidates:
             if not re.fullmatch('[0-9a-f]{64}', generation):
                 raise ValueError('invalid managed generation')
@@ -279,12 +282,13 @@ def collect_packages(root, apply=False):
                     skipped.append(generation)
                     continue
             eligible.append(generation)
+            eligible_bytes += st.st_size
             if apply:
                 path.unlink()
                 db.execute('DELETE FROM managed_packs WHERE generation=?', (generation,))
         if apply:
             sync_directory(root)
-        return dict(applied=apply, generations=eligible, skipped=skipped)
+        return dict(applied=apply, generations=eligible, eligible_bytes=eligible_bytes, skipped=skipped)
 
 
 def document_revision(db, key):
@@ -539,6 +543,51 @@ def history(root, key, revision, after=0):
                     next_cursor=after if after < state['latest'] else None)
 
 
+def quota_policy(db, key):
+    row = db.execute('SELECT epoch,kib FROM quotas WHERE id=?', (key,)).fetchone()
+    return (row[0], row[1] * 1024) if row else (0, 65536)
+
+
+def check_capacity(db, key, used):
+    if used > quota_policy(db, key)[1]:
+        raise ValueError('document quota exceeded')
+
+
+def storage_usage(root, key, revision, epoch=None, kib=None):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        state = document_state(db, key)
+        base, keep = policy(db, key)
+        current_epoch, limit = quota_policy(db, key)
+        files = read_documents(root, key, state['current'], db)
+        used = sum(map(len, files.values()))
+        if kib is not None:
+            if epoch != current_epoch:
+                raise ValueError('stale quota epoch')
+            if db.execute('SELECT 1 FROM running WHERE id=?', (key,)).fetchone():
+                raise RuntimeError('installation in use')
+            if not 16 <= kib <= 256 or kib * 1024 < used:
+                raise ValueError('invalid quota or below current usage')
+            current_epoch += 1
+            limit = kib * 1024
+            db.execute('INSERT OR REPLACE INTO quotas VALUES (?,?,?)', (key, current_epoch, kib))
+        location = document_location(db, root, key, base)
+        encrypted = isinstance(location, tuple)
+        directory = (location[0] if encrypted else location) / ('documents-' + key) / 'blobs'
+        blob_bytes = 0
+        if directory.exists():
+            with os.scandir(directory) as blobs:
+                blob_bytes = sum(entry.stat(follow_symlinks=False).st_size for entry in blobs
+                                 if entry.is_file(follow_symlinks=False))
+        backups, stored = db.execute('SELECT count(*),coalesce(sum(length(data)),0) FROM backups WHERE id=?',
+                                     (key,)).fetchone()
+        return dict(epoch=current_epoch, quota_bytes=limit, used_bytes=used, available_bytes=limit-used,
+                    entries=len(files), entry_limit=32, settings_bytes=len(private_settings(db, key)[1]),
+                    current=state['current'], retained_revisions=state['latest']-base, keep=keep,
+                    store_blob_bytes=blob_bytes, encrypted_documents=encrypted,
+                    backup_count=backups, backup_storage_bytes=stored)
+
+
 def restore(root, key, revision, version, target):
     with catalog(root) as db:
         selected(db, key, revision)
@@ -550,7 +599,8 @@ def restore(root, key, revision, version, target):
         if not policy(db, key)[0] < target <= state['latest']:
             raise ValueError('unknown document revision')
         # Verify the exact blob and snapshot structure before changing selection.
-        read_documents(root, key, target, db)
+        files = read_documents(root, key, target, db)
+        check_capacity(db, key, sum(map(len, files.values())))
         if target != state['current']:
             db.execute('UPDATE documents SET revision=? WHERE id=?', (target, key))
             db.execute('UPDATE document_heads SET version=version+1 WHERE id=?', (key,))
@@ -697,7 +747,8 @@ def restore_backup(root, key, revision, version, target):
                                           'backup-stage-shm', 'backup-stage-journal')):
             raise ValueError('backup path or sidecar conflict')
         files['backup.db'] = data
-        if len(files) > 32 or sum(map(len, files.values())) > 65536:
+        check_capacity(db, key, sum(map(len, files.values())))
+        if len(files) > 32:
             raise ValueError('document quota exceeded')
         snapshot = ''.join(f'{k}:{files[k].hex()}' + (':' + attrs[k] if k in attrs else '')
                            + '\n' for k in sorted(files)).encode('ascii')
@@ -710,6 +761,7 @@ def restore_backup(root, key, revision, version, target):
 
 
 def publish_documents(db, root, key, request, snapshot):
+    check_capacity(db, key, snapshot_bytes(snapshot))
     state = document_state(db, key)
     prior = state['current']
     base, _ = policy(db, key)
@@ -739,6 +791,10 @@ def finish_save(db, root, key, token):
         db.execute('DELETE FROM pending_save WHERE token=?', (token,))
 
 
+def snapshot_bytes(snapshot):
+    return sum(len(line.split(b':', 2)[1]) // 2 for line in snapshot.splitlines())
+
+
 def save_live(root, key, revision, token, snapshot, settings=None):
     if settings is not None and len(settings) > 4096:
         raise ValueError('settings over budget')
@@ -750,6 +806,7 @@ def save_live(root, key, revision, token, snapshot, settings=None):
                 raise RuntimeError('guest ownership changed')
             selected(db, key, revision)
             if prepare:
+                check_capacity(db, key, snapshot_bytes(snapshot))
                 request = secrets.token_hex(16)
                 db.execute('INSERT INTO pending_save VALUES (?,?,?)',
                            (token, request, seal(db.cipher, snapshot, 'save', key, token, request)))
@@ -834,6 +891,7 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
         row = selected(db, key, revision)
         snapshot = private_settings(db, key)
         document_selection = document_state(db, key)
+        quota = quota_policy(db, key)
         backup = backup_policy(db, key)
         if backup['source'] and not live_mount:
             raise ValueError('automatic backup requires --live-mount')
@@ -852,6 +910,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
                 raise RuntimeError('installation changed')
             if backup_policy(db, key) != backup:
                 raise RuntimeError('backup policy changed during staging')
+            if quota_policy(db, key) != quota:
+                raise RuntimeError('quota changed during staging')
             if private_settings(db, key) != snapshot or document_state(db, key) != document_selection:
                 raise RuntimeError('settings changed during staging')
             if db.execute('SELECT 1 FROM running').fetchone():
@@ -866,13 +926,21 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
     runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
            kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
            checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
-           **({'live_mount': True, 'metadata': metadata, 'backup_source': backup['source']} if live_mount else {}))
+           **({'live_mount': True, 'metadata': metadata, 'backup_source': backup['source'],
+               'quota': quota[1]} if live_mount else {}))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
+    for action in ('usage', 'set-quota'):
+        cmd = commands.add_parser(action)
+        cmd.add_argument('key')
+        cmd.add_argument('revision', type=int)
+        if action == 'set-quota':
+            cmd.add_argument('epoch', type=int)
+            cmd.add_argument('kib', type=int)
     commands.add_parser('collect-packages').add_argument('--apply', action='store_true')
     rotate = commands.add_parser('rotate-documents')
     rotate.add_argument('key')
@@ -912,7 +980,9 @@ if __name__ == '__main__':
             cmd.add_argument('--approve-dev-guest', action='store_true', required=True)
     args = vars(parser.parse_args())
     action = args.pop('action')
-    if action == 'key-status':
+    if action in ('usage', 'set-quota'):
+        print(json.dumps(storage_usage(**args)))
+    elif action == 'key-status':
         with catalog(args['root']) as db:
             protected = [row[0] for row in db.execute('SELECT id FROM document_keys ORDER BY id')]
             print(json.dumps(dict(key_id=db.key_id, encrypted_documents=protected,

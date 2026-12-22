@@ -49,8 +49,10 @@ def valid_path(name):
         re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', part) for part in parts)
 
 
-def validate_tree(files):
-    if len(files) > 32 or sum(map(len, files.values())) > 65536:
+def validate_tree(files, quota=65536):
+    if not 16384 <= quota <= 262144 or quota % 1024:
+        raise ValueError('invalid document quota')
+    if len(files) > 32 or sum(map(len, files.values())) > quota:
         raise ValueError('document quota exceeded')
     for name, data in files.items():
         path = name.removesuffix('/')
@@ -60,7 +62,7 @@ def validate_tree(files):
             raise ValueError('invalid document tree')
 
 
-def apply_delta(line, sequence, documents, settings):
+def apply_delta(line, sequence, documents, settings, quota=65536):
     if not line.endswith(b'\n'):
         raise ValueError('incomplete mutation')
     fields = line[:-1].decode('ascii').split(':', 5)
@@ -88,10 +90,10 @@ def apply_delta(line, sequence, documents, settings):
             files[target] = files.pop(name)
     elif op == 'patch' and len(args) == 3 and not name.endswith('/') and (name == '@' or name in files):
         length, offset, data = args
-        if not all(re.fullmatch('[0-9]{1,5}', n) for n in (length, offset)):
+        if not all(re.fullmatch('[0-9]{1,6}', n) for n in (length, offset)):
             raise ValueError('invalid patch range')
         length, offset = int(length), int(offset)
-        if (length > (4096 if name == '@' else 65536) or offset + len(data) // 2 > length
+        if (length > (4096 if name == '@' else quota) or offset + len(data) // 2 > length
                 or len(data) % 2 or not re.fullmatch('[0-9a-f]*', data)):
             raise ValueError('invalid patch data')
         base = settings if name == '@' else files[name]
@@ -103,11 +105,11 @@ def apply_delta(line, sequence, documents, settings):
             files[name] = bytes(value)
     else:
         raise ValueError('invalid mutation')
-    validate_tree(files)
+    validate_tree(files, quota)
     return files, settings
 
 
-def apply_metadata(line, sequence, documents, settings, metadata):
+def apply_metadata(line, sequence, documents, settings, metadata, quota=65536):
     attrs = metadata.copy()
     value = None
     if line.startswith(b'!'):
@@ -126,7 +128,7 @@ def apply_metadata(line, sequence, documents, settings, metadata):
             raise ValueError('invalid attribute target')
         files = documents
     else:
-        files, settings = apply_delta(line, sequence, documents, settings)
+        files, settings = apply_delta(line, sequence, documents, settings, quota)
     if value:
         if op not in ('create', 'patch', 'attr') or name not in files:
             raise ValueError('unexpected attributes')
@@ -142,15 +144,15 @@ def apply_metadata(line, sequence, documents, settings, metadata):
     return files, settings, attrs
 
 
-def serve_saves(conn, checkpoint, live_mount=False, documents=None, settings=b'', metadata=None):
+def serve_saves(conn, checkpoint, live_mount=False, documents=None, settings=b'', metadata=None, quota=65536):
     with conn.makefile('rb') as stream:
         sequence = 1
         while True:
             if live_mount:
-                line = stream.readline(2 * 65536 + 224)
+                line = stream.readline(2 * quota + 224)
                 if not line:
                     return
-                files, value, attrs = apply_metadata(line, sequence, documents or {}, settings, metadata or {})
+                files, value, attrs = apply_metadata(line, sequence, documents or {}, settings, metadata or {}, quota)
                 snapshot = ''.join(f'{k}:{files[k].hex()}' + (':' + attrs[k] if k in attrs else '')
                                    + '\n' for k in sorted(files)).encode('ascii')
                 checkpoint(snapshot, value)
@@ -184,7 +186,7 @@ def serve_saves(conn, checkpoint, live_mount=False, documents=None, settings=b''
 
 
 @contextmanager
-def save_channel(tmp, checkpoint, live_mount=False, documents=None, settings=None, metadata=None):
+def save_channel(tmp, checkpoint, live_mount=False, documents=None, settings=None, metadata=None, quota=65536):
     if checkpoint is None:
         yield
         return
@@ -203,7 +205,7 @@ def save_channel(tmp, checkpoint, live_mount=False, documents=None, settings=Non
                 with conn:
                     conn.settimeout(65)
                     try:
-                        serve_saves(conn, checkpoint, live_mount, documents, settings, metadata)
+                        serve_saves(conn, checkpoint, live_mount, documents, settings, metadata, quota)
                     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
                         if live_mount:
                             try:
@@ -314,7 +316,7 @@ def staging_parent():
     return parent
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536):
     if os.geteuid() == 0:
         raise PermissionError('run QEMU as an unprivileged user')
     with tempfile.TemporaryDirectory(dir=staging_parent()) as tmp:
@@ -339,6 +341,8 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             (root / 'bin/appimage-fuse').chmod(0o755)
             (root / 'metadata').write_text(''.join(f'{k}:{v}\n' for k, v in (metadata or {}).items()))
             (root / 'metadata').chmod(0o600)
+            (root / 'quota').write_text(str(quota))
+            (root / 'quota').chmod(0o600)
             if backup_source:
                 backup = Path(__file__).resolve().parents[1] / 'target/release/ozma-backup'
                 shutil.copyfile(backup, root / 'bin/ozma-backup')
@@ -357,7 +361,7 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             (root / 'settings').chmod(0o600)
             directory = root / 'documents'
             directory.mkdir(mode=0o700)
-            validate_tree(documents or {})
+            validate_tree(documents or {}, quota)
             for name, data in sorted((documents or {}).items()):
                 if '/' in name and not live_mount:
                     raise ValueError('document tree requires --live-mount')
@@ -386,7 +390,7 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         command = [manager, local_qemu, local_kernel, archive, tmp]
         if installation is not None:
             command.append(installation)
-        with save_channel(tmp, checkpoint, live_mount, documents, settings, metadata):
+        with save_channel(tmp, checkpoint, live_mount, documents, settings, metadata, quota):
             if reserve is not None:
                 receipt_args, on_stopped = reserve()
                 command.extend(receipt_args)

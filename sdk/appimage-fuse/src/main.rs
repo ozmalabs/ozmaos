@@ -12,7 +12,7 @@ use std::{
 const TTL: Duration = Duration::ZERO;
 const DOCS: u64 = 2;
 const SETTINGS: u64 = 3;
-const LIMIT: usize = 64 * 1024;
+const LIMIT: usize = 256 * 1024;
 
 type Files = BTreeMap<u64, (String, Vec<u8>)>;
 struct Home {
@@ -29,6 +29,7 @@ struct Home {
 // application duplicates a descriptor. Inode numbers are never reused.
 #[derive(Default)]
 struct Handles {
+    quota: Option<usize>,
     opens: BTreeMap<u64, usize>,
     detached: BTreeMap<u64, Vec<u8>>,
 }
@@ -59,7 +60,9 @@ impl Handles {
                     .map_or(data.len(), |(_, len)| len)
             })
             .sum();
-        if linked + hidden > LIMIT || files.range(4..).count() + self.detached.len() > 32 {
+        if linked + hidden > self.quota.unwrap_or(LIMIT)
+            || files.range(4..).count() + self.detached.len() > 32
+        {
             return Err(libc::ENOSPC);
         }
         Ok(())
@@ -325,6 +328,23 @@ impl Home {
 }
 
 impl Filesystem for Home {
+    fn statfs(&mut self, _: &Request<'_>, _: u64, reply: ReplyStatfs) {
+        let capacity = self.handles.quota.unwrap_or(LIMIT);
+        let linked: usize = self.files.range(4..).map(|(_, (_, data))| data.len()).sum();
+        let hidden: usize = self.handles.detached.values().map(Vec::len).sum();
+        let free = (capacity.saturating_sub(linked + hidden) / 512) as u64;
+        let entries = self.files.range(4..).count() + self.handles.detached.len();
+        reply.statfs(
+            (capacity / 512) as u64,
+            free,
+            free,
+            32,
+            32 - entries as u64,
+            512,
+            64,
+            512,
+        );
+    }
     fn lookup(&mut self, _: &Request<'_>, parent: u64, n: &OsStr, r: ReplyEntry) {
         match self.find(parent, n).and_then(|i| self.attr(i)) {
             Some(a) => r.entry(&TTL, &a, 0),
@@ -678,6 +698,19 @@ fn main() -> std::io::Result<()> {
     load(&mut files, "")?;
     let next = files.len() as u64 + 3;
     validate(&files).map_err(std::io::Error::from_raw_os_error)?;
+    let quota = fs::read_to_string("/quota")?
+        .parse::<usize>()
+        .map_err(|_| std::io::Error::other("invalid quota"))?;
+    if !(16384..=LIMIT).contains(&quota) || quota % 1024 != 0 {
+        return Err(std::io::Error::other("invalid quota"));
+    }
+    let handles = Handles {
+        quota: Some(quota),
+        ..Default::default()
+    };
+    handles
+        .check_budget(&files, None)
+        .map_err(std::io::Error::from_raw_os_error)?;
     let mut metadata = BTreeMap::new();
     for row in fs::read_to_string("/metadata")?.lines() {
         let invalid = || std::io::Error::other("invalid document metadata");
@@ -705,7 +738,7 @@ fn main() -> std::io::Result<()> {
             channel,
             sequence: 1,
             failed: false,
-            handles: Handles::default(),
+            handles,
             metadata,
         },
         "/tmp/home",
@@ -779,7 +812,7 @@ mod tests {
         next.get_mut(&5).unwrap().1[32768] = 255;
         assert_eq!(
             delta(&files, &next, 1).unwrap(),
-            "1:patch:a:65536:32768:ff\n"
+            "1:patch:a:262144:32768:ff\n"
         );
         files.clone_from(&next);
         files.remove(&4);

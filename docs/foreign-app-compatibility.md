@@ -65,7 +65,8 @@ python3 scripts/appimage_catalog.py "$CATALOG" collect-packages
 python3 scripts/appimage_catalog.py "$CATALOG" collect-packages --apply
 ```
 
-The first command previews eligible generations. `--apply` recomputes the
+The first command previews eligible generations and sums their file lengths
+in `eligible_bytes`. `--apply` recomputes the
 list under the catalog write lock and refuses while any guest is held. All
 installations' current and previous generations are protected. Only copies
 recorded when this version of the catalog created them are eligible. Older
@@ -88,7 +89,7 @@ python3 scripts/appimage_catalog.py "$CATALOG" run "$ID" "$INSTALL_REVISION" \
 
 The guest mounts a private FUSE filesystem at `$HOME` before starting AppRun.
 Mount failure stops the launch. The only writable files are `ozma-state`
-(4 KiB) and the `Documents` tree (64 KiB total). Up to 32 files and directories
+(4 KiB) and the `Documents` tree (64 KiB by default). Up to 32 files and directories
 combined may reside under `Documents`. Each relative path can contain eight
 components and at most 120 ASCII bytes including separators and the trailing
 slash stored for directories. Each component follows the filename rules below.
@@ -139,6 +140,32 @@ history. The host also stores compact changes when they save space, as described
 The default snapshot mode described below remains available without
 FUSE.
 
+### Document quotas and usage
+
+Rebuild both Rust binaries and update the launcher together. The live mount
+accepts a per-installation document quota of 16–256 KiB in whole KiB. Use
+the `epoch` from `usage` to set a new limit, for example 128 KiB:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" usage "$ID" "$INSTALL_REVISION"
+python3 scripts/appimage_catalog.py "$CATALOG" set-quota "$ID" "$INSTALL_REVISION" "$EPOCH" 128
+```
+
+The quota follows the installation across executable changes. A running guest,
+stale epoch or limit below the selected tree's size prevents a change. Older
+revisions remain available in history. Raise the limit before restoring a tree
+or a backup that would exceed it. The default snapshot runner keeps its own
+16 KiB limit. Settings and the 32-entry ceiling are independent of this policy.
+
+`used_bytes` and `available_bytes` refer to the selected document contents.
+Guest `statfs` reports 512-byte blocks and accounts for open unlinked files
+until final release. `store_blob_bytes` sums file lengths in the active OzmaFS
+blob directory, including checkpoints, deltas and encryption overhead.
+`backup_storage_bytes` sums retained backup payloads in SQLite. Neither sum
+includes filesystem allocation overhead or SQLite metadata. This quota does
+not reserve host space or cap historical storage. Large writes can still hit
+the guest watchdog or exhaust the store before the next compaction.
+
 ### SQLite rollback journal experiment
 
 The live mount uses Linux's local POSIX byte-range locks within one guest.
@@ -164,7 +191,7 @@ SQLITE_AMALGAMATION=/path/to/sqlite3.c PYTHONPATH="scripts:$PYTHONPATH" \
 ```
 
 The test skips without the amalgamation. The database and journal share the
-64 KiB quota. History records individual file changes, including intermediate
+configured document quota. History records individual file changes, including intermediate
 transaction states. Arbitrary history revisions are not database backups.
 Multi-guest locking, host crashes and power loss remain unqualified.
 
@@ -175,7 +202,7 @@ The live mount also supports a tested single-connection profile with SQLite
 **before** `journal_mode=WAL` on every open. This avoids a shared-memory
 WAL index. Concurrent WAL clients and normal shared-memory WAL are untested.
 The fixture disables auto-checkpointing to exercise restart with a live WAL;
-applications must budget for WAL growth within the 64 KiB document quota.
+applications must budget for WAL growth within the configured document quota.
 
 For a cooperative guest, include `sdk/appimage-sqlite-backup.h` and call
 `ozma_sqlite_backup(db)` from `$HOME/Documents` between transactions. It
