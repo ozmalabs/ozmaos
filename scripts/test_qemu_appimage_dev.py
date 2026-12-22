@@ -33,6 +33,10 @@ cpu=$($bb grep -c '^processor' /proc/cpuinfo)
 ram=$($bb awk '/^MemTotal:/ {print $2}' /proc/meminfo)
 if test "$cpu" = 2; then
     test "$ram" -gt 600000
+    if test -x /bin/ozma-wait-stop; then
+        /bin/ozma-wait-stop || exit 46
+        printf stopped >> "$HOME/ozma-state"
+    fi
 else
     test "$cpu" = 1 && test "$ram" -lt 530000 || exit 45
 fi
@@ -60,12 +64,20 @@ printf '%s' "$cpu" >> "$HOME/ozma-state"
                     catalog_api['write_settings'](db, key, key.encode())
             inputs = (os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'])
             spawn = subprocess.run
+            execution_ids = {}
             def check_both():
                 state = catalog_api['budget'](root)
                 self.assertEqual((state['used'], state['memory_mib'], state['cpu_millis']), (2, 1280, 3000))
                 shared = catalog_api['pool']()
                 self.assertEqual((shared['used'], shared['memory_mib'], shared['cpu_millis']), (2, 1280, 3000))
                 self.assertEqual({row['id'] for row in state['guests']}, set(installations))
+                if delegation:
+                    rows = json.loads(subprocess.check_output(command + ['executions']))
+                    execution_ids.update((r['id'], r['execution_id']) for r in rows)
+                    target, = [r for r in rows if r['id'] == first['id']]
+                    self.assertTrue(target['supervised'])
+                    subprocess.check_output(command + ['request-stop', first['id'], '1', target['execution_id']])
+                    self.assertEqual([r['id'] for r in catalog_api['executions'](root) if r['stop_requested']], [first['id']])
             gate = threading.Barrier(2, action=check_both)
 
             def wait_then_spawn(args, **kwargs):
@@ -103,15 +115,20 @@ printf '%s' "$cpu" >> "$HOME/ozma-state"
                     self.assertGreater(stats['last']['memory_peak_bytes'], 1024**2)
                     self.assertEqual(stats['last']['oom_kill'], 0)
                     sample, = json.loads(subprocess.check_output(command + ['telemetry-history', key, '1']))
+                    self.assertEqual(sample['execution_id'], execution_ids[key])
+                    self.assertEqual(sample['stop_requested_at'] is not None, key == first['id'])
                     self.assertEqual(sample['controls']['cpu.weight'], '400' if key == first['id'] else '25')
                     self.assertEqual(sample['controls']['memory.swap.max'], '0' if key == first['id'] else str(128 * 1024**2))
                     self.assertEqual(sample['stats']['cpu_usage_usec'], stats['last']['cpu_usage_usec'])
                 self.assertFalse(list(Path(delegation).glob('ozma-*')))
             self.assertEqual(len(results), 2)
+            self.assertEqual(catalog_api['executions'](root), [])
             self.assertEqual(catalog_api['budget'](root)['used'], 0)
             with catalog_api['catalog'](root) as db:
                 for key in installations:
                     expected = b'2' if key == first['id'] else b'1'
+                    if delegation and key == first['id']:
+                        expected = b'stopped2'
                     self.assertEqual(catalog_api['private_settings'](db, key), (2, key.encode() + expected))
 
     @unittest.skipUnless(os.getenv('SQLITE_AMALGAMATION'), 'requires trusted sqlite3.c and sqlite3.h')

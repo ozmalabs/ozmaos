@@ -518,6 +518,67 @@ class Catalog(unittest.TestCase):
         stop(other)
         self.assertEqual(api['budget'](self.root)['used'], 0)
 
+    def test_execution_listing_and_stop_requests_are_bound_to_execution_id(self):
+        executions = api['executions']
+        request_stop = api['request_stop']
+        held = {}
+
+        def reserve_runner(*args, installation, reserve, **kwargs):
+            lease, release = reserve()
+            held[installation] = (lease, release)
+
+        with patch('runpy.run_path', return_value={'run': reserve_runner}):
+            launch(self.root, self.key, 1, None, None)
+
+        first = executions(self.root)
+        self.assertEqual(len(first), 1)
+        row = first[0]
+        self.assertEqual(set(row), {
+            'id', 'revision', 'slot', 'execution_id', 'constrained', 'supervised', 'stats', 'stop_requested',
+        })
+        self.assertEqual((row['id'], row['revision'], row['slot']), (self.key, 1, 1))
+        self.assertRegex(row['execution_id'], r'^[0-9a-f]{32}$')
+        token = held[self.key][0][2]
+        self.assertNotEqual(row['execution_id'], token)
+        self.assertIs(row['constrained'], False)
+        self.assertIsNone(row['stats'])
+        self.assertIs(row['stop_requested'], False)
+        with self.assertRaisesRegex(RuntimeError, 'constrain|cgroup'):
+            request_stop(self.root, self.key, 1, row['execution_id'])
+
+        receipt = self.root / (token + '.stopped')
+        receipt.write_text(f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n')
+        receipt.chmod(0o600)
+        held[self.key][1]()
+        self.assertEqual(api['recover'](self.root), 'idle')
+
+        other = self.key
+        with patch('runpy.run_path', return_value={'run': reserve_runner}):
+            launch(self.root, other, 1, None, None)
+        reused = executions(self.root)
+        self.assertEqual(len(reused), 1)
+        self.assertEqual(reused[0]['slot'], row['slot'])
+        self.assertNotEqual(reused[0]['execution_id'], row['execution_id'])
+        with self.assertRaisesRegex(ValueError, 'stale|execution'):
+            request_stop(self.root, self.key, 1, row['execution_id'])
+
+    def test_constrained_execution_accepts_stop_request(self):
+        def reserve_runner(*args, reserve, stop_requested, **kwargs):
+            reserve()
+            self.assertFalse(stop_requested())
+            row, = api['executions'](self.root)
+            self.assertTrue(row['constrained'] and row['supervised'])
+            self.assertIsInstance(row['stats'], dict)
+            for _ in range(2):
+                result = api['request_stop'](self.root, self.key, 1, row['execution_id'])
+                self.assertTrue(result['stop_requested'])
+            self.assertTrue(stop_requested())
+            self.assertTrue(api['executions'](self.root)[0]['stop_requested'])
+
+        with patch('runpy.run_path', return_value={'run': reserve_runner}), patch.dict(
+                api['groups'], create=lambda *args: (self.work, self.work.stat().st_ino), verify=lambda *args: None):
+            launch(self.root, self.key, 1, None, None, cgroup_root=self.work)
+
     def test_installation_resources_defaults_validation_and_stale_epoch(self):
         resources = api['resources']
         set_resources = api['set_resources']

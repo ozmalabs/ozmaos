@@ -249,6 +249,9 @@ def catalog(root, *, admission=False):
                       seq INTEGER PRIMARY KEY, id TEXT NOT NULL, revision INTEGER NOT NULL,
                       recovered INTEGER NOT NULL, stats TEXT NOT NULL, controls TEXT NOT NULL)''')
         db.execute('CREATE INDEX IF NOT EXISTS guest_history_id ON guest_history(id,seq)')
+        if 'execution_id' not in {r['name'] for r in db.execute('PRAGMA table_info(guest_history)')}:
+            db.execute('ALTER TABLE guest_history ADD COLUMN execution_id TEXT')
+            db.execute('ALTER TABLE guest_history ADD COLUMN stop_requested_at INTEGER')
         db.execute('CREATE TABLE IF NOT EXISTS pool_binding (singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT, catalog TEXT)')
         db.execute('''CREATE TABLE IF NOT EXISTS pressure_policy (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                       cpu INTEGER, memory INTEGER, io INTEGER, cgroup_margin INTEGER)''')
@@ -273,6 +276,13 @@ def catalog(root, *, admission=False):
                 db.execute('DROP TABLE running')
             db.execute('ALTER TABLE new_running RENAME TO running')
             db.execute('INSERT INTO guest_budget(singleton,epoch,slots) VALUES (1,0,1)')
+        db.execute('''CREATE TABLE IF NOT EXISTS execution_control(
+                      token TEXT PRIMARY KEY, execution_id TEXT UNIQUE NOT NULL,
+                      supervised INTEGER NOT NULL DEFAULT 0, requested INTEGER)''')
+        # Existing holds predate the guest stop listener. Expose them without enabling requests.
+        db.execute('''INSERT INTO execution_control(token,execution_id)
+                      SELECT token,lower(hex(randomblob(16))) FROM running
+                      WHERE token NOT IN (SELECT token FROM execution_control)''')
         db.execute('''CREATE TABLE IF NOT EXISTS settings (
             id TEXT PRIMARY KEY, version INTEGER NOT NULL,
             value BLOB NOT NULL CHECK(length(value) <= 4096))''')
@@ -1220,8 +1230,11 @@ def record_sample(db, key, revision, leaf):
         except OSError:
             controls[name] = None
     db.execute('INSERT OR REPLACE INTO guest_stats VALUES (?,?,?)', (key, revision, stats))
-    db.execute('INSERT INTO guest_history VALUES (NULL,?,?,?,?,?)',
-               (key, revision, int(time.time()), stats, json.dumps(controls)))
+    control = db.execute('''SELECT execution_id,requested FROM running JOIN execution_control USING(token)
+                            WHERE id=? AND revision=?''', (key, revision)).fetchone()
+    db.execute('''INSERT INTO guest_history(id,revision,recovered,stats,controls,execution_id,stop_requested_at)
+                  VALUES (?,?,?,?,?,?,?)''',
+               (key, revision, int(time.time()), stats, json.dumps(controls), *(control or (None, None))))
     db.execute('''DELETE FROM guest_history WHERE id=? AND seq IN
                   (SELECT seq FROM guest_history WHERE id=? ORDER BY seq DESC LIMIT -1 OFFSET 32)''', (key, key))
 
@@ -1230,8 +1243,60 @@ def telemetry_history(root, key, revision):
     with catalog(root) as db:
         selected(db, key, revision)
         return [dict(seq=row['seq'], revision=row['revision'], recovered=row['recovered'],
+                     execution_id=row['execution_id'], stop_requested_at=row['stop_requested_at'],
                      stats=json.loads(row['stats']), controls=json.loads(row['controls']))
                 for row in db.execute('SELECT * FROM guest_history WHERE id=? ORDER BY seq DESC', (key,))]
+
+
+def executions(root):
+    with catalog(root) as db:
+        result = []
+        for row in db.execute('''SELECT slot,id,revision,execution_id,requested,supervised,leaf,inode
+                                 FROM running JOIN execution_control USING(token)
+                                 LEFT JOIN guest_groups USING(token) ORDER BY slot'''):
+            stats = None
+            if row['leaf']:
+                leaf = Path(row['leaf'])
+                try:
+                    groups['verify'](leaf, row['inode'])
+                    stats = read_stats(leaf)
+                except (OSError, RuntimeError):
+                    # A missing or replaced leaf must not hide other reservations.
+                    pass
+            result.append(dict(id=row['id'], revision=row['revision'], slot=row['slot'],
+                               execution_id=row['execution_id'], constrained=bool(row['leaf']),
+                               supervised=bool(row['supervised']), stats=stats,
+                               stop_requested=row['requested'] is not None))
+        return result
+
+
+def request_stop(root, key, revision, execution_id):
+    with catalog(root) as db:
+        row = db.execute('''SELECT supervised,leaf,inode FROM running JOIN execution_control USING(token)
+                            LEFT JOIN guest_groups USING(token) WHERE id=? AND revision=? AND execution_id=?''',
+                         (key, revision, execution_id)).fetchone()
+        if not row:
+            raise ValueError('stale execution')
+        if not row['supervised'] or not row['leaf']:
+            raise RuntimeError('requires supervised cgroup execution')
+        groups['verify'](Path(row['leaf']), row['inode'])
+        db.execute('UPDATE execution_control SET requested=coalesce(requested,?) WHERE execution_id=?',
+                   (int(time.time()), execution_id))
+        return dict(execution_id=execution_id, stop_requested=True)
+
+
+def stop_pending(root, token):
+    # The serial listener only needs a read snapshot; avoid running catalog recovery here.
+    db = sqlite3.connect((root / 'catalog.sqlite').resolve().as_uri() + '?mode=ro', uri=True, timeout=0.2)
+    try:
+        return bool(db.execute('SELECT 1 FROM execution_control WHERE token=? AND requested IS NOT NULL',
+                               (token,)).fetchone())
+    except sqlite3.OperationalError as exc:
+        if exc.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return False
+        raise
+    finally:
+        db.close()
 
 
 def telemetry(root, key, revision):
@@ -1334,6 +1399,7 @@ def recover_one(root, expected_token):
                                          (db.pool_id, token, key)).rowcount:
             raise RuntimeError('missing admission claim')
         db.execute('DELETE FROM running WHERE slot=? AND token=?', (held['slot'], token))
+        db.execute('DELETE FROM execution_control WHERE token=?', (token,))
     # Delete only after durable catalog commit; stale tokens cannot release later runs.
     path.unlink(missing_ok=True)
     if group:
@@ -1613,6 +1679,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
                 db.execute('INSERT INTO ledger.claims VALUES (?,?,?,?,?)',
                            (db.pool_id, token, key, profile['memory_mib'], profile['vcpus']))
             db.execute('INSERT INTO running VALUES (?,?,?,?)', (slot, key, revision, token))
+            db.execute('INSERT INTO execution_control(token,execution_id,supervised) VALUES (?,?,?)',
+                       (token, secrets.token_hex(16), cgroup_root is not None))
             if cgroup_root is not None:
                 guest_group.extend(groups['create'](cgroup_root, token, profile, isolation_policy))
                 db.execute('INSERT INTO guest_groups VALUES (?,?,?)', (token, str(guest_group[0]), guest_group[1]))
@@ -1647,7 +1715,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
         runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
                kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
                checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
-               **({'guest_group': guest_group} if cgroup_root is not None else {}),
+               **({'guest_group': guest_group, 'stop_requested': lambda: stop_pending(root, token)}
+                  if cgroup_root is not None else {}),
                **({'memory_mib': profile['memory_mib'], 'vcpus': profile['vcpus']} if profile['epoch'] else {}),
                **({'live_mount': True, 'metadata': metadata, 'backup_source': backup['source'],
                    'quota': quota[1], 'shared': sharing[1], 'writable': writers,
@@ -1662,6 +1731,11 @@ if __name__ == '__main__':
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('budget')
+    commands.add_parser('executions')
+    stop = commands.add_parser('request-stop')
+    stop.add_argument('key')
+    stop.add_argument('revision', type=int)
+    stop.add_argument('execution_id')
     stats = commands.add_parser('telemetry')
     stats.add_argument('key')
     stats.add_argument('revision', type=int)
@@ -1763,6 +1837,7 @@ if __name__ == '__main__':
     args = vars(parser.parse_args())
     action = args.pop('action')
     lifecycle = {'budget': budget, 'set-budget': set_budget,
+                 'executions': executions, 'request-stop': request_stop,
                  'telemetry': telemetry,
                  'telemetry-history': telemetry_history, 'isolation': isolation, 'set-isolation': set_isolation,
                  'resources': resources, 'set-resources': set_resources,

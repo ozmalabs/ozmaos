@@ -341,6 +341,69 @@ def share_channel(tmp, writable, shared_commit, shared_refresh=None):
             worker.join()
 
 
+@contextmanager
+def stop_channel(tmp, requested):
+    if requested is None:
+        yield
+        return
+    done = threading.Event()
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(Path(tmp) / 'stop.sock'))
+        listener.listen(1)
+        listener.settimeout(0.1)
+
+        def broker():
+            while not done.is_set():
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    conn.settimeout(0.1)
+                    # Wait until the guest UART is configured, including for early requests.
+                    ready = b''
+                    while not done.is_set():
+                        try:
+                            data = conn.recv(6 - len(ready))
+                        except TimeoutError:
+                            continue
+                        except OSError:
+                            return
+                        if not data:
+                            return
+                        ready += data
+                        if not b'ready\n'.startswith(ready):
+                            return
+                        if ready == b'ready\n':
+                            break
+                    while not done.wait(0.1):
+                        if requested():
+                            try:
+                                conn.sendall(b'stop\n')
+                            except OSError:
+                                return
+                            done.wait()
+                            return
+                return
+
+        worker = threading.Thread(target=broker, name='appimage-stop')
+        worker.start()
+        try:
+            yield
+        finally:
+            done.set()
+            worker.join()
+
+
+WAIT_STOP = '''#!/bin/sh
+set -eu
+exec 3<>/dev/ttyS3
+echo ready >&3
+IFS= read -r command <&3
+test "$command" = stop
+'''
+
+
 INIT = '''#!/bin/sh
 set -eu
 bb=/bin/busybox
@@ -356,6 +419,11 @@ if test -x /bin/ozma-share-save; then
     $bb stty -F /dev/ttyS2 raw -echo 115200 min 0 time 40
     $bb chmod 600 /dev/ttyS2
     $bb chown 65534:65534 /dev/ttyS2
+fi
+if test -x /bin/ozma-wait-stop; then
+    $bb stty -F /dev/ttyS3 raw -echo 115200
+    $bb chmod 600 /dev/ttyS3
+    $bb chown 65534:65534 /dev/ttyS3
 fi
 $bb mount -t tmpfs -o size=192m,nosuid,nodev,mode=1777 tmpfs /tmp
 $bb mkdir /tmp/home
@@ -442,7 +510,7 @@ def staging_parent():
     return parent
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None):
     if type(memory_mib) is not int or memory_mib not in (512, 768, 1024):
         raise ValueError('memory_mib must be 512, 768, or 1024')
     if type(vcpus) is not int or vcpus not in (1, 2):
@@ -479,6 +547,9 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         (root / 'etc/passwd').write_text('root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/tmp/home:/bin/sh\n')
         (root / 'etc/group').write_text('root:x:0:\nnogroup:x:65534:\n')
         (root / 'init').write_text(INIT)
+        if stop_requested is not None:
+            (root / 'bin/ozma-wait-stop').write_text(WAIT_STOP)
+            (root / 'bin/ozma-wait-stop').chmod(0o755)
         if live_mount:
             if checkpoint is None or settings is None:
                 raise ValueError('live mount requires catalog')
@@ -560,7 +631,8 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             if guest_group is not None:
                 leaf, inode = guest_group
                 command[:0] = [sys.executable, '-I', Path(__file__).with_name('appimage_cgroup.py'), leaf, str(inode)]
-            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
+            with stop_channel(tmp, stop_requested):
+                result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
         if reserve is not None:
             on_stopped()
         markers = [line for line in result.stdout.splitlines() if line.startswith(b'ozma-guest:')]

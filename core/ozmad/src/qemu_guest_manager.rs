@@ -206,12 +206,22 @@ impl QemuGuestManager {
             .arg("-no-reboot")
             .arg("-serial")
             .arg(format!("file:{}", serial_path.display()));
-        let save_socket = paths.state_root.join("documents.sock");
-        if disposable && save_socket.try_exists()? {
-            command.arg("-serial").arg(format!("unix:{}", save_socket.display()));
-            let share_socket = paths.state_root.join("share.sock");
-            if share_socket.try_exists()? {
-                command.arg("-serial").arg(format!("unix:{}", share_socket.display()));
+        if disposable {
+            // Keep ttyS3 stable even without a writable share on ttyS2.
+            let mut ports = Vec::new();
+            for name in ["documents.sock", "share.sock", "stop.sock"] {
+                let socket = paths.state_root.join(name);
+                ports.push(if socket.try_exists()? {
+                    format!("unix:{}", socket.display())
+                } else {
+                    "null".to_string()
+                });
+            }
+            while ports.last().is_some_and(|port| port == "null") {
+                ports.pop();
+            }
+            for port in ports {
+                command.arg("-serial").arg(port);
             }
         }
         let mut child = command

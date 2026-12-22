@@ -809,6 +809,41 @@ Cleanup checks the saved leaf identity and retries after a removal failure.
 An OOM kill or failed manager start without a stop receipt leaves the hold
 for investigation. An empty leaf alone cannot prove a confirmed stop.
 
+### List executions and request cooperative shutdown
+
+Rebuild the release `appimage-guest` bridge and update the catalog and guest
+runner together. Each launch has a public `execution_id` distinct from its
+private receipt token. List held reservations, including startup and pending
+recovery, and request shutdown for one supervised run:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" executions
+python3 scripts/appimage_catalog.py "$CATALOG" request-stop "$ID" "$INSTALL_REVISION" "$EXECUTION_ID"
+```
+
+`executions` includes the slot, installation, revision, cgroup status, live
+counters when available and `stop_requested`. Only new launches with
+`--cgroup-root` are supervised. Legacy holds remain visible. A stale ID
+cannot affect a replacement in the same slot. Repeating the request keeps
+the original timestamp. Success means the catalog queued a request. Delivery
+requires the live launcher and an application that explicitly waits for it.
+
+Inside a cooperating guest, call the helper once. For example:
+
+```sh
+/bin/ozma-wait-stop || exit 46
+printf 'stopped' > "$HOME/ozma-state"
+exit 0
+```
+
+The helper signals readiness over ttyS3 and blocks until the broker sends
+the request. Early requests remain queued. The existing eight-second AppRun
+watchdog still applies. The helper does not signal arbitrary processes or
+force termination. Recovery still needs a valid receipt and an empty group.
+`telemetry-history` links recovered constrained runs to their execution IDs
+and `stop_requested_at` Unix timestamps. A timestamp does not prove that the
+application received the request or that the request caused the exit.
+
 ### Slot recovery
 
 SQLite serializes selection and reserves a free guest slot after staging.
