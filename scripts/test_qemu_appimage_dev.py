@@ -52,6 +52,7 @@ class Guest(unittest.TestCase):
             env.start()
             self.addCleanup(env.stop)
             catalog_api['encrypt_catalog'](root)
+            catalog_api['encrypt_documents'](root, key, 1)
 
             def documents():
                 head = catalog_api['history'](root, key, 1)['current']

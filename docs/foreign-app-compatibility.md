@@ -205,7 +205,8 @@ recovery. The live database and its WAL remain untouched. Never use
 This protects **settings, retained backup payloads and pending save/restore
 payloads in SQLite**. The rest of the catalog, including identifiers, digests,
 sizes and policy, remains readable. OzmaFS documents and their history,
-including `backup.db` and the original database, remain plaintext. Temporary
+including `backup.db` and the original database, remain plaintext unless
+document encryption is enabled separately below. Temporary
 guest images, serial logs and stop receipts can also contain plaintext. Use
 encrypted volumes for the catalog and temporary storage if required. This
 feature assumes a trusted local account and does not prevent catalog rollback.
@@ -231,6 +232,33 @@ Back up the key directory separately after enabling or rotating. Retain old
 keys for older backups; failed migrations can leave unused key files.
 Losing a required key can make recovery impossible. Migration does not
 securely erase previous plaintext copies or filesystem snapshots.
+
+### Encrypt OzmaFS documents per installation
+
+Rebuild the release `appimage-guest` bridge, back up the entire catalog and
+keys, enable catalog encryption above and stop all catalog guests. Allow
+space for a second copy of the retained history. For each installation run:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" encrypt-documents "$ID" "$INSTALL_REVISION"
+python3 scripts/appimage_catalog.py "$CATALOG" key-status
+```
+
+`encrypted_documents` lists protected installation IDs. New installations
+require their own opt-in. Migration rebuilds every retained revision, verifies
+the reconstructed bytes, commits the selected store and then removes its
+plaintext predecessor. Rerun the same command after interruption. A marked
+unpublished store may block access until retry. Old catalog writers must not
+access migrated stores. Deletion does not guarantee secure erasure.
+
+Each installation has a random key wrapped by the catalog key. HKDF-SHA256
+derives a store key scoped to the compaction base. The bridge encodes deltas
+before AES-256-GCM encryption and authenticates the owner and local revision.
+`rotate-key` rewraps the installation keys without rewriting document blobs.
+Keep previous catalog keys for offline copies. Rotation cannot revoke old
+copies of an installation key. This protects stored document payloads only:
+store metadata, sizes, temporary staging, transport and stop receipts can
+still expose information. There is no hardware rollback protection.
 
 ### Backup policy and pinned recovery points
 
@@ -290,7 +318,7 @@ preserve prior settings. Old stop receipts without settings remain valid.
 Each installation ID has separate state, including two installs of the same
 pack. Updates and rollback retain the **latest** settings. Only approve
 compatible generations from a trusted source: either generation can read the
-settings, and no migration or state rollback is provided. Data is plaintext
+settings, and no migration or state rollback is provided. By default data is plaintext
 in the private catalog, temporary initramfs, serial log and receipt. Do not
 store secrets. No host directory is mounted into the guest.
 
@@ -314,10 +342,10 @@ before reservation. Legacy receipts without a document section retain the
 current selection. Treat the new catalog and manager as a matched pair.
 
 Executable rollback retains the selected documents. Deletion removes a file
-from the current view, but plaintext history remains. The store also has
+from the current view, but retained history remains. The store also has
 finite history and receipt limits; exhausting them can block recovery. Preserve
 the catalog and store together for investigation. No host filesystem mapping,
-cross-installation sharing or encryption is provided.
+or cross-installation sharing is provided.
 
 ### Save documents while the application runs
 

@@ -194,13 +194,61 @@ fn apply_change(base: &[u8], record: &[u8]) -> std::io::Result<Vec<u8>> {
     Ok(result)
 }
 
-fn snapshot_at(store: &LocalItemStore, owner: &str, revision: u64) -> std::io::Result<Vec<u8>> {
-    let record = store
+use aws_lc_rs::aead::{self, LessSafeKey};
+
+fn aad(owner: &str, revision: u64) -> Vec<u8> {
+    format!("ozma-documents-v1:{owner}:{revision}").into_bytes()
+}
+
+fn protect(
+    key: &LessSafeKey,
+    owner: &str,
+    revision: u64,
+    mut record: Vec<u8>,
+) -> std::io::Result<Vec<u8>> {
+    let mut nonce = [0; 12];
+    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    key.seal_in_place_append_tag(
+        aead::Nonce::assume_unique_for_key(nonce),
+        aead::Aad::from(aad(owner, revision)),
+        &mut record,
+    )
+    .map_err(|_| std::io::Error::other("document encryption failed"))?;
+    record.extend_from_slice(&nonce);
+    Ok(record)
+}
+
+fn snapshot_at(
+    store: &LocalItemStore,
+    owner: &str,
+    revision: u64,
+    key: Option<&LessSafeKey>,
+) -> std::io::Result<Vec<u8>> {
+    let mut record = store
         .get(owner, "documents", Some(revision))
         .map_err(store_error)?
         .bytes;
+    if let Some(key) = key {
+        let invalid = || std::io::Error::other("document authentication failed");
+        if record.len() < 28 {
+            return Err(invalid());
+        }
+        let nonce: [u8; 12] = record
+            .split_off(record.len() - 12)
+            .try_into()
+            .map_err(|_| invalid())?;
+        let size = key
+            .open_in_place(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::from(aad(owner, revision)),
+                &mut record,
+            )
+            .map_err(|_| invalid())?
+            .len();
+        record.truncate(size);
+    }
     if record.starts_with(DELTA) && revision > 1 && (revision - 1) % INTERVAL != 0 {
-        let base = snapshot_at(store, owner, revision - 1)?;
+        let base = snapshot_at(store, owner, revision - 1, key)?;
         apply_change(&base, &record)
     } else if valid_snapshot(&record) {
         Ok(record)
@@ -212,7 +260,17 @@ fn snapshot_at(store: &LocalItemStore, owner: &str, revision: u64) -> std::io::R
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [op, root, key, version, token] = args.as_slice() {
-        if op == "documents" {
+        if op == "documents" || op == "sealed-documents" {
+            let cipher = if op == "sealed-documents" {
+                let mut secret = zeroize::Zeroizing::new([0u8; 32]);
+                std::io::stdin().read_exact(&mut *secret)?;
+                Some(LessSafeKey::new(
+                    aead::UnboundKey::new(&aead::AES_256_GCM, &*secret)
+                        .map_err(|_| "invalid document key")?,
+                ))
+            } else {
+                None
+            };
             let owner = key.to_str().ok_or("invalid owner")?;
             let revision = version.to_str().ok_or("invalid revision")?.parse::<u64>()?;
             let request = token.to_str().ok_or("invalid request")?;
@@ -229,13 +287,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(store_error)?;
                 // History identifies logical snapshots, independent of storage encoding.
                 for entry in &mut page.entries {
-                    let bytes = snapshot_at(&store, owner, entry.revision)?;
+                    let bytes = snapshot_at(&store, owner, entry.revision, cipher.as_ref())?;
                     entry.digest = format!("{:x}", Sha256::digest(&bytes));
                     entry.bytes = bytes.len() as u64;
                 }
                 serde_json::to_writer(std::io::stdout().lock(), &page)?;
             } else if request == "read" {
-                std::io::stdout().write_all(&snapshot_at(&store, owner, revision)?)?;
+                std::io::stdout().write_all(&snapshot_at(
+                    &store,
+                    owner,
+                    revision,
+                    cipher.as_ref(),
+                )?)?;
             } else {
                 let mut snapshot = Vec::new();
                 std::io::stdin()
@@ -244,11 +307,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if !valid_snapshot(&snapshot) {
                     return Err("invalid document snapshot".into());
                 }
+                // Randomized encryption changes the store fingerprint. On replay,
+                // verify the original receipt, predecessor and authenticated result.
+                if cipher.is_some() {
+                    if let Some(receipt) = store.lookup_receipt(owner, request) {
+                        let committed = receipt.revision.ok_or("previous document write failed")?;
+                        if revision.checked_add(1) != Some(committed)
+                            || snapshot_at(&store, owner, committed, cipher.as_ref())? != snapshot
+                        {
+                            return Err("document request conflict".into());
+                        }
+                        println!("{committed}");
+                        return Ok(());
+                    }
+                }
                 // Use the expected predecessor even on replay or after restore.
                 let record = if revision % INTERVAL == 0 {
                     snapshot
                 } else {
-                    encode_change(&snapshot_at(&store, owner, revision)?, &snapshot)
+                    encode_change(
+                        &snapshot_at(&store, owner, revision, cipher.as_ref())?,
+                        &snapshot,
+                    )
+                };
+                let record = if let Some(key) = cipher.as_ref() {
+                    protect(
+                        key,
+                        owner,
+                        revision.checked_add(1).ok_or("revision overflow")?,
+                        record,
+                    )?
+                } else {
+                    record
                 };
                 let receipt = store
                     .put(owner, "documents", request, revision, &record)

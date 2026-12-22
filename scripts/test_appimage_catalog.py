@@ -210,9 +210,59 @@ class Catalog(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'outside catalog'):
                 api['encrypt_catalog'](self.root)
 
+    def test_encrypted_history_migration_and_key_isolation(self):
+        self.key_dir()
+        key = self.key
+        other = select(self.root, **self.first)['id']
+        with self.assertRaisesRegex(ValueError, 'encrypt catalog first'):
+            api['encrypt_documents'](self.root, key, 1)
+        for n in range(5):
+            with api['catalog'](self.root) as db:
+                data = b'private-file:' + b'ff' * 2048 + f'{n:02x}\n'.encode()
+                api['publish_documents'](db, self.root, key, f'{n:032x}', data)
+        api['retain'](self.root, key, 1, 5, 4)
+        api['restore'](self.root, key, 1, 5, 3)
+        before = api['history'](self.root, key, 1)
+        api['encrypt_catalog'](self.root)
+        migrate = api['encrypt_documents']
+        with patch.dict(migrate.__globals__, sync_directory=lambda _: self.fail_sync()):
+            with self.assertRaises(OSError):
+                migrate(self.root, key, 1)
+        self.assertEqual(api['history'](self.root, key, 1), before)
+        sync = api['sync_directory']
+        def fail_after_rename(directory):
+            if directory == self.root:
+                raise OSError('after rename')
+            sync(directory)
+        with patch.dict(migrate.__globals__, sync_directory=fail_after_rename):
+            with self.assertRaisesRegex(OSError, 'after rename'):
+                migrate(self.root, key, 1)
+        self.assertEqual(migrate(self.root, key, 1)['revisions'], 4)
+        migrate(self.root, other, 1)
+        self.assertFalse(api['store_root'](self.root, key, 1).exists())
+        self.assertEqual(api['history'](self.root, key, 1), before)
+        with api['catalog'](self.root) as db:
+            location, secret = api['document_location'](db, self.root, key, 1)
+            _, wrong = api['document_location'](db, self.root, other, 0)
+        self.assertNotEqual(secret, wrong)
+        blobs = [p.read_bytes() for p in (location / ('documents-' + key) / 'blobs').iterdir()]
+        self.assertTrue(all(b'private-file' not in b and b'ff' * 100 not in b for b in blobs))
+        self.assertEqual(sum(len(b) < 100 for b in blobs), 3)
+        with self.assertRaises(subprocess.CalledProcessError):
+            api['document_store']((location, wrong), key, 1)
+        api['encrypt_catalog'](self.root, rotate=True)
+        self.assertEqual(api['read_documents'](self.root, key, 3)['private-file'][-1], 2)
+        api['retain'](self.root, key, 1, 6, 3)
+        self.assertFalse(location.exists())
+        self.assertEqual(api['read_documents'](self.root, key, 5)['private-file'][-1], 4)
+
+    def fail_sync(self):
+        raise OSError('interrupted migration')
+
     def test_interrupted_live_save_is_replayed_under_exact_hold(self):
         self.key_dir()
         api['encrypt_catalog'](self.root)
+        api['encrypt_documents'](self.root, self.key, 1)
         token = 'e' * 32
         other = select(self.root, **self.first)['id']
         with api['catalog'](self.root) as db:

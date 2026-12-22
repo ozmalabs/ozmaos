@@ -101,6 +101,10 @@ def encrypt_catalog(root, rotate=False):
         finally:
             os.close(fd)
         cipher = AESGCM(secret)
+        for key, wrapped in db.execute('SELECT id,wrapped FROM document_keys').fetchall():
+            context = ('document-key', key)
+            data = unseal(db, wrapped, *context)
+            db.execute('UPDATE document_keys SET wrapped=? WHERE id=?', (seal(cipher, data, *context), key))
         db.execute('''CREATE TABLE new_settings (id TEXT PRIMARY KEY, version INTEGER NOT NULL,
                       value BLOB NOT NULL CHECK(length(value) BETWEEN 28 AND 4124))''')
         for key, version, value in db.execute('SELECT id,version,value FROM settings'):
@@ -145,6 +149,9 @@ def catalog(root):
             id TEXT PRIMARY KEY, version INTEGER NOT NULL,
             value BLOB NOT NULL CHECK(length(value) <= 4096))''')
         db.execute('CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, revision INTEGER NOT NULL)')
+        db.execute('''CREATE TABLE IF NOT EXISTS document_keys (
+            id TEXT PRIMARY KEY, wrapped BLOB NOT NULL, retired_base INTEGER)''')
+        db.execute('CREATE TABLE IF NOT EXISTS document_builds (id TEXT PRIMARY KEY)')
         # Existing catalogs selected the latest materialized OzmaFS revision.
         db.execute('''CREATE TABLE IF NOT EXISTS document_heads (
             id TEXT PRIMARY KEY, latest INTEGER NOT NULL, version INTEGER NOT NULL)''')
@@ -258,10 +265,110 @@ def store_root(root, key, base):
     return root / f'history-{key}-{base}' if base else root
 
 
+def document_location(db, root, key, base):
+    path = store_root(root, key, base)
+    row = db.execute('SELECT wrapped FROM document_keys WHERE id=?', (key,)).fetchone()
+    if not row:
+        if (root / ('sealed-' + key)).exists():
+            raise RuntimeError('missing document key selection')
+        return path
+    if not db.cipher:
+        raise ValueError('encrypted catalog required')
+    secret = unseal(db, row[0], 'document-key', key)
+    return (store_root(root / ('sealed-' + key), key, base), store_key(secret, base))
+
+
+def store_key(secret, base):
+    # Local revision numbers restart after compaction. Scope keys to that range.
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                info=f'ozma-documents-v1:{base}'.encode()).derive(secret)
+
+
+def encrypt_documents(root, key, revision):
+    # Drain any prior plaintext compaction retirements before changing roots.
+    with catalog(root) as db:
+        selected(db, key, revision)
+        store_root(root, key, 0)
+    collect_retired(root, key)
+    parent = root / ('sealed-' + key)
+    # Mark an unselected output before creating it. Only these marked builds
+    # can be discarded if rename succeeded but SQLite publication did not.
+    with catalog(root) as db:
+        selected(db, key, revision)
+        if not db.cipher:
+            raise ValueError('encrypt catalog first')
+        if not db.execute('SELECT 1 FROM document_keys WHERE id=?', (key,)).fetchone():
+            if parent.exists() and not db.execute('SELECT 1 FROM document_builds WHERE id=?', (key,)).fetchone():
+                raise RuntimeError('unselected sealed store; inspect before migration')
+            db.execute('INSERT OR IGNORE INTO document_builds VALUES (?)', (key,))
+    with catalog(root) as db:
+        selected(db, key, revision)
+        if not db.cipher:
+            raise ValueError('encrypt catalog first')
+        if db.execute('SELECT 1 FROM retired_stores WHERE id=?', (key,)).fetchone():
+            raise RuntimeError('retry after compaction')
+        if db.execute('SELECT 1 FROM running').fetchone() or db.execute('SELECT 1 FROM pending_save').fetchone():
+            raise RuntimeError('catalog busy')
+        state = document_state(db, key)
+        base, _ = policy(db, key)
+        source = store_root(root, key, base)
+        if db.execute('SELECT 1 FROM document_keys WHERE id=?', (key,)).fetchone():
+            location = document_location(db, root, key, base)
+            if state['latest']:
+                document_store(location, key, state['latest'] - base)
+        else:
+            secret = secrets.token_bytes(32)
+            derived = store_key(secret, base)
+            if parent.exists():
+                if not db.execute('SELECT 1 FROM document_builds WHERE id=?', (key,)).fetchone():
+                    raise RuntimeError('missing migration marker')
+                shutil.rmtree(parent)
+            with tempfile.TemporaryDirectory(dir=root) as tmp:
+                dest = store_root(Path(tmp), key, base)
+                dest.mkdir(mode=0o700, exist_ok=True)
+                for local in range(1, state['latest'] - base + 1):
+                    data = document_store(source, key, local)
+                    written = int(document_store((dest, derived), key, local - 1, secrets.token_hex(16), data))
+                    if written != local or document_store((dest, derived), key, local) != data:
+                        raise RuntimeError('document encryption verification failed')
+                for directory in (dest, Path(tmp)):
+                    sync_directory(directory)
+                os.rename(tmp, parent)
+                sync_directory(root)
+            db.execute('INSERT INTO document_keys VALUES (?,?,?)',
+                       (key, seal(db.cipher, secret, 'document-key', key), base))
+            db.execute('DELETE FROM document_builds WHERE id=?', (key,))
+    collect_retired(root, key)
+    return dict(encrypted=True, revisions=state['latest'] - base)
+
+
+def sync_directory(directory):
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def collect_retired(root, key):
     # Only committed retirements can be removed. Interrupted deletion is retryable.
     with catalog(root) as db:
         active, _ = policy(db, key)
+        protected = db.execute('SELECT retired_base FROM document_keys WHERE id=?', (key,)).fetchone()
+        if protected and protected[0] is not None:
+            base = protected[0]
+            location = document_location(db, root, key, active)
+            latest = document_state(db, key)['latest']
+            if latest:
+                document_store(location, key, latest - active)
+            path = store_root(root, key, base) if base else root / f'documents-{key}'
+            if path.exists():
+                shutil.rmtree(path)
+            db.execute('UPDATE document_keys SET retired_base=NULL WHERE id=?', (key,))
+        if protected:
+            root = root / ('sealed-' + key)
         for (base,) in db.execute('SELECT base FROM retired_stores WHERE id=?', (key,)).fetchall():
             if base >= active:
                 raise RuntimeError('invalid retired store')
@@ -288,23 +395,20 @@ def retain(root, key, revision, version=None, keep=None):
         target = latest - limit if limit else base
         deferred = target > base and state['current'] <= target
         if target > base and not deferred:
-            source = store_root(root, key, base)
-            dest = store_root(root, key, target)
+            source = document_location(db, root, key, base)
+            destination = document_location(db, root, key, target)
+            dest = destination[0] if isinstance(destination, tuple) else destination
             # A failed build is never selected. Discard its private staging tree on retry.
             if dest.exists():
                 shutil.rmtree(dest)
             dest.mkdir(mode=0o700)
             for local in range(1, limit + 1):
                 data = document_store(source, key, target + local - base)
-                written = int(document_store(dest, key, local - 1, secrets.token_hex(16), data))
-                if written != local or document_store(dest, key, local) != data:
+                written = int(document_store(destination, key, local - 1, secrets.token_hex(16), data))
+                if written != local or document_store(destination, key, local) != data:
                     raise RuntimeError('document compaction verification failed')
-            for directory in (dest, root):
-                fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+            for directory in (dest, dest.parent):
+                sync_directory(directory)
             db.execute('INSERT INTO retired_stores VALUES (?,?)', (key, base))
             base = target
         db.execute('INSERT OR REPLACE INTO retention VALUES (?,?,?)', (key, base, limit))
@@ -323,7 +427,7 @@ def history(root, key, revision, after=0):
             raise ValueError('invalid history cursor')
         entries = []
         if after < state['latest']:
-            page = json.loads(document_store(store_root(root, key, base), key, after - base, 'history'))
+            page = json.loads(document_store(document_location(db, root, key, base), key, after - base, 'history'))
             # A put can survive a crash before catalog publication. Only expose
             # revisions already committed in SQLite. Each store has one item.
             for entry in page['entries']:
@@ -361,21 +465,27 @@ def restore(root, key, revision, version, target):
 
 def document_store(root, key, revision, token='read', data=b''):
     manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
-    return subprocess.check_output([manager, 'documents', root, key, str(revision), token], input=data)
+    operation = 'documents'
+    if isinstance(root, tuple):
+        root, secret = root
+        operation = 'sealed-documents'
+        data = secret + data
+    return subprocess.check_output([manager, operation, root, key, str(revision), token], input=data)
 
 
 def read_documents(root, key, revision, db=None, metadata=None):
     if not revision:
         return {}
     if db is None:
-        with sqlite3.connect(root / 'catalog.sqlite') as reader:
+        with sqlite3.connect(root / 'catalog.sqlite', factory=CatalogConnection) as reader:
             reader.execute('BEGIN')
+            unlock(reader, root)
             return read_documents(root, key, revision, reader, metadata)
     base, _ = policy(db, key)
     if revision <= base:
         raise ValueError('document revision pruned')
     files = {}
-    for line in document_store(store_root(root, key, base), key, revision - base).decode('ascii').splitlines():
+    for line in document_store(document_location(db, root, key, base), key, revision - base).decode('ascii').splitlines():
         name, data, *attrs = line.split(':')
         if attrs and metadata is not None:
             metadata[name] = ':'.join(attrs)
@@ -509,7 +619,7 @@ def publish_documents(db, root, key, request, snapshot):
     state = document_state(db, key)
     prior = state['current']
     base, _ = policy(db, key)
-    root = store_root(root, key, base)
+    root = document_location(db, root, key, base)
     previous = document_store(root, key, prior - base) if prior else b''
     if snapshot != previous:
         new = base + int(document_store(root, key, state['latest'] - base, request, snapshot))
@@ -618,6 +728,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
         base, keep = policy(db, key)
         compact = keep and document_state(db, key)['latest'] - base > keep
         cleanup = db.execute('SELECT 1 FROM retired_stores WHERE id=?', (key,)).fetchone()
+        cleanup = cleanup or db.execute('SELECT 1 FROM document_keys WHERE id=? AND retired_base IS NOT NULL',
+                                        (key,)).fetchone()
     if compact:
         retain(root, key, revision)
     elif cleanup:
@@ -667,9 +779,9 @@ if __name__ == '__main__':
     commands = parser.add_subparsers(dest='action', required=True)
     for action in ('encrypt-catalog', 'rotate-key', 'key-status'):
         commands.add_parser(action)
-    for action in ('install', 'update', 'rollback', 'run', 'list', 'recover', 'history', 'restore', 'retain', 'backups', 'restore-backup', 'backup-policy', 'pin-backup', 'unpin-backup'):
+    for action in ('install', 'update', 'rollback', 'run', 'list', 'recover', 'history', 'restore', 'retain', 'backups', 'restore-backup', 'backup-policy', 'pin-backup', 'unpin-backup', 'encrypt-documents'):
         cmd = commands.add_parser(action)
-        if action in ('update', 'rollback', 'run', 'history', 'restore', 'retain', 'backups', 'restore-backup', 'backup-policy', 'pin-backup', 'unpin-backup'):
+        if action in ('update', 'rollback', 'run', 'history', 'restore', 'retain', 'backups', 'restore-backup', 'backup-policy', 'pin-backup', 'unpin-backup', 'encrypt-documents'):
             cmd.add_argument('key')
             cmd.add_argument('revision', type=int)
         if action == 'history':
@@ -701,7 +813,8 @@ if __name__ == '__main__':
     action = args.pop('action')
     if action == 'key-status':
         with catalog(args['root']) as db:
-            print(json.dumps(dict(key_id=db.key_id)))
+            protected = [row[0] for row in db.execute('SELECT id FROM document_keys ORDER BY id')]
+            print(json.dumps(dict(key_id=db.key_id, encrypted_documents=protected)))
     elif action in ('encrypt-catalog', 'rotate-key'):
         print(json.dumps(encrypt_catalog(args['root'], rotate=action == 'rotate-key')))
     elif action == 'list':
@@ -714,6 +827,8 @@ if __name__ == '__main__':
         print(json.dumps(restore(**args)))
     elif action == 'backups':
         print(json.dumps(backups(**args)))
+    elif action == 'encrypt-documents':
+        print(json.dumps(encrypt_documents(**args)))
     elif action in ('backup-policy', 'pin-backup', 'unpin-backup'):
         print(json.dumps(configure_backups(**args, pin=action == 'pin-backup')))
     elif action == 'restore-backup':
