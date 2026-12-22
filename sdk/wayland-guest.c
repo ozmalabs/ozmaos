@@ -518,7 +518,11 @@ static int input(void *timer) {
       if (!mask)
         drag = NULL;
     }
-    if (strcmp(line, "none"))
+    if (!strcmp(line,"close")) {
+      struct window *front=stack[count-1];
+      if(front->popup)xdg_popup_send_popup_done(front->top);
+      else xdg_toplevel_send_close(front->top);
+    } else if (strcmp(line, "none"))
       seat_input(line);
   }
   if (dirty && count)

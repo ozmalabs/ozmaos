@@ -23,9 +23,65 @@ catalog_api = runpy.run_path(str(Path(__file__).with_name('appimage_catalog.py')
 @unittest.skipUnless(all(os.getenv(k) for k in ('APPIMAGE_TEST_RUNTIME', 'OZMA_KERNEL', 'OZMA_BUSYBOX')),
                      'requires trusted x86-64 kernel, static BusyBox and AppImage runtime')
 class Guest(unittest.TestCase):
+    def test_stream_port(self):
+        # Substitute only pw-cat; exercise both QEMU port directions with real pipes.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            tree = work / 'app'
+            tree.mkdir()
+            script = tree / 'AppRun'
+            script.write_text('''#!/bin/sh
+set -eu
+if test -x /bin/ozma-stream-play; then
+    printf "abcd" | /bin/ozma-stream-play
+else
+    test "$(/bin/ozma-stream-record | /bin/busybox head -c 4)" = abcd
+fi
+''')
+            script.chmod(0o755)
+            subprocess.run(['mksquashfs', tree, work/'fs', '-quiet', '-no-progress', '-processors', '1'], check=True)
+            image = work / 'image'
+            image.write_bytes(Path(os.environ['APPIMAGE_TEST_RUNTIME']).read_bytes() + (work/'fs').read_bytes())
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            pack = work / 'pack'
+            head = import_appimage(image, pack, sha256=digest, architecture='x86_64')['generation']
+            spawn = subprocess.Popen
+            calls = []
+            def mock_device(args, **kwargs):
+                if str(args[0]) == '/usr/bin/pw-cat':
+                    calls.append(args[1])
+                    if args[1] == '--record':
+                        return spawn(['/usr/bin/printf','abcd'], **kwargs)
+                    return spawn(['/usr/bin/dd','bs=4','count=1',f'of={work}/output'], **kwargs)
+                return spawn(args, **kwargs)
+            with patch.object(subprocess, 'Popen', side_effect=mock_device):
+                for incoming in (True, False):
+                    run(pack, head, digest, os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'],
+                        stream_input=incoming, stream_output=not incoming)
+            self.assertEqual(calls, ['--record', '--playback'])
+            self.assertEqual((work/'output').read_bytes(), b'abcd')
+
     @unittest.skipUnless(os.getenv('OZMA_WAYLAND_CLIENT'), 'requires unmodified weston-simple-shm')
     def test_wayland_client(self):
         self.wayland_fixture(Path(os.environ['OZMA_WAYLAND_CLIENT']), False)
+
+    @unittest.skipUnless(os.getenv('OZMA_SIGNED_RUNTIME_TEST'), 'requires trusted all profile')
+    def test_signed_runtime(self):
+        from ozma_sdk.ozmapack_runtime import capture
+        from ozma_sdk.ozmapack import Package
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        with tempfile.TemporaryDirectory() as tmp:
+            path, pub = Path(tmp)/'runtime', Path(tmp)/'pub'
+            key = Ed25519PrivateKey.generate()
+            pub.write_bytes(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
+            with Package.create(path) as pack:
+                capture(pack, Path(__file__).resolve().parents[1]/'target/wayland-runtime',
+                        version='50', profile='all', arch='x86_64', private_key=key)
+                head = pack.head
+            with patch.dict(os.environ, OZMA_RUNTIME_PACK=str(path), OZMA_RUNTIME_HEAD=head,
+                            OZMA_RUNTIME_KEY=str(pub), OZMA_RUNTIME_VERSION='50', OZMA_RUNTIME_PROFILE='all'):
+                self.wayland_fixture(Path(os.environ['OZMA_WAYLAND_CLIENT']), False)
 
     @unittest.skipUnless(os.getenv('OZMA_WAYLAND_CLIENT'), 'requires built Wayland fixture')
     def test_wayland_seat(self):
@@ -72,7 +128,15 @@ class Guest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'grant-free'):
             run(None,None,None,None,None,foreign=('snap','bin/test'), microphone='private.wav')
 
-    def wayland_fixture(self, client, input_test, toolkit=None, grab=False):
+    @unittest.skipUnless(os.getenv('OZMA_XFCE_ROOT'), 'requires XFCE fixtures')
+    def test_mousepad_edit_reopen(self):
+        self.wayland_fixture(Path(os.environ['OZMA_XFCE_ROOT'])/'usr/bin/mousepad', False, 'mousepad', interactive=True)
+
+    @unittest.skipUnless(os.getenv('OZMA_XFCE_ROOT'), 'requires XFCE fixtures')
+    def test_thunar_rename(self):
+        self.wayland_fixture(Path(os.environ['OZMA_XFCE_ROOT'])/'usr/bin/thunar', False, 'thunar', interactive=True)
+
+    def wayland_fixture(self, client, input_test, toolkit=None, grab=False, interactive=False):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             tree = work / 'AppDir'
@@ -115,6 +179,10 @@ wait "$pid"
                     setup = 'export LD_LIBRARY_PATH="${0%/*}" GSETTINGS_SCHEMA_DIR="${0%/*}"\n'
                     args = '--disable-server' if toolkit=='mousepad' else '/tmp/home/Documents'
                 script.write_text('#!/bin/sh\n' + setup + '"${0%/*}/client" ' + args + ' &\npid=$!\n/bin/busybox sleep 15\n/bin/busybox kill -TERM "$pid" || exit 55\nwait "$pid"\nexit 0\n')
+                if interactive:
+                    if toolkit == 'mousepad':
+                        args += ' /tmp/home/Documents/note'
+                    script.write_text('#!/bin/sh\n' + setup + 'exec "${0%/*}/client" ' + args + '\n')
             script.chmod(0o755)
             subprocess.run(['mksquashfs', tree, work / 'fs', '-quiet', '-no-progress', '-processors', '1'], check=True)
             image = work / 'app'
@@ -126,6 +194,47 @@ wait "$pid"
             key = catalog_api['select'](root, source=pack, generation=generation, digest=digest)['id']
             display = work / 'display'
             display.mkdir(mode=0o700)
+            if interactive:
+                portal = runpy.run_path(str(Path(__file__).with_name('appimage_portal.py')))
+                seed = work / 'seed'
+                seed.write_bytes(b'initial')
+                portal['import_document'](root,key,1,'note',seed)
+                def interact(reopen):
+                    deadline=time.monotonic()+50
+                    while not (display/'frame.ppm').exists():
+                        if time.monotonic()>deadline:
+                            raise TimeoutError('no first frame')
+                        time.sleep(.05)
+                    time.sleep(1.5)
+                    with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as sender:
+                        sender.settimeout(3)
+                        def send(line):
+                            sender.sendto((line+'\n').encode(),str(display/'input.sock'))
+                            time.sleep(.10)
+                        def press(*keys):
+                            for name in keys: send('key down '+name)
+                            for name in reversed(keys): send('key up '+name)
+                        if toolkit=='thunar':
+                            press('Control_L','a');press('F2');time.sleep(1)
+                        press('Control_L','a')
+                        for char in ('again' if reopen else 'ozma'): press(char)
+                        if toolkit=='mousepad':press('Control_L','s')
+                        else:press('Return')
+                        time.sleep(2)
+                        send('close')
+                for reopen in ([False,True] if toolkit=='mousepad' else [False]):
+                    (display/'frame.ppm').unlink(missing_ok=True)
+                    with ThreadPoolExecutor(1) as pool:
+                        job=pool.submit(interact,reopen)
+                        catalog_api['launch'](root,key,1,os.environ['OZMA_KERNEL'],os.environ['OZMA_BUSYBOX'],
+                                              display_dir=display,wayland=True,session_seconds=45)
+                        job.result()
+                    with catalog_api['catalog'](root) as db:
+                        rev=catalog_api['document_revision'](db,key)
+                        files=catalog_api['read_documents'](root,key,rev,db)
+                    if toolkit=='thunar':self.assertEqual(files,{'ozma':b'initial'})
+                    else:self.assertEqual(files['note'].strip(),b'again' if reopen else b'ozma')
+                return
             spawn = subprocess.run
             def inject(args, **kwargs):
                 if input_test and Path(args[0]).name == 'appimage-guest' and args[1] not in ('documents','sealed-documents'):

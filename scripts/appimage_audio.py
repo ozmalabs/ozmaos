@@ -1,9 +1,7 @@
 """Explicit, bounded AppImage audio staging and virtio-stream broker.
 
-This is file-backed PCM only: it never opens a host sound device or invokes
-an audio subsystem.  The caller must separately grant microphone input by
-passing a WAV path.  Speaker data received from the guest is capped and saved
-to an exclusive WAV for later playback by an explicitly authorized caller.
+WAV input/output and live PipeWire permissions are independent. Only explicit
+device options can start a host capture or playback process.
 """
 
 from contextlib import contextmanager
@@ -44,6 +42,38 @@ done
 '''
 RECORD = r'''#!/bin/sh
 exec /bin/busybox tail -c +45 /microphone.wav
+'''
+
+# The stream socket uses the same bounded decimal-length framing in both
+# directions. STREAM_RECORD receives host microphone PCM; STREAM_PLAY sends
+# guest PCM to the explicitly enabled host playback endpoint.
+STREAM_RECORD = r'''#!/bin/sh
+set -eu
+exec 3<>/dev/ozstream
+printf 'ready\n' >&3
+while :; do
+    IFS= read -r -t 3 n <&3 || exit 0
+    case "$n" in ''|*[!0-9]*) exit 1;; esac
+    test "$n" -gt 0 && test "$n" -le 4096 || exit 1
+    /bin/busybox head -c "$n" <&3
+    printf 'ok\n' >&3
+done
+'''
+STREAM_PLAY = r'''#!/bin/sh
+set -eu
+tmp=$(/bin/busybox mktemp /tmp/audio.XXXXXX)
+trap '/bin/busybox rm -f "$tmp"' EXIT
+exec 3<>/dev/ozstream
+printf 'ready\n' >&3
+while :; do
+    /bin/busybox head -c 4096 > "$tmp"
+    n=$(/bin/busybox wc -c < "$tmp")
+    test "$n" -gt 0 || exit 0
+    printf '%s\n' "$n" >&3
+    /bin/busybox cat "$tmp" >&3
+    IFS= read -r -t 3 ack <&3
+    test "$ack" = ok || exit 1
+done
 '''
 
 def _wav(path: Path):
@@ -92,9 +122,9 @@ def stage(root, microphone: Path | None, speaker: Path | None):
     return staged
 
 
-def _read_exact(conn, size):
+def _read_exact(conn, size, timeout=3):
     data = bytearray()
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + timeout
     while len(data) < size:
         if time.monotonic() >= deadline:
             raise TimeoutError('audio receive deadline')
@@ -103,6 +133,145 @@ def _read_exact(conn, size):
             raise ValueError('truncated audio frame')
         data.extend(part)
     return bytes(data)
+
+
+@contextmanager
+def stream_channel(tmp, stream_input=False, stream_output=False):
+    """Expose bounded live PCM on audio-stream.sock.
+
+    Input means host microphone -> guest; output means guest -> host speakers.
+    Each direction is an explicit opt-in. `pw-cat` is spawned only for an
+    enabled direction, with fixed format, bounded lifetime and no shell.
+    """
+    if type(stream_input) is not bool or type(stream_output) is not bool:
+        raise ValueError('stream flags must be booleans')
+    if stream_input and stream_output:
+        raise ValueError('enable exactly one stream direction')
+    if not (stream_input or stream_output):
+        yield
+        return
+    share = Path(tmp) / 'audio-stream.sock'
+    if share.exists() or share.is_symlink():
+        raise FileExistsError(share)
+    done = threading.Event()
+    failures = []
+    processes = []
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(share))
+        share.chmod(0o600)
+        listener.listen(1)
+        listener.settimeout(.2)
+
+        def broker():
+            conn = None
+            try:
+                while not done.is_set():
+                    try:
+                        conn, _ = listener.accept()
+                        break
+                    except TimeoutError:
+                        continue
+                if conn is None:
+                    return
+                with conn:
+                    # QEMU may take a while to launch the guest helper; do not
+                    # open capture/playback until its explicit ready marker.
+                    conn.settimeout(.2)
+                    while not done.is_set():
+                        try:
+                            first = conn.recv(1)
+                            break
+                        except TimeoutError:
+                            continue
+                    else:
+                        return
+                    if not first:
+                        return
+                    conn.settimeout(3)
+                    if first + _read_exact(conn, 5) != b'ready\n':
+                        raise ValueError('stream guest did not send ready handshake')
+                    if done.is_set():
+                        return
+                    if stream_input:
+                        mic = subprocess.Popen(['/usr/bin/pw-cat', '--record', '--format', 's16', '--rate', str(RATE), '--channels', '1', '-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                        processes.append(mic)
+                    if stream_output:
+                        out = subprocess.Popen(['/usr/bin/pw-cat', '--playback', '--format', 's16', '--rate', str(RATE), '--channels', '1', '-'], stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                        processes.append(out)
+                    timer = threading.Timer(MAX_SECONDS, lambda: [p.terminate() for p in processes])
+                    timer.daemon = True
+                    timer.start()
+                    sent = received = 0
+                    deadline = time.monotonic() + MAX_SECONDS
+                    while not done.is_set():
+                        if time.monotonic() >= deadline:
+                            break
+                        if stream_input:
+                            chunk = mic.stdout.read(MAX_FRAME)
+                            if not chunk:
+                                break
+                            chunk = chunk[:len(chunk) - len(chunk) % 2]
+                            if not chunk:
+                                continue
+                            if sent + len(chunk) > MAX_PCM:
+                                raise ValueError('stream input exceeds audio bound')
+                            conn.sendall(str(len(chunk)).encode() + b'\n' + chunk)
+                            try:
+                                ack = _read_exact(conn, 3)
+                            except ValueError:
+                                break
+                            if ack != b'ok\n':
+                                raise ValueError('invalid stream acknowledgement')
+                            sent += len(chunk)
+                        else:
+                            line = bytearray()
+                            try:
+                                while len(line) < 5 and not line.endswith(b'\n'):
+                                    line.extend(_read_exact(conn, 1))
+                            except ValueError:
+                                if not line:
+                                    break
+                                raise
+                            if not line.endswith(b'\n') or not line[:-1].isdigit():
+                                raise ValueError('invalid stream frame')
+                            length = int(line[:-1])
+                            if not 0 < length <= MAX_FRAME or length % 2 or received + length > MAX_PCM:
+                                raise ValueError('stream frame outside bounds')
+                            data = _read_exact(conn, length)
+                            out.stdin.write(data); out.stdin.flush()
+                            conn.sendall(b'ok\n')
+                            received += length
+            except (OSError, ValueError, TimeoutError) as exc:
+                if not done.is_set():
+                    failures.append(exc)
+            finally:
+                if 'timer' in locals():
+                    timer.cancel()
+                for proc in processes:
+                    proc.terminate()
+
+        worker = threading.Thread(target=broker, daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            done.set()
+            # Closing the listener and subprocess pipes bounds shutdown even
+            # when a guest stops mid-frame.
+            for proc in processes:
+                proc.terminate()
+            worker.join(timeout=4)
+            for proc in processes:
+                try: proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    proc.kill(); proc.wait()
+                for pipe in (proc.stdout, proc.stdin):
+                    if pipe:
+                        try: pipe.close()
+                        except (OSError, ValueError): pass
+            share.unlink(missing_ok=True)
+    if failures:
+        raise failures[0]
 
 
 @contextmanager

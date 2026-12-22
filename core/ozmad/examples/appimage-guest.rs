@@ -387,6 +387,107 @@ fn claim_service(
     Ok(None)
 }
 
+/// Create a new catalog installation. The transaction is intentionally limited
+/// to the fresh-install path: updates and retained-install approvals stay in Python.
+#[cfg(feature = "sqlite-provider")]
+fn select_fresh(
+    root: &Path,
+    generation: &str,
+    digest: &str,
+    details: Option<&str>,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+    if generation.len() != 64
+        || !generation
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err("invalid generation or digest".into());
+    }
+    let mut db = Connection::open_with_flags(
+        root.join("catalog.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(std::time::Duration::from_secs(3))?;
+    db.execute_batch("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Match catalog() initialization's tables/constraints; don't silently create
+    // a partial schema in a database that has not been initialized by the host.
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='installs')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err("catalog schema is not initialized".into());
+    }
+    // Recheck under the write lock: garbage collection could have run after staging.
+    let mut staged = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join(format!("{generation}.pack")))?;
+    let file = staged.metadata()?;
+    if !file.is_file() || file.mode() & 0o222 != 0 || file.uid() != unsafe { libc::geteuid() } {
+        return Err("missing immutable staged pack".into());
+    }
+    let expected: String = tx.query_row(
+        "SELECT digest FROM managed_packs WHERE generation=?1 AND device=?2 AND inode=?3",
+        (generation, file.dev(), file.ino()),
+        |row| row.get(0),
+    )?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut staged, &mut hash)?;
+    if format!("{:x}", hash.finalize()) != expected {
+        return Err("staged pack changed".into());
+    }
+    if let Some(details) = details {
+        let value: serde_json::Value = serde_json::from_str(details)?;
+        validate_details(&value)?;
+    }
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let id = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if let Some(details) = details {
+        tx.execute(
+            "INSERT INTO display_metadata(id,generation,details) VALUES(?1,?2,?3)",
+            (&id, generation, details),
+        )?;
+    }
+    tx.execute("INSERT INTO installs(id,revision,generation,digest,previous_generation,previous_digest) VALUES(?1,1,?2,?3,NULL,NULL)", (&id,generation,digest))?;
+    tx.commit()?;
+    Ok(
+        serde_json::json!({"id":id,"revision":1,"generation":generation,"digest":digest,"previous_generation":null,"previous_digest":null}),
+    )
+}
+
+#[cfg(feature = "sqlite-provider")]
+fn validate_details(v: &serde_json::Value) -> Result<(), Box<dyn std::error::Error>> {
+    let obj = v.as_object().ok_or("metadata must be an object")?;
+    if obj
+        .keys()
+        .any(|k| !["name", "version", "publisher", "icon", "verification"].contains(&k.as_str()))
+    {
+        return Err("invalid metadata fields".into());
+    }
+    for k in ["name", "version", "publisher", "icon", "verification"] {
+        let s = obj
+            .get(k)
+            .and_then(|x| x.as_str())
+            .ok_or("invalid metadata field")?;
+        if s.chars().count() > if k == "icon" { 400_000 } else { 160 } {
+            return Err("metadata field too long".into());
+        }
+    }
+    if v["verification"] != "Unverified operator-supplied metadata" {
+        return Err("invalid metadata verification".into());
+    }
+    Ok(())
+}
+
 #[cfg(feature = "sqlite-provider")]
 fn scheduler_cli(args: &[std::ffi::OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     if args.first().is_none_or(|a| a != "scheduler-claim") {
@@ -449,6 +550,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(feature = "sqlite-provider")]
     if scheduler_cli(&args)? {
+        return Ok(());
+    }
+    #[cfg(feature = "sqlite-provider")]
+    if args.first().is_some_and(|a| a == "select-fresh") {
+        let [_, root, generation, digest, details @ ..] = args.as_slice() else {
+            return Err("usage: select-fresh CATALOG_ROOT GENERATION DIGEST [DETAILS_JSON]".into());
+        };
+        let root = Path::new(root);
+        let meta = fs::symlink_metadata(root)?;
+        if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+            return Err("unsafe catalog root".into());
+        }
+        let generation = generation.to_str().ok_or("invalid generation")?;
+        let digest = digest.to_str().ok_or("invalid digest")?;
+        if details.len() > 1 {
+            return Err("too many details arguments".into());
+        }
+        let input = if details.first().is_some_and(|s| s == "-") {
+            let mut body = String::new();
+            std::io::stdin()
+                .take(512 * 1024)
+                .read_to_string(&mut body)?;
+            Some(body)
+        } else {
+            None
+        };
+        let details = input.as_deref().or(details
+            .first()
+            .map(|s| s.to_str().ok_or("invalid details"))
+            .transpose()?);
+        serde_json::to_writer(
+            std::io::stdout().lock(),
+            &select_fresh(root, generation, digest, details)?,
+        )?;
+        println!();
         return Ok(());
     }
     if restart_cli(&args)? {
@@ -634,6 +770,60 @@ mod tests {
         apply_change, encode_change, restart_delay, restart_status, settings, valid_snapshot,
         HEADER,
     };
+
+    #[cfg(feature = "sqlite-provider")]
+    #[test]
+    fn fresh_selection_is_atomic_and_never_replaces_existing_rows() {
+        use rusqlite::Connection;
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::PermissionsExt;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ozma-select-{}-{stamp}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let db = Connection::open(dir.join("catalog.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE installs(id TEXT PRIMARY KEY,revision INTEGER NOT NULL,generation TEXT NOT NULL,digest TEXT NOT NULL,previous_generation TEXT,previous_digest TEXT);
+            CREATE TABLE display_metadata(id TEXT,generation TEXT,details TEXT,PRIMARY KEY(id,generation));").unwrap();
+        drop(db);
+        let generation = "a".repeat(64);
+        let digest = "b".repeat(64);
+        let path = dir.join(format!("{generation}.pack"));
+        assert!(super::select_fresh(&dir, &generation, &digest, None).is_err());
+        std::fs::File::create(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let db = Connection::open(dir.join("catalog.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE managed_packs(generation TEXT, device INTEGER, inode INTEGER, digest TEXT);").unwrap();
+        let st = path.metadata().unwrap();
+        db.execute(
+            "INSERT INTO managed_packs VALUES (?,?,?,?)",
+            (
+                &generation,
+                st.dev(),
+                st.ino(),
+                format!("{:x}", Sha256::digest([])),
+            ),
+        )
+        .unwrap();
+        drop(db);
+        let details = r#"{"name":"Example","version":"1","publisher":"","icon":"","verification":"Unverified operator-supplied metadata"}"#;
+        let first = super::select_fresh(&dir, &generation, &digest, Some(details)).unwrap();
+        assert_eq!(first["revision"], 1);
+        assert_eq!(first["id"].as_str().unwrap().len(), 32);
+        assert!(super::select_fresh(&dir, &generation, &digest, Some("{}")).is_err());
+        let db = Connection::open(dir.join("catalog.sqlite")).unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM installs", [], |r| r.get(0))
+            .unwrap();
+        let metadata: i64 = db
+            .query_row("SELECT count(*) FROM display_metadata", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((count, metadata), (1, 1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(feature = "sqlite-provider")]
     #[test]

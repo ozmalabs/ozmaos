@@ -126,6 +126,7 @@ def view(directory: Path, title: str) -> None:
 
     window.bind('<KeyPress>', lambda e: key(e, 'down'))
     window.bind('<KeyRelease>', lambda e: key(e, 'up'))
+    window.bind('<Alt-F4>', lambda e: send('close\n'))
     canvas.bind('<Motion>', mouse)
     for button in (1, 2, 3):
         canvas.bind(f'<ButtonPress-{button}>', button_down)

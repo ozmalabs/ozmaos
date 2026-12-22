@@ -143,6 +143,15 @@ The experimental artifact digest is SHA-256 of the complete distributed
 
 ## Qualification order
 
+`scripts/appimage_update_gate.py preflight` accepts `--catalog`, `--plans`
+(absolute private directory), `--current`, `--target`, `--approved-json`
+(array of exact Core generations), `--profiles-json` (installed app generation
+to supported profiles), and `--runtime-profile`. Run `verify` with the plan
+ID, catalog and policy inputs immediately before a trial. Running guests,
+pending launches or changed application selections invalidate the check.
+`cancel` and `commit-marker` record plan disposition only. The check provides
+no persistent admission lock, boot authorization, migration or rollback.
+
 For slow TCG hosts the smoke runner accepts `--timeout SECONDS` (1–120 per
 case, default 14). The markers for trial, fallback and dual rejection are
 unchanged. This option has no effect on installed boot policy.

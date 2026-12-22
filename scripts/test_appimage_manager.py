@@ -10,6 +10,74 @@ import test_appimage_catalog as catalog
 
 @unittest.skipUnless(os.getenv('DISPLAY') and os.getenv('APPIMAGE_TEST_RUNTIME'), 'needs display and AppImage fixture')
 class Manager(unittest.TestCase):
+    def test_graphical_launch_reattach_and_cleanup(self):
+        fixture = catalog.Catalog('test_selection')
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        window = manager.tk.Tk()
+        errors = []
+        launches = []
+
+        class Process:
+            def __init__(self, *args, **kwargs):
+                self.args, self.kwargs, self.returncode = args, kwargs, None
+                launches.append(self)
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+        def invoke(parent, title):
+            button, = [w for w in parent.winfo_children() if w.winfo_class() == 'TButton' and w.cget('text') == title]
+            button.invoke()
+
+        def interact():
+            try:
+                table = window.winfo_children()[0]
+                table.insert('', 'end', iid=fixture.key, text='fixture')
+                table.set(fixture.key, 'revision', '1')
+                table.selection_set(fixture.key)
+                with (patch.object(manager.simpledialog, 'askinteger', return_value=120),
+                      patch.object(manager.messagebox, 'askyesno', side_effect=[False, False, True]),
+                      patch.object(manager.subprocess, 'Popen', side_effect=Process)):
+                    invoke(window, 'Run graphically')
+                    self.assertEqual(len(launches), 2)
+                    run_args = launches[0].args[0]
+                    self.assertIn('--wayland', run_args)
+                    self.assertIn('--display-dir', run_args)
+                    display = run_args[run_args.index('--display-dir') + 1]
+                    self.assertTrue(os.path.isdir(display))
+                    launches[1].returncode = 0
+                    invoke(window, 'Switch to app')
+                    self.assertEqual(len(launches), 3)
+                    self.assertEqual(launches[2].args[0][-1], display)
+                    self.assertEqual(launches[0].kwargs['stderr'], manager.subprocess.DEVNULL)
+                    self.assertEqual(launches[2].kwargs['stderr'], manager.subprocess.DEVNULL)
+                    launches[0].returncode = 0
+                    def finish():
+                        self.assertFalse(os.path.exists(display))
+                        window.destroy()
+                    window.after(2600, finish)
+            except Exception as exc:
+                errors.append(str(exc))
+                window.destroy()
+
+        window.after(100, interact)
+        with (patch.object(sys, 'argv', ['manager', str(fixture.root)]),
+              patch.object(manager.tk, 'Tk', return_value=window),
+              patch.dict(os.environ, {'OZMA_KERNEL': '/approved/kernel', 'OZMA_BUSYBOX': '/approved/busybox'}),
+              patch.object(manager.subprocess, 'run', side_effect=lambda *a, **k: type('Reply', (),
+                  {'returncode': 0, 'stdout': '[]', 'stderr': ''})()),
+              patch.object(manager.messagebox, 'showerror', side_effect=lambda *a, **k: errors.append(a))):
+            manager.main()
+        self.assertFalse(errors, errors)
+        self.assertTrue(all(p.poll() is None or p.returncode is not None for p in launches))
+
     def test_install_and_policies(self):
         fixture = catalog.Catalog('test_selection')
         self.addCleanup(fixture.doCleanups)

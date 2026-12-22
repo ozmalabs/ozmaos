@@ -1106,7 +1106,10 @@ trusted** extracted distribution tree containing Mousepad, Thunar, their librari
 and schemas. The fixture builder uses `ldd` on those trusted binaries; never
 point it at user-supplied images. It also requires host GTKSourceView 4,
 `glib-compile-schemas`, and the remaining system dependencies. These smoke
-tests check rendering only. They do not exercise interactive edits or navigation.
+tests check rendering. The separate `test_mousepad_edit_reopen` and
+`test_thunar_rename` fixtures send key events and request a window close.
+They inspect the published document after each VM exits: Mousepad saves twice
+across two boots, and Thunar renames the file while preserving its bytes.
 Set `OZMA_EXTENDED_TEST=1` to run Weston for 28 seconds with a 45-second policy.
 
 ### Optional OpenGL presentation
@@ -1155,7 +1158,13 @@ For actual ALSA devices, `--record-microphone-seconds N` explicitly pre-records
 plays the result with `aplay` after the run. These alternatives use temporary
 clips under `/dev/shm`. Input is captured before launch and may be recorded
 even if launch later fails. Use low output volume for untrusted content.
-There is no live capture, PipeWire passthrough or automatic device permission.
+For a single live direction, `run --stream-input` enables `/bin/ozma-stream-record`
+and `run --stream-output` enables `/bin/ozma-stream-play`. These flags permit
+the entire VM to access the corresponding default PipeWire device via `pw-cat`.
+Virtio port 4 uses a ready handshake, bounded PCM frames and acknowledgements.
+The broker starts the process on the handshake and limits it to 60 seconds.
+The guest has no PipeWire socket. Tests substitute host processes for both
+devices; the desktop's physical audio path remains unqualified.
 
 The Tk manager's **Import document** picker copies one locally owned regular
 file into a new top-level private document in an idle installation. The
@@ -1163,7 +1172,12 @@ operation checks the selected revision, document version, quota, 32-entry
 limit and 256 KiB size limit. The restore journal protects publication across
 interruptions. **Export document** saves a selected snapshot file as a new
 0600 host file. Exported bytes are plaintext. Use a private destination.
-These pickers do not expose a host directory or a desktop D-Bus service.
+For session-bus callers, run `python3 scripts/appimage_portal_bus.py "$CATALOG"`
+with dbus-python, PyGObject and GTK 3. `org.ozma.AppImage.DocumentExchange`
+at `/org/ozma/AppImage/DocumentExchange` accepts `ImportDocument` and
+`ExportDocument` with installation ID, uint64 revision and document name.
+The same-UID caller supplies no host path. Each operation prompts the user
+and opens a picker. This is a private API; no guest receives a bus connection.
 
 The release `appimage-guest` binary now decides restart delays and exit outcomes.
 To enable native SQLite dispatch claims, build `cargo build --locked --release
@@ -1173,6 +1187,26 @@ uses an immediate transaction to account for running and pending profiles,
 check installation revisions and record one boot-scoped launch. A missing
 feature fails the request. Python remains the default scheduler and still
 owns migration, recovery, final admission, worker dispatch and guest policy.
+`OZMA_NATIVE_INSTALL=1` separately enables revision-1 creation in Rust. Python
+verifies and publishes the pack and validates display metadata first. Rust
+rechecks the managed file identity and SHA-256 under the catalog write lock
+and inserts metadata and installation together. A failed claim may leave an
+unreferenced managed pack eligible for collection. Updates and reattachment
+continue through Python.
+
+**Run graphically** requires trusted `OZMA_KERNEL` and `OZMA_BUSYBOX` paths.
+Review the session duration and file grants before confirming. **Switch to app**
+reattaches a viewer to the existing local launch. Alt+F4 requests that the
+front guest window close. Supervised Wayland launches report readiness on
+the first published frame and send one close request when stopped. A close
+request can open a save dialog; it does not force termination.
+
+To use a published runtime instead of `target/wayland-runtime`, set all of
+`OZMA_RUNTIME_PACK`, `OZMA_RUNTIME_HEAD`, `OZMA_RUNTIME_KEY` (raw public key
+file), `OZMA_RUNTIME_VERSION` and `OZMA_RUNTIME_PROFILE`. Use independent
+operator pins. Partial configuration fails closed. The SDK verifies the
+x86-64 bundle before guest creation. `OZMA_SIGNED_RUNTIME_TEST=1` exercises
+the combined runtime with an ephemeral signing key.
 
 `python3 scripts/appimage_manager.py "$CATALOG"` opens a separate local
 console to inspect jobs, health and memory, queue or disable snapshot-mode
@@ -1332,7 +1366,20 @@ that socket creation is denied and limits process and descriptor counts.
 No network interface, host filesystem, catalog persistence or transfer grants
 are provided. This supports tiny CLI fixtures, including Store hello-world 29
 and a signed Flatpak app invoking its own runtime script. It does not recreate
-snapd, AppArmor, Flatpak namespaces, extensions, D-Bus, base images or portals.
+snapd, AppArmor, Flatpak namespaces, D-Bus or portals.
+
+For Flatpak `--wayland-display PRIVATE_DIR`, also build the dedicated guard:
+`cc -static -O2 -Wall -Werror -DOZMA_WAYLAND sdk/foreign-guard.c -o target/foreign-guard-wayland`.
+It permits guest-local Unix sockets for Wayland. Signed application and runtime
+scripts started Weston using the development profile's libraries. Explicit
+`--flatpak-extension NAME` projects a pinned direct application extension
+into a new `extensions/` subdirectory. Recursive resolution is unsupported.
+
+For eligible Store chains, `--snap-base PACK HEAD NAME SNAP_ID ASSERTIONS`
+requires a separately pinned base with offline assertions. The guest extracts
+it into `/tmp/base` and exposes `SNAP_BASE` and library paths. This does not
+mount a system root. The paired staging test mocks the assertion helper; only
+the base-free hello-world fixture has run with real Store assertions.
 To reproduce, set `OZMA_FOREIGN_TESTS=1` plus the SDK's Store fixture/helper
 environment variables and run `test_foreign_guest` with the normal VM fixtures.
 

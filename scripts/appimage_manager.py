@@ -1,6 +1,7 @@
 """Local operator console for a trusted AppImage development catalog."""
 import argparse
 import json
+import os
 import runpy
 from pathlib import Path
 import subprocess
@@ -37,6 +38,7 @@ def main():
     status = tk.StringVar()
     ttk.Label(window, textvariable=status).pack(anchor='w')
     active = {}
+    gui_runs = {}
     icons = {}
 
     def command(*parts):
@@ -83,6 +85,17 @@ def main():
                 table.delete(key)
             active.clear()
             active.update(runs)
+            for key, run in list(gui_runs.items()):
+                process, directory, viewer = run
+                if process.poll() is not None:
+                    if viewer.poll() is None:
+                        viewer.terminate()
+                        try:
+                            viewer.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            viewer.kill()
+                    directory.cleanup()
+                    del gui_runs[key]
             status.set(f'{len(installs)} installed · {len(runs)} held · Service launches require ozmad')
         except Exception as error:
             status.set(str(error))
@@ -130,6 +143,74 @@ def main():
                     command('revoke', key, rev, grants[n-1]['grant_id'])
         except Exception as error:
             messagebox.showerror('Application manager', str(error))
+
+    def graphical_run():
+        if not table.selection():
+            return
+        key, = table.selection()
+        rev = table.set(key, 'revision')
+        if key in gui_runs and gui_runs[key][0].poll() is None:
+            process, directory, viewer = gui_runs[key]
+            if viewer.poll() is None:
+                viewer.terminate()
+                viewer.wait(timeout=3)
+            if viewer.poll() is not None:
+                viewer = subprocess.Popen([sys.executable, Path(__file__).with_name('appimage_display.py'),
+                                           str(directory.name)], stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.DEVNULL)
+                gui_runs[key] = (process, directory, viewer)
+            status.set(f'{key} graphical session running · viewer attached')
+            return
+        try:
+            kernel = os.environ.get('OZMA_KERNEL')
+            busybox = os.environ.get('OZMA_BUSYBOX')
+            if not kernel or not busybox:
+                raise ValueError('Set OZMA_KERNEL and OZMA_BUSYBOX to the approved development guest inputs')
+            seconds = simpledialog.askinteger('Session length', 'Graphical session seconds (25–3600):',
+                                               initialvalue=900, minvalue=25, maxvalue=3600)
+            if seconds is None:
+                return
+            paste = None
+            copy_to = None
+            microphone = None
+            speaker = None
+            if messagebox.askyesno('Clipboard access', 'Grant this run one-shot clipboard transfer files?'):
+                paste = filedialog.askopenfilename(title='Choose text file to paste (optional)')
+                copy_to = filedialog.asksaveasfilename(title='Choose new private file for copied text (optional)')
+                if not paste and not copy_to:
+                    paste = copy_to = None
+            if messagebox.askyesno('Audio access', 'Grant this run microphone and/or speaker audio files?'):
+                microphone = filedialog.askopenfilename(title='Choose microphone WAV input (optional)',
+                                                         filetypes=[('WAV audio', '*.wav')])
+                speaker = filedialog.asksaveasfilename(title='Choose new speaker WAV output (optional)',
+                                                        filetypes=[('WAV audio', '*.wav')])
+            if not messagebox.askyesno('Confirm graphical launch',
+                    f'Run approved catalog entry {key} revision {rev} in an isolated graphical session for {seconds}s?\n'
+                    f'Clipboard files: {bool(paste or copy_to)} · Audio files: {bool(microphone or speaker)}'):
+                return
+            directory = tempfile.TemporaryDirectory(prefix='ozma-appimage-display-')
+            display_dir = Path(directory.name)
+            cli_run = [sys.executable, Path(__file__).with_name('appimage_catalog.py'), args.catalog,
+                       'run', key, rev, kernel, busybox, '--approve-dev-guest', '--wayland',
+                       '--session-seconds', str(seconds), '--display-dir', display_dir]
+            if paste:
+                cli_run += ['--paste-file', paste]
+            if copy_to:
+                cli_run += ['--copy-to', copy_to]
+            if paste or copy_to:
+                cli_run += ['--wayland-clipboard']
+            if microphone:
+                cli_run += ['--microphone', microphone]
+            if speaker:
+                cli_run += ['--speaker', speaker]
+            process = subprocess.Popen(list(map(str, cli_run)), stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+            viewer_cmd = [sys.executable, Path(__file__).with_name('appimage_display.py'), str(display_dir)]
+            viewer = subprocess.Popen(viewer_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            gui_runs[key] = (process, directory, viewer)
+            status.set(f'{key} graphical session running · viewer attached')
+        except Exception as error:
+            messagebox.showerror('Graphical launch', str(error))
 
     def install():
         source = filedialog.askopenfilename(title='Choose trusted x86-64 AppImage')
@@ -254,6 +335,8 @@ def main():
                           ('Request stop', 'request-stop'), ('Share document', 'grant'), ('Document permissions', 'shares')]:
         ttk.Button(window, text=title, command=lambda a=action: act(a)).pack(side='left', padx=4, pady=8)
     ttk.Button(window, text='Policies', command=edit_policy).pack(side='left', padx=4, pady=8)
+    ttk.Button(window, text='Run graphically', command=graphical_run).pack(side='left', padx=4, pady=8)
+    ttk.Button(window, text='Switch to app', command=graphical_run).pack(side='left', padx=4, pady=8)
     ttk.Button(window, text='Import document', command=lambda: document_exchange()).pack(side='left', padx=4, pady=8)
     ttk.Button(window, text='Export document', command=lambda: document_exchange(True)).pack(side='left', padx=4, pady=8)
     refresh()
@@ -261,6 +344,12 @@ def main():
         if event.widget is window:
             window.after_cancel(window.refresh_timer)
     window.bind('<Destroy>', cancel_refresh)
+    def close_manager():
+        if any(process.poll() is None for process, _, _ in gui_runs.values()):
+            messagebox.showinfo('Running applications', 'Close active applications with Alt+F4 in their viewers before exiting.')
+            return
+        window.destroy()
+    window.protocol('WM_DELETE_WINDOW', close_manager)
     window.mainloop()
 
 

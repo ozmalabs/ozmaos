@@ -116,7 +116,7 @@ def update(conn, command, width, height, pixels, stop=None):
 
 
 @contextmanager
-def display_channel(tmp, directory):
+def display_channel(tmp, directory, *, ready=None, close_requested=None):
     """Serve display.sock; input datagrams arrive in directory."""
     if directory is None:
         yield
@@ -146,6 +146,7 @@ def display_channel(tmp, directory):
 
         def serve():
             width, height, pixels = WIDTH, HEIGHT, None
+            announced = closing = False
             while not stop.is_set():
                 try:
                     conn, _ = listener.accept()
@@ -184,12 +185,20 @@ def display_channel(tmp, directory):
                                 finally:
                                     temp.unlink(missing_ok=True)
                                 conn.sendall(b'ok\n')
+                                if not announced and ready is not None:
+                                    ready()
+                                    announced = True
                             elif command == b'input\n':
+                                if not closing and close_requested is not None and close_requested():
+                                    conn.sendall(b'close\n')
+                                    closing = True
+                                    conn.settimeout(0.1)
+                                    continue
                                 try:
                                     data = incoming.recv(256)
                                 except BlockingIOError:
                                     data = b''
-                                conn.sendall(data if _valid_input(data, width, height) else b'none\n')
+                                conn.sendall(data if data == b'close\n' or _valid_input(data, width, height) else b'none\n')
                             else:
                                 break
                             conn.settimeout(0.1)

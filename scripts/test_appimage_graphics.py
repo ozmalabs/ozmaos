@@ -13,6 +13,22 @@ spec.loader.exec_module(graphics)
 
 
 class GraphicsChannelTests(unittest.TestCase):
+    def test_first_frame_ready_and_one_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            directory = base / 'display'
+            directory.mkdir(mode=0o700)
+            events = []
+            with graphics.display_channel(base, directory, ready=lambda: events.append('ready'),
+                                          close_requested=lambda: True), self.connect(base) as client:
+                client.settimeout(3)
+                for expected in (b'close\n', b'none\n'):
+                    client.sendall(b'frame\n' + bytes(graphics.RGB_SIZE))
+                    self.assertEqual(client.recv(3), b'ok\n')
+                    client.sendall(b'input\n')
+                    self.assertEqual(client.recv(32), expected)
+            self.assertEqual(events, ['ready'])
+
     def test_evdev_code_bounds(self):
         for packet in (b'code down 1\n', b'code up 255\n'):
             self.assertTrue(graphics._valid_input(packet))

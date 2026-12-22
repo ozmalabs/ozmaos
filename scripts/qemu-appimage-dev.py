@@ -488,6 +488,17 @@ if test -x /bin/ozma-frame; then
     $bb chmod 600 /dev/ozdisplay
     $bb chown 65534:65534 /dev/ozdisplay
 fi
+if test -x /bin/ozma-stream-play || test -x /bin/ozma-stream-record; then
+    count=0
+    until test -c /dev/vport0p4; do
+        count=$((count+1))
+        if test "$count" -gt 100; then echo 'ozma-guest: missing stream port'; $bb poweroff -f; exit 1; fi
+        $bb usleep 20000
+    done
+    $bb ln -s /dev/vport0p4 /dev/ozstream
+    $bb chmod 600 /dev/ozstream
+    $bb chown 65534:65534 /dev/ozstream
+fi
 if test -x /bin/ozma-play; then
     count=0
     until test -c /dev/vport0p3; do
@@ -619,15 +630,25 @@ def staging_parent():
     return parent
 
 
-def stage_foreign(root, pack_path, generation, ecosystem, command):
+def stage_foreign(root, pack_path, generation, ecosystem, command, base=None, extensions=(), *, graphical=False):
     from ozma_sdk.ozmapack_guest import stage
     projection = root.parent / 'projection'
     guard = Path(__file__).resolve().parents[1] / 'target/foreign-guard'
+    if graphical:
+        guard = guard.with_name('foreign-guard-wayland')
     if not guard.is_file() or guard.is_symlink():
         raise RuntimeError('build target/foreign-guard first')
     shutil.copyfile(guard, root / 'bin/foreign-guard')
     (root / 'bin/foreign-guard').chmod(0o755)
-    executable = stage(pack_path, generation, projection, ecosystem, command)
+    if base is not None:
+        if ecosystem != 'snap' or extensions:
+            raise ValueError('base applies only to Snap')
+        from ozma_sdk.ozmapack_snap_base import stage_extended
+        argv = stage_extended(pack_path, generation, projection, command, base=base)
+        (projection / 'base/base.snap').rename(projection / 'base.snap')
+        (projection / 'base').rmdir()
+    else:
+        argv = [stage(pack_path, generation, projection, ecosystem, command, extensions=extensions)]
     for item in projection.iterdir():
         item.rename(root / item.name)
     for base in ('app','usr'):
@@ -646,18 +667,22 @@ def stage_foreign(root, pack_path, generation, ecosystem, command):
             builder['_copy'](dependency, root)
         shutil.copyfile(extractor, root / 'bin/unsquashfs')
         (root / 'bin/unsquashfs').chmod(0o755)
+        if (root / 'base.snap').exists():
+            script += ('/bin/unsquashfs -strict-errors -processors 1 -no-xattrs -dest /tmp/base /base.snap\n'
+                       'export SNAP_BASE=/tmp/base LD_LIBRARY_PATH=/tmp/base/usr/lib/x86_64-linux-gnu:/tmp/base/lib/x86_64-linux-gnu\n')
         script += ('/bin/unsquashfs -strict-errors -processors 1 -no-xattrs -dest /tmp/snap /image.snap\n'
                    'export SNAP=/tmp/snap SNAP_USER_DATA=/tmp/home PATH=/tmp/snap/bin:/bin\n')
     else:
         script += 'export PATH=/app/bin:/usr/bin:/bin LD_LIBRARY_PATH=/app/lib:/usr/lib\n'
     # SDK validates every path component; quote independently at this shell boundary.
     import shlex
-    (root / 'image').write_text(script + 'exec ' + shlex.quote(executable) + '\n')
+    (root / 'image').write_text(script + 'exec ' + shlex.join(argv) + '\n')
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, foreign=None):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, foreign=None, stream_input=False, stream_output=False):
     if foreign is not None and (any(v is not None for v in (installation, reserve, settings, documents, shared,
-            display_dir, paste_file, copy_to, microphone, speaker, checkpoint, guest_group)) or live_mount or wayland):
+            paste_file, copy_to, microphone, speaker, checkpoint, guest_group)) or live_mount or stream_input or stream_output
+            or (display_dir is not None and (not wayland or foreign[0] != 'flatpak'))):
         raise ValueError('foreign development guests require an isolated grant-free launch')
     if session_seconds is not None and (type(session_seconds) is not int or not 25 <= session_seconds <= 3600 or not installation or not wayland):
         raise ValueError('extended sessions require a Wayland installation and 25..3600 seconds')
@@ -693,7 +718,7 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             (root / name).mkdir(parents=True, mode=0o755)
             (root / name).chmod(0o755)
         if foreign is not None:
-            stage_foreign(root, pack_path, generation, *foreign)
+            stage_foreign(root, pack_path, generation, *foreign, graphical=wayland)
         else:
             with Package.open(pack_path) as pack:
                 stage_guest_image(pack, root / 'image', generation=generation, sha256=sha256,
@@ -715,6 +740,16 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         (root / 'init').write_text(init)
         if wayland:
             runtime = Path(__file__).resolve().parents[1] / 'target/wayland-runtime'
+            pins = [os.getenv('OZMA_RUNTIME_' + k) for k in ('PACK', 'HEAD', 'KEY', 'VERSION', 'PROFILE')]
+            if any(p is not None for p in pins):
+                if not all(pins):
+                    raise ValueError('signed runtime requires pack, head, key, version and profile')
+                from ozma_sdk.ozmapack_runtime import stage
+                bundle, head, key, version, profile = pins
+                with Package.open(bundle) as signed:
+                    signed.verify(expected=head)
+                    runtime = stage(signed, Path(tmp) / 'signed-runtime', public_key=Path(key).read_bytes(),
+                                    version=version, profile=profile, arch='x86_64', at=head)
             if not (runtime / 'bin/ozma-wayland').is_file():
                 raise RuntimeError('run scripts/build-wayland-guest.py first')
             for item in runtime.rglob('*'):
@@ -742,6 +777,11 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             (root / 'bin/ozma-wait-stop').write_text(WAIT_STOP)
             (root / 'bin/ozma-wait-stop').chmod(0o755)
         audio = runpy.run_path(str(Path(__file__).with_name('appimage_audio.py')))
+        for helper, enabled in [('play', stream_output), ('record', stream_input)]:
+            if enabled:
+                path = root / ('bin/ozma-stream-' + helper)
+                path.write_text(audio['STREAM_' + helper.upper()])
+                path.chmod(0o755)
         if microphone is not None or speaker is not None:
             staged = audio['stage'](Path(tmp), microphone, speaker)
             if microphone is not None:
@@ -849,8 +889,11 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         if installation is not None:
             command.append(installation)
         with (save_channel(tmp, checkpoint, live_mount, documents, settings, metadata, quota),
-              share_channel(tmp, writable, shared_commit, shared_refresh), graphics['display_channel'](tmp, display_dir),
+              share_channel(tmp, writable, shared_commit, shared_refresh),
+              graphics['display_channel'](tmp, display_dir, ready=ready_notify if wayland else None,
+                                          close_requested=stop_requested if wayland else None),
               audio['speaker_channel'](tmp, speaker),
+              audio['stream_channel'](tmp, stream_input, stream_output),
               channel['clipboard_channel'](tmp, paste, copy_to)):
             if reserve is not None:
                 receipt_args, on_stopped = reserve()

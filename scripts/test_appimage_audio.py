@@ -17,6 +17,43 @@ def wav(pcm):
 
 
 class AudioTests(unittest.TestCase):
+    def test_stream_rejects_two_directions(self):
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                with audio.stream_channel(td, True, True): pass
+
+    def test_stream_output_is_opt_in_bounded_and_uses_pw_cat(self):
+        class Pipe:
+            def __init__(self): self.data = bytearray()
+            def write(self, data): self.data.extend(data)
+            def flush(self): pass
+            def close(self): pass
+        class Proc:
+            def __init__(self, *args, **kwargs): self.stdin = Pipe(); self.stdout = None
+            def terminate(self): pass
+            def wait(self, **kwargs): return 0
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(audio.subprocess, 'Popen', side_effect=Proc) as spawn:
+                with audio.stream_channel(td, stream_output=True):
+                    path = Path(td) / 'audio-stream.sock'
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                        client.settimeout(3); client.connect(str(path))
+                        client.sendall(b'ready\n4\n\x10\0\x20\0')
+                        self.assertEqual(client.recv(3), b'ok\n')
+                        client.shutdown(socket.SHUT_WR)
+                spawn.assert_called_once()
+                self.assertIn('/usr/bin/pw-cat', spawn.call_args.args[0])
+                self.assertEqual(spawn.call_args.args[0][1], '--playback')
+                self.assertEqual(spawn.call_args.args[0][-1], '-')
+                self.assertNotIn('--raw', spawn.call_args.args[0])
+                self.assertFalse((Path(td) / 'audio-stream.sock').exists())
+
+    def test_stream_defaults_do_not_start_host_audio(self):
+        with tempfile.TemporaryDirectory() as td, patch.object(audio.subprocess, 'Popen') as spawn:
+            with audio.stream_channel(td): pass
+            spawn.assert_not_called()
+
     def test_device_grants_use_private_clips_and_expire(self):
         pcm = b'\x00\x01' * 16000
         with patch.object(audio.subprocess, 'check_output', return_value=pcm) as capture, patch.object(audio.subprocess, 'run') as play:

@@ -557,6 +557,15 @@ def select(root, *, source=None, generation=None, digest=None, key=None, revisio
             db.execute('''UPDATE installs SET revision=revision+1, previous_generation=generation,
                           previous_digest=digest, generation=?, digest=? WHERE id=?''',
                        (generation, digest, key))
+        elif os.getenv('OZMA_NATIVE_INSTALL') == '1':
+            # Publish the verified package first. Rust checks it again under the
+            # catalog lock before making a new installation visible.
+            db.commit()
+            manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
+            body = json.dumps(details).encode() if metadata is not None else None
+            return json.loads(subprocess.check_output(
+                [manager, 'select-fresh', root, generation, digest, *(['-'] if body else [])],
+                input=body, timeout=10))
         else:
             key = secrets.token_hex(16)
             if metadata is not None:
@@ -2051,7 +2060,7 @@ def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=F
             policy = current
 
 
-def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None):
+def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, stream_input=False, stream_output=False):
     module = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))
     runner = module['run']
     execution_id = supervision[1] if supervision else secrets.token_hex(16)
@@ -2191,6 +2200,7 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
         runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
                kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
                **({k:v for k,v in dict(session_seconds=session_seconds, microphone=microphone, speaker=speaker).items() if v is not None}),
+               **({'stream_input': stream_input, 'stream_output': stream_output} if stream_input or stream_output else {}),
                **({'wayland_clipboard': True} if wayland_clipboard else {}),
                **({'paste_file': paste_file} if paste_file is not None else {}),
                **({'copy_to': copy_to} if copy_to is not None else {}),
@@ -2364,6 +2374,9 @@ if __name__ == '__main__':
                 cmd.add_argument('--wayland-clipboard', action='store_true')
                 cmd.add_argument('--microphone', type=Path)
                 cmd.add_argument('--speaker', type=Path)
+                streaming = cmd.add_mutually_exclusive_group()
+                streaming.add_argument('--stream-input', action='store_true', help='grant live PipeWire microphone for up to 60s')
+                streaming.add_argument('--stream-output', action='store_true', help='grant live PipeWire playback for up to 60s')
                 cmd.add_argument('--record-microphone-seconds', type=int)
                 cmd.add_argument('--play-on-speakers', action='store_true')
                 cmd.add_argument('--paste-file', type=Path)
