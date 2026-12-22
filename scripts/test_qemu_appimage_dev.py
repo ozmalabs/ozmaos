@@ -35,9 +35,12 @@ test ! -e /dev/sda
 test "$(/bin/busybox wc -l </proc/net/dev)" = 3
 test -f "$HOME/ozma-state"
 if test -s "$HOME/ozma-state"; then
+    test "$(/bin/busybox cat "$HOME/Documents/note.txt")" = hello
+    /bin/busybox rm "$HOME/Documents/note.txt"
     test "$(/bin/busybox cat "$HOME/ozma-state")" = saved
     printf restored > "$HOME/ozma-state"
 else
+    printf hello > "$HOME/Documents/note.txt"
     printf saved > "$HOME/ozma-state"
 fi
 ''' + ('exec /bin/busybox sleep 60\n' if status == 'timeout' else f'exit {status}\n'))
@@ -62,7 +65,7 @@ fi
 
                 def check_journal(args, **kwargs):
                     result = execute(args, **kwargs)
-                    if Path(args[0]).name == 'appimage-guest':
+                    if Path(args[0]).name == 'appimage-guest' and args[1] != 'documents':
                         self.assertNotIn(b'ozma-state:', result.stdout)
                         state = Path(args[4])
                         desired = json.loads((state / 'desired.json').read_bytes())
@@ -89,7 +92,7 @@ fi
                         receipt = catalog / (token + '.stopped')
                         expected = f"ozma-appimage-stopped-v1 {installed['id']} 1 {token}\n"
                         if status == 0:
-                            expected += 'settings:7361766564\n'
+                            expected += 'settings:7361766564\ndocuments:20\nnote.txt:68656c6c6f\n'
                         self.assertEqual(receipt.read_text(), expected)
                         if status == 0:
                             retry = execute(args, capture_output=True)
@@ -120,3 +123,5 @@ fi
                     catalog_api['launch'](catalog, installed['id'], 1, *inputs)
                     with catalog_api['catalog'](catalog) as db:
                         self.assertEqual(catalog_api['private_settings'](db, installed['id']), (2, b'restored'))
+                        self.assertEqual(catalog_api['document_revision'](db, installed['id']), 2)
+                        self.assertEqual(catalog_api['read_documents'](catalog, installed['id'], 2), {})

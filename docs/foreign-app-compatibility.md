@@ -55,14 +55,15 @@ requires explicit approval of the prior pair and advances the revision to 3.
 `appimage-install:<id>` stays stable while the registered VM digest changes.
 This is local identity only. Approval, revocation and source continuity are
 operator responsibilities. Catalog copies are standalone and retained on
-disk; there is no garbage collection. Only the settings file below persists.
+disk; there is no garbage collection. Rebuild the Rust example below before
+using this catalog, including for document recovery tests.
 
 ### Per-installation settings
 
 Catalog launches provide `$HOME/ozma-state`, initially an empty regular file.
 AppRun can replace its contents with up to 4,096 bytes. Truncate the file to
-clear the value. Everything else under `$HOME` remains temporary. Direct
-fixture launches outside the catalog have no persistent settings.
+clear the value. Only this file and `Documents` persist. Direct fixture
+launches outside the catalog have neither persistence mechanism.
 
 The launcher copies the selected installation's current value into its private
 initramfs and rechecks the settings version before reserving the slot. The
@@ -78,6 +79,33 @@ compatible generations from a trusted source: either generation can read the
 settings, and no migration or state rollback is provided. Data is plaintext
 in the private catalog, temporary initramfs, serial log and receipt. Do not
 store secrets. No host directory is mounted into the guest.
+
+### Private OzmaFS documents
+
+Catalog guests can create, replace and delete up to eight regular files in
+`$HOME/Documents`, with a combined limit of 16 KiB. Names must match
+`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. No subdirectories, symlinks or special
+files are accepted. Contents are binary; modes and timestamps are not saved.
+The guest must exit successfully and leave a valid settings file and document
+set. An invalid snapshot preserves both previous values. An empty directory
+selects an empty snapshot. Only use cooperative development applications that
+stop writing before exit; the guest filesystem is not frozen during capture.
+
+The Rust bridge uses a separate `LocalItemStore` under `documents-<id>` for
+each installation. A changed set becomes one versioned OzmaFS item. SQLite
+selects its exact revision with the settings update and slot release. If the
+process exits after OzmaFS commits, `recover` replays the same request token
+and content. Launch reads only the catalog-selected revision and rechecks it
+before reservation. Legacy receipts without a document section retain the
+current selection. Treat the new catalog and manager as a matched pair.
+
+Executable rollback retains the latest documents. Deletion removes a file
+from the current view, but plaintext history remains. The store also has
+finite history and receipt limits; exhausting them can block recovery. Preserve
+the catalog and store together for investigation. No host filesystem mapping,
+cross-installation sharing, encryption or automatic pruning is provided.
+
+### Slot recovery
 
 SQLite serializes selection and reserves one guest slot per catalog after
 staging. Launch rechecks selection before taking that slot. The holder cannot

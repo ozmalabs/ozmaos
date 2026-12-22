@@ -2,6 +2,7 @@
 """Developer-only disposable x86-64 guest for explicitly approved CLI fixtures."""
 import argparse
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,6 +22,8 @@ $bb mount -t tmpfs -o size=192m,nosuid,nodev,mode=1777 tmpfs /tmp
 $bb mkdir /tmp/home
 $bb chown 65534:65534 /tmp/home
 if test -f /settings; then
+    $bb cp -R /documents /tmp/home/Documents
+    $bb chown -R 65534:65534 /tmp/home/Documents
     $bb cp /settings /tmp/home/ozma-state
     $bb chmod 600 /tmp/home/ozma-state
     $bb chown 65534:65534 /tmp/home/ozma-state
@@ -34,12 +37,30 @@ $bb timeout -s KILL 8 $bb su -s /bin/sh -c '
 ' nobody </dev/null >/dev/null 2>&1 || status=$?
 if test "$status" = 0 && test -f /settings; then
     if encoded=$($bb timeout -s KILL 2 $bb su -s /bin/sh -c '
-        set -o pipefail
+        set -eu -o pipefail
+        cd /tmp/home
+        test -d Documents && test ! -L Documents || exit 1
+        count=0
+        total=0
+        for doc in Documents/* Documents/.[!.]* Documents/..?*; do
+            test -e "$doc" || test -L "$doc" || continue
+            test -f "$doc" && test ! -L "$doc" || exit 1
+            name=${doc#Documents/}
+            case "$name" in [!a-zA-Z0-9]*|*[!a-zA-Z0-9._-]*) exit 1;; esac
+            count=$((count+1))
+            test "$count" -le 8 && test "${#name}" -le 64 || exit 1
+            hex=$(/bin/busybox head -c 16385 "$doc" | /bin/busybox od -An -v -tx1 | /bin/busybox tr -d "[:space:]")
+            total=$((total+${#hex}))
+            test "$total" -le 32768 || exit 1
+            echo "ozma-doc:$name:$hex"
+        done
+        echo ozma-doc-end
+        /bin/busybox printf "ozma-state:"
         f=/tmp/home/ozma-state
         test -f "$f" && test ! -L "$f" || exit 1
         /bin/busybox head -c 4097 "$f" | /bin/busybox od -An -v -tx1 | /bin/busybox tr -d "[:space:]"
     ' nobody </dev/null 2>/dev/null); then
-        echo "ozma-state:$encoded"
+        echo "$encoded"
     else
         status=125
     fi
@@ -49,7 +70,7 @@ $bb poweroff -f
 '''
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None):
     if os.geteuid() == 0:
         raise PermissionError('run QEMU as an unprivileged user')
     with tempfile.TemporaryDirectory() as tmp:
@@ -71,6 +92,12 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
                 raise ValueError('invalid installation settings')
             (root / 'settings').write_bytes(settings)
             (root / 'settings').chmod(0o600)
+            directory = root / 'documents'
+            directory.mkdir(mode=0o700)
+            for name, data in (documents or {}).items():
+                if not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}', name):
+                    raise ValueError('unsafe document name')
+                (directory / name).write_bytes(data)
         (root / 'init').chmod(0o755)
         archive = Path(tmp) / 'initrd'
         names = sorted(str(p.relative_to(root)) for p in root.rglob('*'))

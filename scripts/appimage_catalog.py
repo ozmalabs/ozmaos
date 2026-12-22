@@ -9,6 +9,7 @@ import runpy
 import secrets
 import sqlite3
 import stat
+import subprocess
 import tempfile
 from contextlib import contextmanager
 
@@ -36,6 +37,7 @@ def catalog(root):
         db.execute('''CREATE TABLE IF NOT EXISTS settings (
             id TEXT PRIMARY KEY, version INTEGER NOT NULL,
             value BLOB NOT NULL CHECK(length(value) <= 4096))''')
+        db.execute('CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, revision INTEGER NOT NULL)')
         yield db
         db.commit()
     finally:
@@ -99,6 +101,26 @@ def select(root, *, source=None, generation=None, digest=None, key=None, revisio
         return dict(db.execute('SELECT * FROM installs WHERE id=?', (key,)).fetchone())
 
 
+def document_revision(db, key):
+    row = db.execute('SELECT revision FROM documents WHERE id=?', (key,)).fetchone()
+    return row[0] if row else 0
+
+
+def document_store(root, key, revision, token='read', data=b''):
+    manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
+    return subprocess.check_output([manager, 'documents', root, key, str(revision), token], input=data)
+
+
+def read_documents(root, key, revision):
+    if not revision:
+        return {}
+    files = {}
+    for line in document_store(root, key, revision).decode('ascii').splitlines():
+        name, data = line.split(':')
+        files[name] = bytes.fromhex(data)
+    return files
+
+
 def recover(root, expected_token=None):
     """Release exactly one confirmed stop. Missing evidence never frees a slot."""
     with catalog(root) as db:
@@ -122,11 +144,25 @@ def recover(root, expected_token=None):
             if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077
                     or stream.read(len(expected)) != expected):
                 raise RuntimeError('invalid stop receipt')
-            extra = stream.read(8203)
+            extra = stream.readline(8203)
             if extra:
                 if not re.fullmatch(rb'settings:(?:[a-f0-9]{2}){0,4096}\n', extra):
                     raise RuntimeError('invalid stop receipt')
                 value = bytes.fromhex(extra[9:-1].decode('ascii'))
+                trailing = stream.read(35 * 1024)
+                if trailing:
+                    header, newline, snapshot = trailing.partition(b'\n')
+                    if (not newline or len(trailing) >= 35 * 1024
+                            or header != f'documents:{len(snapshot)}'.encode()):
+                        raise RuntimeError('invalid stop receipt')
+                    prior = document_revision(db, key)
+                    previous = document_store(root, key, prior) if prior else b''
+                    if snapshot != previous:
+                        # The same token replays a committed put after SQLite rollback.
+                        new = int(document_store(root, key, prior, token, snapshot))
+                        if new != prior + 1:
+                            raise RuntimeError('unexpected document revision')
+                        db.execute('INSERT OR REPLACE INTO documents VALUES (?,?)', (key, new))
                 db.execute('''INSERT INTO settings VALUES (?,1,?) ON CONFLICT(id)
                               DO UPDATE SET version=version+1,value=excluded.value''', (key, value))
         db.execute('DELETE FROM running WHERE slot=1 AND token=?', (token,))
@@ -147,6 +183,8 @@ def launch(root, key, revision, kernel, busybox):
     with catalog(root) as db:
         row = selected(db, key, revision)
         snapshot = private_settings(db, key)
+        version = document_revision(db, key)
+        files = read_documents(root, key, version)
 
     def reserve():
         # Reconcile a lost completion reply before competing for the slot.
@@ -156,7 +194,7 @@ def launch(root, key, revision, kernel, busybox):
         with catalog(root) as db:
             if selected(db, key, revision) != row:
                 raise RuntimeError('installation changed')
-            if private_settings(db, key) != snapshot:
+            if private_settings(db, key) != snapshot or document_revision(db, key) != version:
                 raise RuntimeError('settings changed during staging')
             if db.execute('SELECT 1 FROM running').fetchone():
                 raise RuntimeError('catalog guest budget occupied')
@@ -168,7 +206,7 @@ def launch(root, key, revision, kernel, busybox):
         if recover(root, token) == 'held':
             raise RuntimeError('missing stop receipt')
     runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
-           kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1])
+           kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files)
 
 
 if __name__ == '__main__':

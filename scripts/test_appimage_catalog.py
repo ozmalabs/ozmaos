@@ -115,7 +115,7 @@ class Catalog(unittest.TestCase):
         other = select(self.root, **self.second)['id']
         tokens = []
 
-        def stopped(*args, installation, reserve, settings):
+        def stopped(*args, installation, reserve, settings, documents):
             self.assertEqual(settings, b'')
             (root, revision, token), release = reserve()
             tokens.append(token)
@@ -170,3 +170,30 @@ class Catalog(unittest.TestCase):
         with patch('runpy.run_path', return_value={'run': stale}):
             with self.assertRaisesRegex(RuntimeError, 'settings changed'):
                 launch(self.root, self.key, 1, None, None)
+
+    def test_document_replay_after_store_commit_before_catalog_commit(self):
+        other = select(self.root, **self.first)['id']
+        token = 'd' * 32
+        snapshot = b'file.bin:00ff\n'
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, token))
+        path = self.root / (token + '.stopped')
+        header = f'ozma-appimage-stopped-v1 {self.key} 1 {token}\nsettings:61\ndocuments:{len(snapshot)}\n'.encode()
+        path.write_bytes(header)
+        path.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, 'invalid stop receipt'):
+            api['recover'](self.root)
+        path.write_bytes(header + snapshot)
+        # Simulate the first write surviving a process exit before SQLite commit.
+        self.assertEqual(int(api['document_store'](self.root, self.key, 0, token, snapshot)), 1)
+        self.assertEqual(api['recover'](self.root), 'released')
+        self.assertEqual(api['recover'](self.root), 'idle')
+        with api['catalog'](self.root) as db:
+            self.assertEqual(api['private_settings'](db, self.key), (1, b'a'))
+            self.assertEqual(api['document_revision'](db, self.key), 1)
+            self.assertEqual(api['document_revision'](db, other), 0)
+        self.assertEqual(int(api['document_store'](self.root, other, 0, token, b'other:01\n')), 1)
+        self.assertEqual(api['read_documents'](self.root, other, 1), {'other': b'\x01'})
+        select(self.root, key=self.key, revision=1, **self.second)
+        select(self.root, key=self.key, revision=2, generation=self.first['generation'], digest=self.first['digest'])
+        self.assertEqual(api['read_documents'](self.root, self.key, 1), {'file.bin': b'\x00\xff'})
