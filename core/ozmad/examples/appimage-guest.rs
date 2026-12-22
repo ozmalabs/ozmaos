@@ -1,5 +1,6 @@
 //! Development bridge for the SDK-staged AppImage initramfs only.
-use ozmad::qemu_guest_manager::{QemuGuestConfig, QemuGuestManager};
+use ozmad::qemu_guest_manager::QemuGuestConfig;
+use ozmad::qemu_workload_backend::{reconcile_disposable, QemuVmArtifact};
 use std::io::Write;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -7,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [qemu, kernel, initramfs, state_root] = args.as_slice() else {
         return Err("expected QEMU KERNEL INITRAMFS PRIVATE_STATE".into());
     };
-    let serial = QemuGuestManager::run_disposable(QemuGuestConfig {
+    let artifact = QemuVmArtifact::new(QemuGuestConfig {
         id: "appimage".into(),
         qemu: qemu.into(),
         kernel: kernel.into(),
@@ -17,6 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         memory_mib: 512,
         vcpus: 1,
     })?;
+    let serial = reconcile_disposable(artifact, Default::default())?;
     std::io::stdout().write_all(&serial)?;
     Ok(())
 }

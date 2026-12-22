@@ -59,7 +59,15 @@ def run(pack_path, generation, sha256, kernel, busybox):
         qemu = shutil.which('qemu-system-x86_64')
         if not qemu or not manager.is_file():
             raise RuntimeError('requires QEMU and cargo build --release -p ozmad --example appimage-guest')
-        result = subprocess.run([manager, Path(qemu).resolve(), Path(kernel).resolve(), archive, tmp],
+        # The workload registry requires immutable, locally owned inputs.
+        local_qemu = Path(tmp) / 'qemu'
+        local_kernel = Path(tmp) / 'kernel'
+        shutil.copyfile(qemu, local_qemu)
+        shutil.copyfile(kernel, local_kernel)
+        local_qemu.chmod(0o500)
+        local_kernel.chmod(0o400)
+        archive.chmod(0o400)
+        result = subprocess.run([manager, local_qemu, local_kernel, archive, tmp],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
         markers = [line for line in result.stdout.splitlines() if line.startswith(b'ozma-guest:')]
         if markers != [b'ozma-guest: starting', b'ozma-guest: exit=0']:

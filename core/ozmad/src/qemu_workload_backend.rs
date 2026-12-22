@@ -19,6 +19,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const JOURNAL_FORMAT: u32 = 1;
 const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
@@ -81,6 +82,7 @@ impl QemuVmArtifact {
 
 /// Registry-backed QEMU adapter for local development workloads.
 pub struct QemuVmWorkloadBackend {
+    disposable: bool,
     journal_path: PathBuf,
     _writer_lock: File,
     artifacts: BTreeMap<String, QemuVmArtifact>,
@@ -163,6 +165,7 @@ impl QemuVmWorkloadBackend {
         }
         let records = load_records(&journal_path)?;
         Ok(Self {
+            disposable: false,
             journal_path,
             _writer_lock: lock,
             artifacts: catalog,
@@ -307,8 +310,13 @@ impl WorkloadBackend for QemuVmWorkloadBackend {
                 };
                 self.records.insert(desired.id.clone(), record);
                 self.persist()?;
-                let manager =
-                    QemuGuestManager::start(artifact.config(guest_id)).map_err(guest_error)?;
+                let config = artifact.config(guest_id);
+                let manager = if self.disposable {
+                    QemuGuestManager::start_disposable(config)
+                } else {
+                    QemuGuestManager::start(config)
+                }
+                .map_err(guest_error)?;
                 self.managers.insert(desired.id.clone(), manager);
                 self.records.get_mut(&desired.id).unwrap().phase = VmRecordPhase::Running;
                 self.persist()
@@ -344,6 +352,58 @@ impl WorkloadBackend for QemuVmWorkloadBackend {
             }
         }
     }
+}
+
+/// Reconcile one explicitly admitted, disposable development bundle in a fresh
+/// private directory. No adoption, retries or application grants are supported.
+pub fn reconcile_disposable(
+    artifact: QemuVmArtifact,
+    requirements: crate::workload::WorkloadRequirements,
+) -> Result<Vec<u8>, WorkloadError> {
+    use crate::workload::{reconcile_workload, LocalWorkloadStore};
+    let root = artifact.state_root.clone();
+    let digest = artifact.digest.clone();
+    let id = WorkloadId::parse("appimage")?;
+    let mut backend = QemuVmWorkloadBackend::open(root.join("vm.json"), [artifact])?;
+    let mut store = LocalWorkloadStore::open(root.join("desired.json"))?;
+    if !backend.records.is_empty() || store.snapshot().revision() != 0 {
+        return Err(WorkloadError::Invalid("disposable state already used"));
+    }
+    backend.disposable = true;
+    store.set_desired_with_requirements(
+        id.clone(),
+        BackendKind::VirtualMachine,
+        DesiredPhase::Running,
+        &digest,
+        requirements,
+    )?;
+    // Include cold TCG firmware and kernel startup in the outer deadline.
+    // The guest independently limits AppRun to eight seconds.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let started = reconcile_workload(&mut store, &mut backend, &id);
+    // Reap even when persisting the post-start observation failed. Never
+    // attempt to adopt or kill a process from a previous invocation.
+    let Some(manager) = backend.managers.get_mut(&id) else {
+        started?;
+        return Err(WorkloadError::Lost);
+    };
+    let result = manager.finish_disposable(if started.is_ok() {
+        deadline
+    } else {
+        Instant::now()
+    });
+    if manager.phase() != GuestPhase::Stopped {
+        return Err(WorkloadError::Lost);
+    }
+    store.set_desired(
+        id.clone(),
+        BackendKind::VirtualMachine,
+        DesiredPhase::Stopped,
+        digest,
+    )?;
+    reconcile_workload(&mut store, &mut backend, &id)?;
+    started?;
+    result.map_err(guest_error)
 }
 
 fn load_records(path: &Path) -> Result<BTreeMap<WorkloadId, VmRecord>, WorkloadError> {
@@ -516,6 +576,35 @@ mod tests {
         })
         .unwrap();
         (root, artifact)
+    }
+
+    #[test]
+    fn disposable_denies_unsupported_requirements_before_launch() {
+        let (root, artifact) = artifact_fixture();
+        fs::create_dir(&artifact.state_root).unwrap();
+        fs::set_permissions(&artifact.state_root, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut requirements = crate::workload::WorkloadRequirements::default();
+        requirements
+            .require_hard
+            .insert(WorkloadCapability::NetworkIsolation);
+        assert!(reconcile_disposable(artifact.clone(), requirements).is_err());
+        let store =
+            crate::workload::LocalWorkloadStore::open(artifact.state_root.join("desired.json"))
+                .unwrap();
+        assert_eq!(
+            store
+                .snapshot()
+                .observed(&WorkloadId::parse("appimage").unwrap())
+                .unwrap()
+                .failure,
+            Some(FailureCode::ResourceDenied)
+        );
+        assert!(!artifact.state_root.join("vm.json").exists());
+        assert!(matches!(
+            reconcile_disposable(artifact, Default::default()),
+            Err(WorkloadError::Invalid("disposable state already used"))
+        ));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

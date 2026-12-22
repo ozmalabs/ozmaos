@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 from pathlib import Path
 import runpy
@@ -47,11 +48,32 @@ echo ok > "$HOME/test"
                     with self.assertRaisesRegex(ValueError, 'digest mismatch'):
                         run(pack, generation, '0' * 64, *inputs)
                     spawn.assert_not_called()
-                if status == 'timeout':
-                    with self.assertRaisesRegex(RuntimeError, 'exit=137'):
+                execute = subprocess.run
+                completed = []
+
+                def check_journal(args, **kwargs):
+                    result = execute(args, **kwargs)
+                    if Path(args[0]).name == 'appimage-guest':
+                        state = Path(args[-1])
+                        record, = json.loads((state / 'desired.json').read_bytes())['workloads']
+                        vm, = json.loads((state / 'vm.json').read_bytes())['records']
+                        self.assertEqual(record['desired']['phase'], 'stopped')
+                        self.assertEqual(record['observed']['phase'], 'stopped')
+                        self.assertEqual(vm['phase'], 'stopped')
+                        self.assertEqual(vm['revision'], record['observed']['applied_revision'])
+                        self.assertEqual(vm['artifact_digest'], record['desired']['artifact_digest'])
+                        completed.append(vm['guest_id'])
+                        if status == 0:
+                            retry = execute(args, capture_output=True)
+                            self.assertNotEqual(retry.returncode, 0)
+                            self.assertIn(b'disposable state already used', retry.stderr)
+                    return result
+
+                with patch('subprocess.run', side_effect=check_journal):
+                    if status:
+                        expected = 137 if status == 'timeout' else status
+                        with self.assertRaisesRegex(RuntimeError, f'exit={expected}'):
+                            run(pack, generation, digest, *inputs)
+                    else:
                         run(pack, generation, digest, *inputs)
-                elif status:
-                    with self.assertRaisesRegex(RuntimeError, 'exit=23'):
-                        run(pack, generation, digest, *inputs)
-                else:
-                    run(pack, generation, digest, *inputs)
+                self.assertEqual(len(completed), 1)

@@ -38,10 +38,21 @@ and embedded updaters. Type 1 is unsupported.
 
 Only use trusted development fixtures. This standalone script exercises the
 upstream Type 2 runtime inside QEMU, independently of inventory review.
-Python stages the pinned image and builds the initramfs. The Rust example
-uses `ozmad`'s `QemuGuestManager` to own the QEMU child, check QMP startup,
-journal process identity and input hashes, and reap the child on poweroff or
-failure. The journal lives in the disposable directory. The Core Supervisor
+Python stages the pinned image and builds the initramfs. It makes private,
+read-only copies of the trusted kernel and QEMU executable for the VM artifact
+registry. Use a local executable temporary filesystem, with space for those
+copies and the image and archive. The Rust example registers the bundle digest
+and writes a system-owned `Running` request into a fresh `LocalWorkloadStore`.
+`reconcile_workload` checks hard requirements before `QemuVmWorkloadBackend`
+rechecks the registered inputs and starts the sandboxed guest. The backend
+advertises hard artifact verification only. Requiring hard network isolation,
+for example, denies admission even though this fixture has no NIC.
+
+`QemuGuestManager` owns the QEMU child, checks QMP startup and reaps it on
+poweroff or failure. Once reaped, the runner reconciles `Stopped` and returns
+diagnostics separately from workload state. A second attempt with the same
+state is rejected. This is scoped to a single disposable run; a fresh run
+creates fresh journals and does not deduplicate earlier invocations. The Core Supervisor
 does not admit or automatically start these workloads. Supply an independently approved digest,
 generation, development Linux kernel and static BusyBox, as a non-root user:
 
@@ -56,7 +67,7 @@ The SDK stages at most 64 MiB. The ephemeral initramfs contains no host
 directories or data disks. QEMU runs TCG with 512 MiB RAM, seccomp sandbox
 options, no NIC and no display. Guest init runs `--appimage-extract-and-run`
 as UID 65534 with no new privileges, private temporary storage and no application
-stdio. The guest watchdog allows eight seconds; the host bounds QEMU to 30
+stdio. The guest watchdog allows eight seconds; the workload runner allows 60
 seconds. The manager checks the serial file against a 256 KiB limit and
 rejects excess output. Serial status is diagnostic only. A zero exit cannot authorize a
 grant, update or subsequent launch. There is no GUI, persistence, FUSE or

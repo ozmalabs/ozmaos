@@ -127,17 +127,24 @@ impl QemuGuestManager {
     /// Run one development fixture to poweroff. Serial bytes are untrusted
     /// diagnostics, never a health appraisal or permission to promote a slot.
     pub fn run_disposable(config: QemuGuestConfig) -> Result<Vec<u8>, GuestError> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        Self::start_disposable(config)?.finish_disposable(deadline)
+    }
+
+    pub(crate) fn start_disposable(config: QemuGuestConfig) -> Result<Self, GuestError> {
         if unsafe { libc::geteuid() } == 0 {
             return Err(GuestError::InvalidConfig(
                 "disposable guest requires non-root host",
             ));
         }
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let mut guest = Self::start_profile(config, true)?;
-        let log = guest.serial_log_path();
-        let child = guest.child.as_mut().ok_or(GuestError::IdentityMismatch)?;
+        Self::start_profile(config, true)
+    }
+
+    pub(crate) fn finish_disposable(&mut self, deadline: Instant) -> Result<Vec<u8>, GuestError> {
+        let log = self.serial_log_path();
+        let child = self.child.as_mut().ok_or(GuestError::IdentityMismatch)?;
         let result = reap_disposable(child, &log, deadline);
-        guest.set_phase(GuestPhase::Stopped)?;
+        self.set_phase(GuestPhase::Stopped)?;
         result
     }
 
