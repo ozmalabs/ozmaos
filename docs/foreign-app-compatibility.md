@@ -42,14 +42,25 @@ Python stages the pinned image and builds the initramfs. It makes private,
 read-only copies of the trusted kernel and QEMU executable for the VM artifact
 registry. Use a local executable temporary filesystem, with space for those
 copies and the image and archive. The Rust example registers the bundle digest
-and writes a system-owned `Running` request into a fresh `LocalWorkloadStore`.
+and derives a development owner `appimage-dev:<bundle digest>` from the trusted
+registry. This identifies the run's inputs; it does not authenticate a publisher
+or provide a stable identity across updates.
+
+`AdmittedWorkloadCoordinator` links a CPU and memory reservation to an
+owner-scoped `Running` mutation in a fresh `LocalWorkloadStore`. The per-run
+budget is 512 MiB of configured guest RAM and 1,000 CPU milliseconds for
+one vCPU. Oversized claims are denied before VM startup. Both dimensions use
+`ObserveOnly`: separate invocations do not share capacity accounting and
+there is no host cgroup enforcement or accounting for emulator overhead.
 `reconcile_workload` checks hard requirements before `QemuVmWorkloadBackend`
 rechecks the registered inputs and starts the sandboxed guest. The backend
 advertises hard artifact verification only. Requiring hard network isolation,
 for example, denies admission even though this fixture has no NIC.
 
 `QemuGuestManager` owns the QEMU child, checks QMP startup and reaps it on
-poweroff or failure. Once reaped, the runner reconciles `Stopped` and returns
+poweroff or failure. Once reaped, the runner commits an owner-scoped stop
+receipt and reconciles `Stopped`. Only the matching observed revision permits
+reservation release. An uncertain stop cannot authorize release. The runner returns
 diagnostics separately from workload state. A second attempt with the same
 state is rejected. This is scoped to a single disposable run; a fresh run
 creates fresh journals and does not deduplicate earlier invocations. The Core Supervisor

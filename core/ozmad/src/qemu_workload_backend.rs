@@ -5,11 +5,20 @@
 //! resource settings. This adapter does not claim guest isolation or host-side
 //! CPU/memory enforcement.
 
+use crate::admission::{
+    CapacityObservation, EnforcementStrength, LocalAdmissionController, MinimumEnforcement,
+    MonotonicClock, ResourceClaim, ResourceDimension, UnknownCapacityReason,
+};
+use crate::admitted_workload::{AdmittedWorkloadCoordinator, AdmittedWorkloadSubmit};
 use crate::qemu_guest_manager::{GuestPhase, QemuGuestConfig, QemuGuestManager};
 use crate::workload::{
     BackendCapabilities, BackendKind, DesiredPhase, EnforcementLevel, FailureCode, ObservedPhase,
     WorkloadBackend, WorkloadCapability, WorkloadDesired, WorkloadError, WorkloadId,
     WorkloadObserved,
+};
+use crate::workload::{
+    LocalWorkloadStore, MutationDisposition, WorkloadOwnerId, WorkloadRequirements,
+    WorkloadStopMutation,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -354,14 +363,99 @@ impl WorkloadBackend for QemuVmWorkloadBackend {
     }
 }
 
+struct GuestClock(Instant);
+impl MonotonicClock for GuestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.elapsed().as_millis() as u64
+    }
+}
+
+// This budget is for one development invocation, not observed host capacity.
+struct DisposableAdmission(LocalAdmissionController<GuestClock>);
+impl DisposableAdmission {
+    fn open(root: &Path) -> Result<Self, WorkloadError> {
+        use ResourceDimension::*;
+        let enforcement = BTreeMap::from([
+            (MemoryBytes, EnforcementStrength::ObserveOnly),
+            (CpuMillis, EnforcementStrength::ObserveOnly),
+        ]);
+        let mut controller = LocalAdmissionController::open_persistent(
+            root.join("admission.json"),
+            GuestClock(Instant::now()),
+            enforcement,
+        )
+        .map_err(guest_error)?;
+        let unknown = CapacityObservation::Unknown(UnknownCapacityReason::NotObserved);
+        controller
+            .update_observations(
+                0,
+                BTreeMap::from([
+                    (MemoryBytes, CapacityObservation::Known(512 * 1024 * 1024)),
+                    (CpuMillis, CapacityObservation::Known(1000)),
+                    (StorageBytes, unknown),
+                    (ProcessCount, unknown),
+                ]),
+            )
+            .map_err(guest_error)?;
+        Ok(Self(controller))
+    }
+
+    fn reserve(
+        &mut self,
+        store: &mut LocalWorkloadStore,
+        id: &WorkloadId,
+        digest: &str,
+        memory_mib: u32,
+        vcpus: u8,
+        requirements: WorkloadRequirements,
+    ) -> Result<WorkloadOwnerId, WorkloadError> {
+        let owner = WorkloadOwnerId::parse(format!("appimage-dev:{digest}"))?;
+        let claim = |units| ResourceClaim {
+            units,
+            minimum_enforcement: MinimumEnforcement::ObserveOnly,
+        };
+        let request = AdmittedWorkloadSubmit {
+            owner: owner.clone(),
+            request_id: "start".into(),
+            expected_store_revision: store.snapshot().revision(),
+            workload_id: id.clone(),
+            backend: BackendKind::VirtualMachine,
+            phase: DesiredPhase::Running,
+            artifact_digest: digest.into(),
+            requirements,
+            expected_admission_revision: self.0.revision(),
+            lease_ttl_ms: 60_000,
+            claims: BTreeMap::from([
+                (
+                    ResourceDimension::MemoryBytes,
+                    claim(u64::from(memory_mib) * 1024 * 1024),
+                ),
+                (ResourceDimension::CpuMillis, claim(u64::from(vcpus) * 1000)),
+            ]),
+        };
+        let reply = AdmittedWorkloadCoordinator::new(&mut self.0, store)
+            .submit(request)
+            .map_err(guest_error)?;
+        let mutation = reply.workload.ok_or(WorkloadError::ResourceExhausted)?;
+        if mutation.replayed
+            || mutation.result.disposition != MutationDisposition::DesiredCommitted
+            || reply.reservation_id.is_none()
+        {
+            return Err(WorkloadError::AdmissionReservationRequired);
+        }
+        Ok(owner)
+    }
+}
+
 /// Reconcile one explicitly admitted, disposable development bundle in a fresh
 /// private directory. No adoption, retries or application grants are supported.
 pub fn reconcile_disposable(
     artifact: QemuVmArtifact,
     requirements: crate::workload::WorkloadRequirements,
 ) -> Result<Vec<u8>, WorkloadError> {
-    use crate::workload::{reconcile_workload, LocalWorkloadStore};
+    use crate::workload::reconcile_workload;
     let root = artifact.state_root.clone();
+    let (memory_mib, vcpus) = (artifact.memory_mib, artifact.vcpus);
     let digest = artifact.digest.clone();
     let id = WorkloadId::parse("appimage")?;
     let mut backend = QemuVmWorkloadBackend::open(root.join("vm.json"), [artifact])?;
@@ -370,13 +464,9 @@ pub fn reconcile_disposable(
         return Err(WorkloadError::Invalid("disposable state already used"));
     }
     backend.disposable = true;
-    store.set_desired_with_requirements(
-        id.clone(),
-        BackendKind::VirtualMachine,
-        DesiredPhase::Running,
-        &digest,
-        requirements,
-    )?;
+    backend.capabilities().check_requirements(&requirements)?;
+    let mut admission = DisposableAdmission::open(&root)?;
+    let owner = admission.reserve(&mut store, &id, &digest, memory_mib, vcpus, requirements)?;
     // Include cold TCG firmware and kernel startup in the outer deadline.
     // The guest independently limits AppRun to eight seconds.
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -395,13 +485,32 @@ pub fn reconcile_disposable(
     if manager.phase() != GuestPhase::Stopped {
         return Err(WorkloadError::Lost);
     }
-    store.set_desired(
-        id.clone(),
-        BackendKind::VirtualMachine,
-        DesiredPhase::Stopped,
-        digest,
-    )?;
+    let revision = store
+        .snapshot()
+        .desired(&id)
+        .ok_or(WorkloadError::MissingWorkload)?
+        .revision;
+    let stop_digest = Sha256::digest(
+        serde_json::to_vec(&("appimage-dev-stop/1", &owner, &id, revision, digest))
+            .map_err(|_| WorkloadError::CorruptState)?,
+    );
+    let stopped = store.stop_idempotent(WorkloadStopMutation {
+        owner: owner.clone(),
+        request_id: "stop".into(),
+        request_digest: hex_digest(&stop_digest),
+        id: id.clone(),
+        expected_workload_revision: revision,
+    })?;
+    if stopped.result.disposition != MutationDisposition::DesiredCommitted {
+        return Err(WorkloadError::NotConverged);
+    }
     reconcile_workload(&mut store, &mut backend, &id)?;
+    if !AdmittedWorkloadCoordinator::new(&mut admission.0, &mut store)
+        .release_after_observed_stop(&owner, &id)
+        .map_err(guest_error)?
+    {
+        return Err(WorkloadError::NotConverged);
+    }
     started?;
     result.map_err(guest_error)
 }
@@ -579,6 +688,50 @@ mod tests {
     }
 
     #[test]
+    fn disposable_reservation_is_owner_bound_and_held_until_observed_stop() {
+        use crate::admission::ReservationState;
+        let root = std::env::temp_dir().join(format!("ozma-app-hold-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut admission = DisposableAdmission::open(&root).unwrap();
+        let mut store = LocalWorkloadStore::open(root.join("desired.json")).unwrap();
+        let id = WorkloadId::parse("appimage").unwrap();
+        let digest = "a".repeat(64);
+        let owner = admission
+            .reserve(&mut store, &id, &digest, 512, 1, Default::default())
+            .unwrap();
+        assert_eq!(store.snapshot().owner(&id), Some(&owner));
+        let mut stop = WorkloadStopMutation {
+            owner: WorkloadOwnerId::parse("other").unwrap(),
+            request_id: "stop".into(),
+            request_digest: "b".repeat(64),
+            id: id.clone(),
+            expected_workload_revision: 1,
+        };
+        assert!(matches!(
+            store.stop_idempotent(stop.clone()),
+            Err(WorkloadError::AccessDenied)
+        ));
+        stop.owner = owner.clone();
+        assert!(!store.stop_idempotent(stop.clone()).unwrap().replayed);
+        assert!(store.stop_idempotent(stop).unwrap().replayed);
+        assert!(
+            !AdmittedWorkloadCoordinator::new(&mut admission.0, &mut store)
+                .release_after_observed_stop(&owner, &id)
+                .unwrap()
+        );
+        let snapshot = admission.0.snapshot().unwrap();
+        assert_eq!(snapshot.reservations.len(), 1);
+        assert_eq!(snapshot.reservations[0].state, ReservationState::Committed);
+        assert_eq!(snapshot.reserved[&ResourceDimension::CpuMillis], 1000);
+        assert_eq!(
+            snapshot.reserved[&ResourceDimension::MemoryBytes],
+            512 * 1024 * 1024
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn disposable_denies_unsupported_requirements_before_launch() {
         let (root, artifact) = artifact_fixture();
         fs::create_dir(&artifact.state_root).unwrap();
@@ -587,23 +740,23 @@ mod tests {
         requirements
             .require_hard
             .insert(WorkloadCapability::NetworkIsolation);
-        assert!(reconcile_disposable(artifact.clone(), requirements).is_err());
-        let store =
-            crate::workload::LocalWorkloadStore::open(artifact.state_root.join("desired.json"))
-                .unwrap();
-        assert_eq!(
-            store
-                .snapshot()
-                .observed(&WorkloadId::parse("appimage").unwrap())
-                .unwrap()
-                .failure,
-            Some(FailureCode::ResourceDenied)
-        );
-        assert!(!artifact.state_root.join("vm.json").exists());
         assert!(matches!(
-            reconcile_disposable(artifact, Default::default()),
-            Err(WorkloadError::Invalid("disposable state already used"))
+            reconcile_disposable(artifact.clone(), requirements),
+            Err(WorkloadError::RequirementsUnsatisfied(
+                WorkloadCapability::NetworkIsolation
+            ))
         ));
+        assert!(!artifact.state_root.join("admission.json").exists());
+        assert!(!artifact.state_root.join("vm.json").exists());
+        let mut oversized = artifact;
+        oversized.memory_mib = 513;
+        oversized.digest = bundle_digest(&oversized).unwrap();
+        assert!(matches!(
+            reconcile_disposable(oversized.clone(), Default::default()),
+            Err(WorkloadError::ResourceExhausted)
+        ));
+        assert!(!oversized.state_root.join("desired.json").exists());
+        assert!(!oversized.state_root.join("vm.json").exists());
         fs::remove_dir_all(root).unwrap();
     }
 

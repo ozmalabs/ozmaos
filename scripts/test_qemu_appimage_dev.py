@@ -55,8 +55,20 @@ echo ok > "$HOME/test"
                     result = execute(args, **kwargs)
                     if Path(args[0]).name == 'appimage-guest':
                         state = Path(args[-1])
-                        record, = json.loads((state / 'desired.json').read_bytes())['workloads']
+                        desired = json.loads((state / 'desired.json').read_bytes())
+                        record, = desired['workloads']
                         vm, = json.loads((state / 'vm.json').read_bytes())['records']
+                        reservation, = json.loads((state / 'admission.json').read_bytes())['reservations']
+                        self.assertEqual(record['owner'], 'appimage-dev:' + vm['artifact_digest'])
+                        self.assertEqual(reservation['caller_id'], 'owner-' + hashlib.sha256(
+                            record['owner'].encode()).hexdigest())
+                        self.assertEqual(reservation['reservation_id'],
+                                         record['desired']['admission_reservation_id'])
+                        self.assertEqual(reservation['claims']['memory_bytes']['units'], 512 * 1024**2)
+                        self.assertEqual(reservation['claims']['cpu_millis']['units'], 1000)
+                        self.assertEqual(reservation['state'], 'released')
+                        self.assertEqual([(r['owner'], r['request_id']) for r in desired['mutation_receipts']],
+                                         [(record['owner'], 'start'), (record['owner'], 'stop')])
                         self.assertEqual(record['desired']['phase'], 'stopped')
                         self.assertEqual(record['observed']['phase'], 'stopped')
                         self.assertEqual(vm['phase'], 'stopped')
