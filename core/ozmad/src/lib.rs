@@ -106,6 +106,7 @@ pub mod ozmafs_http;
 pub mod ozmafs_index;
 pub mod ozmafs_remote_origin;
 pub mod ozmafs_residency;
+pub mod ozmapack_ab;
 #[path = "model/placement_model.rs"]
 pub mod placement_model;
 pub mod platform_update_authority;

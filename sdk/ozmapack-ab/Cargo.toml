@@ -1,0 +1,12 @@
+[package]
+name = "ozmaos-pack-admission"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+ozmad = { path = "../../core/ozmad" }
+ozmapack-update = { path = "../../../ozma-sdk/rust/crates/ozmapack-update" }
+sha2 = "0.10"
+anyhow = "1"

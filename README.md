@@ -74,6 +74,9 @@ recoverable updates, independently managed workloads, and bounded append-only
 circular logs by default. Details are in
 [`docs/logging-and-retention.md`](docs/logging-and-retention.md).
 
+The [native OzmaPack A/B proposal](docs/ozmapack-ab.md) describes how Core
+generations would be distributed, trialed and recovered.
+
 [`docs/ozmad.md`](docs/ozmad.md) defines the native host: `ozmad` as service
 manager, seat broker and boot-generation owner, with no systemd on the host.
 PID 1 may be standalone `ozma-init` or `ozmad` in init mode, which forks itself

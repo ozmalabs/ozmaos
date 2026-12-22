@@ -1,0 +1,139 @@
+# Native OzmaPack A/B for Core
+
+Design target for A/B-capable machines. The SDK draft in
+`spec/prose/ozmapack-update.md` defines the portable distribution process.
+The production selector remains [deferred](deferred-decisions.json).
+Existing [signed image tests](image-recovery-conformance-runner.md) cover
+the earlier boot path only.
+
+## Host experiment
+
+With [SDK revision 7b2e579](https://github.com/ozmalabs/ozma-sdk/commit/7b2e579)
+adjacent under `../ozma-sdk`, run from OzmaOS:
+
+```sh
+cargo test --locked -p ozmad --lib ozmapack_ab
+cargo test --locked -p ozmad --lib platform_update_authority
+cargo build --locked --manifest-path sdk/ozmapack-ab/Cargo.toml --example fixture
+cargo build --locked --manifest-path ../ozma-sdk/rust/Cargo.toml -p ozmapack-update
+uv run --script ../ozma-sdk/tools/test-core-update.py ../ozma-sdk/rust/target/debug/ozmapack-update sdk/ozmapack-ab/target/debug/examples/fixture
+```
+
+The optional adapter verifies a pinned Core v2 envelope over the exact
+`core.json` bytes, then checks both projections against the descriptor on a
+host-owned immutable slot. The example signs synthetic data with a public
+test seed only. It exercises admission and plans a one-shot trial without
+writing boot metadata. It cannot establish UKI validity or bootability.
+The planner assumes trusted appraisal, consumed one-shot selection and exact
+revision increments. Tests simulate four upgrades with a reserved rescue
+index; reaching that index blocks further promotion pending rescue renewal.
+
+## Storage and boot
+
+Each slot is an independently bootable, immutable OzmaPack release set.
+The selector binds slot, descriptor digest, package generation and security
+epoch. The running system reads the selected pack directly. An installer
+that unpacks files into an ordinary mutable root does not meet this profile.
+
+Proposed UEFI layout:
+
+| Region | Contents |
+| --- | --- |
+| Firmware entry | Secure Boot authenticated, pack-aware first stage |
+| A and B, independently | Signed descriptor, OZBOOT01 projection containing a signed UKI, OZMARO01 Core resources for that same generation |
+| Recovery | Separately trusted, independently readable rescue environment |
+| Protected metadata | Recoverable selection records, attempt budget and security floor |
+| Mutable state | Settings, journals, application data and migration checkpoints |
+
+The first stage authenticates selection and release metadata, verifies the
+boot projection and loads the bound UKI through firmware signature checks.
+Early userspace authenticates the selected resource header and verifies
+reads against its pinned tree. Require a read-only filesystem adapter for
+Core paths and executable mappings. Fail closed on missing resources or
+verification errors. No fallback lookup into the other slot or a network
+cache. The existing range reader alone cannot provide this boot path.
+
+Apply the trusted-root principle from [Linux dm-verity](https://docs.kernel.org/admin-guide/device-mapper/verity.html)
+to the native reader: authenticate the header pin through the selected
+descriptor before resolving paths. Verify data before exposing pages, including
+executable faults and cache refills. Key caches by verified generation and
+resource identity. A verification failure must stop the affected read and
+invalidate trial health. Exercise corruption after successful staging.
+
+Keep selector, recovery and update authority independently recoverable under
+the protect/detect/recover model of [NIST SP 800-193](https://csrc.nist.gov/pubs/sp/800/193/final).
+An ordinary Core update cannot rewrite the first stage or the only working
+rescue copy. Qualify a separate recovery replacement transaction before
+allowing updates that depend on it. Boot must work without network, current
+repository timestamps or a functioning updater in either slot.
+
+## Update A to B (symmetric on the next update)
+
+1. Keep committed A selected. Confirm B is disposable under retention policy.
+   Following [Android A/B](https://source.android.com/docs/core/ota/ab),
+   durably remove B from all selection paths before its first write. Confirm
+   actual boot identity, active slot and absence of any unresolved trial.
+   Stage the complete SDK release into B, flush and verify from storage.
+   Record B as ready. A partial write never makes B selectable.
+2. Recheck A and B identities, release authority, security floor and recovery
+   availability. Require reversible state changes or a tested state snapshot.
+   Isolate trial writes to Core state. Preserve user and workload writes;
+   defer incompatible migrations until fallback is retired. Reject the plan
+   if either boot path would misinterpret shared state. Atomically record a
+   one-shot B trial with A as fallback and a protected remaining attempt count.
+3. Persist each attempt before entering B. Bind health evidence to the exact
+   trial, boot and generation. Require verified Core reads, Supervisor and
+   required services, and usable state under a watchdog deadline. A trusted
+   appraiser checks evidence; B cannot approve itself. A reset consumes the
+   attempt. Only the coordinator may re-arm a remaining attempt.
+4. On failure or exhausted attempts, restore compatible state and select A
+   if still authorized; otherwise enter recovery. Preserve failure evidence.
+5. On success follow the promotion procedure below. Retain A's bytes until
+   explicitly released. Retention does not establish boot eligibility.
+
+## Promotion and interrupted commits
+
+[Android Verified Boot](https://android.googlesource.com/platform/external/avb/+/master/README.md)
+delays rollback-index updates until successful boot. OzmaOS additionally
+requires the [platform authority transaction](contracts/platform-update-authority.md).
+The protected floor binds a nonzero rollback index, generation ID and artifact
+digest. Require the signed Core index to equal the release security epoch.
+The experimental artifact digest is SHA-256 of the complete distributed
+`core.json` bytes, including both projection digests and header pins.
+
+1. Before trial and again before promotion, check recovery against the
+   proposed B floor. Equal index requires identical generation and digest.
+   A distinct rescue image therefore needs a strictly higher index under the
+   current contract. If unavailable, block promotion and provision qualified
+   recovery separately. Do not invent a recovery exemption.
+2. Persist the appraised decision and expected metadata revision, old floor,
+   B identity and recovery identity. Atomically promote B to active and clear
+   trial selection against that revision and exact old floor. Read back the
+   complete snapshot. A below-floor A must not remain selectable.
+3. Advance the floor against that exact promoted snapshot and old floor under
+   shared serialization with metadata commits. Verify protected readback
+   before recording SDK success. Block concurrent updates during reconciliation.
+
+| Observed after interruption | Coordinator action |
+| --- | --- |
+| Prior snapshot and old floor | Revalidate decision and authority before promotion; never infer success from a journal alone. |
+| Exact promoted snapshot and old floor | Revalidate approval and finish the pending advance. Do not start another trial. |
+| Exact promoted snapshot and B floor | Complete the original receipt once, including after a lost reply. |
+| Unreadable, mismatched or unexpected state | Report `OutcomeUnknown`, preserve evidence and stop mutation. Use only independently authorized recovery if safe boot cannot be established. |
+
+## Qualification order
+
+Start with offline full releases. Boot each slot with its peer absent. Inject
+power loss during staging, selection, attempt accounting, state migration,
+commit and floor advancement. Check signed QEMU boots in both directions,
+corrupt boot and resource projections, mixed generations, failed health,
+exhausted retries, rollback and independent recovery. Repeat with network
+distribution and reused blocks; require identical final slot digests.
+Keep production enablement gated on hardware-backed selection and recovery
+evidence for the target platform.
+
+Include torn selector writes, reset before health acknowledgement, stale
+appraisal, a competing metadata writer, recovery at equal index with a
+different digest, floor readback failure and user writes during rollback.
+Capture pre/post snapshots, floor identity, actual boot identity, attempts,
+state compatibility and SDK receipt for every injected failure.
