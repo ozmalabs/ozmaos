@@ -55,7 +55,7 @@ requires explicit approval of the prior pair and advances the revision to 3.
 `appimage-install:<id>` stays stable while the registered VM digest changes.
 This is local identity only. Approval, revocation and source continuity are
 operator responsibilities. Catalog copies are standalone and retained on
-disk; there is no garbage collection. Rebuild the Rust example below before
+disk; package copies have no garbage collection. Rebuild the Rust example below before
 using this catalog, including for document recovery tests.
 
 ### Live home mount (opt-in)
@@ -142,7 +142,7 @@ Executable rollback retains the selected documents. Deletion removes a file
 from the current view, but plaintext history remains. The store also has
 finite history and receipt limits; exhausting them can block recovery. Preserve
 the catalog and store together for investigation. No host filesystem mapping,
-cross-installation sharing, encryption or automatic pruning is provided.
+cross-installation sharing or encryption is provided.
 
 ### Save documents while the application runs
 
@@ -179,7 +179,7 @@ existing full snapshots. Once it writes a delta, older bridges cannot read
 that revision. Back up the whole catalog and its stores before upgrading.
 
 Each installation's `documents` item stores a full encoded snapshot at
-revisions 1, 17, 33 and every 16 revisions thereafter. Between checkpoints
+local store revisions 1, 17, 33 and every 16 revisions thereafter. Between checkpoints
 the bridge stores a delta only when smaller than a full snapshot. It retains
 the common prefix and suffix of the immediately preceding published revision
 and stores the replacement bytes and a 48-byte header containing the format,
@@ -188,8 +188,31 @@ revision stays the base even after selecting an older snapshot for restore.
 
 Reads verify the OzmaFS blobs and reconstruct at most 15 changes. History
 reports the reconstructed digest and encoded size. Keep the whole store:
-deleting a base can make dependent revisions unreadable. The provider still
-retains all revisions and receipts; no automatic pruning is performed.
+deleting a base can make dependent revisions unreadable. Retention is off by default.
+
+### Optional automatic document retention
+
+Back up the entire catalog first. Use the `version` from `history`. This
+example **permanently removes older document revisions** and keeps the newest 32:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" retain "$ID" "$INSTALL_REVISION" "$VERSION" 32
+```
+
+Choose 1–64 revisions or 0 to disable future pruning. The policy applies
+immediately and before subsequent launches. A running guest or pending save
+blocks compaction. If the selected revision falls outside the window, the
+operation reports `deferred` and keeps all history until the selection changes.
+Writes during a run can exceed the window and still exhaust provider capacity.
+
+The catalog rebuilds the retained range in a new store, verifies every
+snapshot and commits the new location before deleting retired stores and
+their receipts. Allow temporary space for both copies. An interrupted build
+can leave staging data until a retry with the same cutoff. Interrupted cleanup
+is retried at launch. Only use the updated catalog writer after compaction.
+Public revision numbers stay stable; `history` reports `keep` and
+`pruned_through`. Restart pagination if an old cursor has expired. Disabling
+retention cannot recover removed revisions. This is not secure erasure.
 
 ### Inspect and restore documents
 

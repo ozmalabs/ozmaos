@@ -56,6 +56,9 @@ exit 23
                 self.assertEqual(catalog_api['private_settings'](db, key)[1], b'saved')
                 head = catalog_api['document_revision'](db, key)
                 self.assertEqual(len(catalog_api['read_documents'](root, key, head)), 9)
+            policy = catalog_api['retain'](root, key, 1, head, 3)
+            self.assertEqual(policy['pruned_through'], head - 3)
+            self.assertFalse((root / ('documents-' + key)).exists())
             catalog_api['launch'](*args, live_mount=True)
             self.assertNotIn('note', catalog_api['read_documents'](root, key, head + 1))
 

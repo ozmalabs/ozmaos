@@ -376,6 +376,55 @@ class Catalog(unittest.TestCase):
         self.assertEqual(store(self.root, self.key, 19), snapshots[4])
         self.assertEqual(store(self.root, self.key, 16), snapshots[15])
 
+    def test_retention_compaction_recovery_and_automatic_reuse(self):
+        key = self.key
+        def append(n):
+            with api['catalog'](self.root) as db:
+                api['publish_documents'](db, self.root, key, f'{n:032x}',
+                                         b'a:' + b'00' * 128 + f'{n:02x}\n'.encode())
+        for n in range(1, 6):
+            append(n)
+        retain = api['retain']
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            retain(self.root, key, 1, 4, 2)
+        api['restore'](self.root, key, 1, 5, 1)
+        self.assertTrue(retain(self.root, key, 1, 6, 2)['deferred'])
+        api['restore'](self.root, key, 1, 6, 5)
+        old = self.root / ('documents-' + key)
+        original = api['document_store']
+        def fail_verify(root, *args):
+            if root != self.root and len(args) == 2:
+                return b'wrong'
+            return original(root, *args)
+        with patch.dict(retain.__globals__, document_store=fail_verify):
+            with self.assertRaisesRegex(RuntimeError, 'verification'):
+                retain(self.root, key, 1, 7, 2)
+        self.assertEqual(len(api['history'](self.root, key, 1)['entries']), 5)
+        with patch.dict(retain.__globals__, collect_retired=lambda *_: (_ for _ in ()).throw(OSError())):
+            with self.assertRaises(OSError):
+                retain(self.root, key, 1, 7, 2)
+        self.assertTrue(old.exists())
+        history = api['history'](self.root, key, 1)
+        self.assertEqual([e['revision'] for e in history['entries']], [4, 5])
+        with self.assertRaisesRegex(ValueError, 'unknown document'):
+            api['restore'](self.root, key, 1, 7, 3)
+        append(6)
+        with patch('runpy.run_path', return_value={'run': lambda *a, **kw: self.assertEqual(
+                kw['documents']['a'], bytes(128) + b'\x06')}):
+            launch(self.root, key, 1, None, None)
+        self.assertFalse(old.exists())
+        self.assertFalse(api['store_root'](self.root, key, 3).exists())
+        self.assertEqual(api['history'](self.root, key, 1)['pruned_through'], 4)
+        api['restore'](self.root, key, 1, 8, 5)
+        self.assertEqual(api['read_documents'](self.root, key, 5)['a'][-1], 5)
+        self.assertEqual(retain(self.root, key, 1, 9, 0)['keep'], 0)
+
+    def test_retention_denied_during_recovery(self):
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, 'a' * 32))
+        with self.assertRaisesRegex(RuntimeError, 'occupied'):
+            api['retain'](self.root, self.key, 1, 0, 2)
+
     def test_document_history_cursor(self):
         for prior in range(65):
             api['document_store'](self.root, self.key, prior, f'{prior:032x}', f'a:{prior:02x}\n'.encode())

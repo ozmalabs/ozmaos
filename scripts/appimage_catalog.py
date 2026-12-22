@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -42,6 +43,10 @@ def catalog(root):
         db.execute('''CREATE TABLE IF NOT EXISTS document_heads (
             id TEXT PRIMARY KEY, latest INTEGER NOT NULL, version INTEGER NOT NULL)''')
         db.execute('INSERT OR IGNORE INTO document_heads SELECT id,revision,revision FROM documents')
+        db.execute('''CREATE TABLE IF NOT EXISTS retention (
+            id TEXT PRIMARY KEY, base INTEGER NOT NULL, keep INTEGER NOT NULL)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS retired_stores (
+            id TEXT NOT NULL, base INTEGER NOT NULL, PRIMARY KEY(id, base))''')
         db.execute('''CREATE TABLE IF NOT EXISTS pending_save (
             token TEXT PRIMARY KEY, request TEXT NOT NULL, snapshot BLOB NOT NULL)''')
         db.execute('CREATE TABLE IF NOT EXISTS pending_settings (token TEXT PRIMARY KEY, value BLOB NOT NULL)')
@@ -119,18 +124,87 @@ def document_state(db, key):
                 version=head[1] if head else 0)
 
 
+def policy(db, key):
+    row = db.execute('SELECT base,keep FROM retention WHERE id=?', (key,)).fetchone()
+    return tuple(row) if row else (0, 0)
+
+
+def store_root(root, key, base):
+    if not re.fullmatch('[0-9a-f]{32}', key) or base < 0:
+        raise ValueError('invalid store identity')
+    return root / f'history-{key}-{base}' if base else root
+
+
+def collect_retired(root, key):
+    # Only committed retirements can be removed. Interrupted deletion is retryable.
+    with catalog(root) as db:
+        active, _ = policy(db, key)
+        for (base,) in db.execute('SELECT base FROM retired_stores WHERE id=?', (key,)).fetchall():
+            if base >= active:
+                raise RuntimeError('invalid retired store')
+            path = store_root(root, key, base) if base else root / f'documents-{key}'
+            try:
+                shutil.rmtree(path)
+            except FileNotFoundError:
+                pass
+            db.execute('DELETE FROM retired_stores WHERE id=? AND base=?', (key, base))
+
+
+def retain(root, key, revision, version=None, keep=None):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        state = document_state(db, key)
+        base, limit = policy(db, key)
+        if keep is not None:
+            if version != state['version'] or not 0 <= keep <= 64:
+                raise ValueError('stale version or invalid retention limit')
+            limit = keep
+        if db.execute('SELECT 1 FROM running').fetchone() or db.execute('SELECT 1 FROM pending_save').fetchone():
+            raise RuntimeError('catalog guest budget occupied or recovery pending')
+        latest = state['latest']
+        target = latest - limit if limit else base
+        deferred = target > base and state['current'] <= target
+        if target > base and not deferred:
+            source = store_root(root, key, base)
+            dest = store_root(root, key, target)
+            # A failed build is never selected. Discard its private staging tree on retry.
+            if dest.exists():
+                shutil.rmtree(dest)
+            dest.mkdir(mode=0o700)
+            for local in range(1, limit + 1):
+                data = document_store(source, key, target + local - base)
+                written = int(document_store(dest, key, local - 1, secrets.token_hex(16), data))
+                if written != local or document_store(dest, key, local) != data:
+                    raise RuntimeError('document compaction verification failed')
+            for directory in (dest, root):
+                fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            db.execute('INSERT INTO retired_stores VALUES (?,?)', (key, base))
+            base = target
+        db.execute('INSERT OR REPLACE INTO retention VALUES (?,?,?)', (key, base, limit))
+    collect_retired(root, key)
+    return dict(keep=limit, pruned_through=base, deferred=deferred)
+
+
 def history(root, key, revision, after=0):
     with catalog(root) as db:
         selected(db, key, revision)
         state = document_state(db, key)
-        if not 0 <= after <= state['latest']:
+        base, keep = policy(db, key)
+        if after == 0:
+            after = base
+        if not base <= after <= state['latest']:
             raise ValueError('invalid history cursor')
         entries = []
         if after < state['latest']:
-            page = json.loads(document_store(root, key, after, 'history'))
+            page = json.loads(document_store(store_root(root, key, base), key, after - base, 'history'))
             # A put can survive a crash before catalog publication. Only expose
             # revisions already committed in SQLite. Each store has one item.
             for entry in page['entries']:
+                entry['revision'] += base
                 if entry['revision'] > state['latest']:
                     break
                 if entry['item'] != 'documents' or entry['revision'] != after + 1:
@@ -140,7 +214,8 @@ def history(root, key, revision, after=0):
                 after += 1
             if not entries:
                 raise RuntimeError('missing document history')
-        return dict(**state, entries=entries, next_cursor=after if after < state['latest'] else None)
+        return dict(**state, keep=keep, pruned_through=base, entries=entries,
+                    next_cursor=after if after < state['latest'] else None)
 
 
 def restore(root, key, revision, version, target):
@@ -151,10 +226,10 @@ def restore(root, key, revision, version, target):
         state = document_state(db, key)
         if version != state['version']:
             raise ValueError('stale document version')
-        if not 1 <= target <= state['latest']:
+        if not policy(db, key)[0] < target <= state['latest']:
             raise ValueError('unknown document revision')
         # Verify the exact blob and snapshot structure before changing selection.
-        read_documents(root, key, target)
+        read_documents(root, key, target, db)
         if target != state['current']:
             db.execute('UPDATE documents SET revision=? WHERE id=?', (target, key))
             db.execute('UPDATE document_heads SET version=version+1 WHERE id=?', (key,))
@@ -166,11 +241,18 @@ def document_store(root, key, revision, token='read', data=b''):
     return subprocess.check_output([manager, 'documents', root, key, str(revision), token], input=data)
 
 
-def read_documents(root, key, revision):
+def read_documents(root, key, revision, db=None):
     if not revision:
         return {}
+    if db is None:
+        with sqlite3.connect(root / 'catalog.sqlite') as reader:
+            reader.execute('BEGIN')
+            return read_documents(root, key, revision, reader)
+    base, _ = policy(db, key)
+    if revision <= base:
+        raise ValueError('document revision pruned')
     files = {}
-    for line in document_store(root, key, revision).decode('ascii').splitlines():
+    for line in document_store(store_root(root, key, base), key, revision - base).decode('ascii').splitlines():
         name, data = line.split(':')
         files[name] = bytes.fromhex(data)
     return files
@@ -179,9 +261,11 @@ def read_documents(root, key, revision):
 def publish_documents(db, root, key, request, snapshot):
     state = document_state(db, key)
     prior = state['current']
-    previous = document_store(root, key, prior) if prior else b''
+    base, _ = policy(db, key)
+    root = store_root(root, key, base)
+    previous = document_store(root, key, prior - base) if prior else b''
     if snapshot != previous:
-        new = int(document_store(root, key, state['latest'], request, snapshot))
+        new = base + int(document_store(root, key, state['latest'] - base, request, snapshot))
         if new != state['latest'] + 1:
             raise RuntimeError('unexpected document revision')
         db.execute('INSERT OR REPLACE INTO documents VALUES (?,?)', (key, new))
@@ -274,10 +358,18 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
     token = secrets.token_hex(16)
     recover(root)
     with catalog(root) as db:
+        base, keep = policy(db, key)
+        compact = keep and document_state(db, key)['latest'] - base > keep
+        cleanup = db.execute('SELECT 1 FROM retired_stores WHERE id=?', (key,)).fetchone()
+    if compact:
+        retain(root, key, revision)
+    elif cleanup:
+        collect_retired(root, key)
+    with catalog(root) as db:
         row = selected(db, key, revision)
         snapshot = private_settings(db, key)
         document_selection = document_state(db, key)
-        files = read_documents(root, key, document_selection['current'])
+        files = read_documents(root, key, document_selection['current'], db)
 
     def reserve():
         # Reconcile a lost completion reply before competing for the slot.
@@ -308,13 +400,16 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
-    for action in ('install', 'update', 'rollback', 'run', 'list', 'recover', 'history', 'restore'):
+    for action in ('install', 'update', 'rollback', 'run', 'list', 'recover', 'history', 'restore', 'retain'):
         cmd = commands.add_parser(action)
-        if action in ('update', 'rollback', 'run', 'history', 'restore'):
+        if action in ('update', 'rollback', 'run', 'history', 'restore', 'retain'):
             cmd.add_argument('key')
             cmd.add_argument('revision', type=int)
         if action == 'history':
             cmd.add_argument('--after', type=int, default=0)
+        if action == 'retain':
+            cmd.add_argument('version', type=int)
+            cmd.add_argument('keep', type=int)
         if action == 'restore':
             cmd.add_argument('version', type=int)
             cmd.add_argument('target', type=int)
@@ -338,6 +433,8 @@ if __name__ == '__main__':
         print(json.dumps(history(**args)))
     elif action == 'restore':
         print(json.dumps(restore(**args)))
+    elif action == 'retain':
+        print(json.dumps(retain(**args)))
     elif action == 'recover':
         print(json.dumps({'status': recover(args['root'])}))
     elif action == 'run':
