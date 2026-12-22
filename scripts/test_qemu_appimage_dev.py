@@ -130,6 +130,7 @@ bb=/bin/busybox
 cd "$HOME/Documents"
 if test -s ../ozma-state; then
     test "$($bb cat ../ozma-state)" = saved
+    test -z "$($bb ls -A /Shared)"
     test "$($bb stat -c %s large)" = 120001
     test "$($bb stat -f -c %b .)" = 256
     test "$($bb stat -f -c %a .)" = 21
@@ -161,6 +162,11 @@ if test -s ../ozma-state; then
     exec 5<&- 6>&-
     exit 0
 fi
+set -- /Shared/*
+test "$#" = 1
+test "$($bb cat "$1")" = approved
+if (printf bad > "$1"); then exit 46; fi
+if $bb rm "$1"; then exit 47; fi
 for n in 1 2 3 4 5 6 7 8 9; do printf data > "file$n"; done
 $bb mkdir -p drafts/deep drafts/empty
 $bb mv file9 drafts/deep/note
@@ -185,8 +191,15 @@ exit 23
             args = (root, key, 1, os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'])
             command = ['python3', Path(__file__).with_name('appimage_catalog.py'), root]
             subprocess.check_output(command + ['set-quota', key, '1', '0', '128'])
+            owner = catalog_api['select'](root, source=pack, generation=generation, digest=digest)['id']
+            with catalog_api['catalog'](root) as db:
+                catalog_api['publish_documents'](db, root, owner, 'd' * 32,
+                                                 b'note:617070726f766564\nprivate:ff\n')
+            issued = json.loads(subprocess.check_output(command + ['grant', owner, '1', key, '1', 'note']))
             with self.assertRaisesRegex(RuntimeError, 'exit=23'):
                 catalog_api['launch'](*args, live_mount=True)
+            subprocess.check_output(command + ['revoke', owner, '1', issued['grant_id']])
+            self.assertEqual(catalog_api['read_documents'](root, owner, 1)['note'], b'approved')
             usage = json.loads(subprocess.check_output(command + ['usage', key, '1']))
             self.assertEqual(usage['used_bytes'], 120037)
             self.assertEqual(usage['available_bytes'], 131072 - 120037)

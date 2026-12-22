@@ -316,9 +316,18 @@ def staging_parent():
     return parent
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None):
     if os.geteuid() == 0:
         raise PermissionError('run QEMU as an unprivileged user')
+    if shared is not None:
+        if not live_mount:
+            raise ValueError('shared grants require --live-mount')
+        if (not isinstance(shared, dict) or len(shared) > 8 or not all(isinstance(v, bytes) for v in shared.values())
+                or sum(len(data) for data in shared.values()) > 262144):
+            raise ValueError('invalid shared grant set')
+        if any(not isinstance(grant_id, str) or not re.fullmatch('[0-9a-f]{32}', grant_id)
+               or not isinstance(data, bytes) for grant_id, data in shared.items()):
+            raise ValueError('invalid shared grant')
     with tempfile.TemporaryDirectory(dir=staging_parent()) as tmp:
         root = Path(tmp) / 'guest'
         for name in ('bin', 'dev', 'etc', 'proc', 'tmp'):
@@ -336,6 +345,12 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         if live_mount:
             if checkpoint is None or settings is None:
                 raise ValueError('live mount requires catalog')
+            shared_dir = root / 'Shared'
+            shared_dir.mkdir(mode=0o700)
+            for grant_id, data in (shared or {}).items():
+                (shared_dir / grant_id).write_bytes(data)
+                (shared_dir / grant_id).chmod(0o444)
+            shared_dir.chmod(0o555)
             helper = Path(__file__).resolve().parents[1] / 'sdk/appimage-fuse/target/x86_64-unknown-linux-musl/release/appimage-fuse'
             shutil.copyfile(helper, root / 'bin/appimage-fuse')
             (root / 'bin/appimage-fuse').chmod(0o755)

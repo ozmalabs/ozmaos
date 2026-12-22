@@ -895,3 +895,98 @@ class Catalog(unittest.TestCase):
         self.assertIsNone(last['next_cursor'])
         with self.assertRaisesRegex(ValueError, 'invalid history cursor'):
             api['history'](self.root, self.key, 1, 66)
+
+    def test_document_shares_follow_current_owner_revision(self):
+        grant = api['grant']
+        shares = api['shares']
+        shared_files = api['shared_files']
+        revoke = api['revoke']
+        recipient = select(self.root, **self.second)['id']
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, 'a' * 32,
+                                     b'notes/:\nnotes/readme:0102\nprivate:ff\n')
+
+        with self.assertRaises(ValueError):
+            grant(self.root, self.key, 1, self.key, 1, 'notes/readme')
+        with self.assertRaises(ValueError):
+            grant(self.root, self.key, 1, recipient, 1, '../private')
+        with self.assertRaises(ValueError):
+            grant(self.root, self.key, 1, recipient, 1, 'missing')
+
+        issued = grant(self.root, self.key, 1, recipient, 1, 'notes/readme')
+        self.assertIn('grant_id', issued)
+        grant_id = issued['grant_id']
+        incoming = shares(self.root, recipient, 1)
+        self.assertTrue(any(item.get('grant_id') == grant_id for item in incoming))
+        self.assertEqual(shared_files(self.root, recipient, 1), {grant_id: b'\x01\x02'})
+        with self.assertRaises(ValueError):
+            revoke(self.root, recipient, 1, grant_id)
+
+        # The grant identifies a path, not an old snapshot: its contents track
+        # the owner's current document revision and disappear if the file does.
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, 'b' * 32,
+                                     b'notes/:\nnotes/readme:0304\n')
+        self.assertEqual(shared_files(self.root, recipient, 1), {grant_id: b'\x03\x04'})
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, 'c' * 32, b'other:05\n')
+        self.assertEqual(shared_files(self.root, recipient, 1), {})
+        revoke(self.root, self.key, 1, grant_id)
+        self.assertFalse(any(item.get('grant_id') == grant_id for item in shares(self.root, recipient, 1)))
+
+    def test_document_shares_expire_and_uninstall_invalidate(self):
+        grant = api['grant']
+        shares = api['shares']
+        shared_files = api['shared_files']
+        recipient = select(self.root, **self.second)['id']
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, 'a' * 32, b'file:aa\n')
+        with patch('time.time', return_value=100):
+            expired = grant(self.root, self.key, 1, recipient, 1, 'file', expires=101)['grant_id']
+        self.assertFalse(any(item.get('grant_id') == expired for item in shares(self.root, recipient, 1)))
+        self.assertNotIn(expired, shared_files(self.root, recipient, 1))
+        active = grant(self.root, self.key, 1, recipient, 1, 'file')['grant_id']
+        api['uninstall'](self.root, recipient, 1)
+        self.assertEqual(shares(self.root, self.key, 1, outgoing=True), [])
+        api['reinstall'](self.root, recipient, 2, **self.second)
+        self.assertNotIn(active, shared_files(self.root, recipient, 3))
+
+    def test_grant_staging_and_update_invalidation(self):
+        recipient = select(self.root, **self.first)['id']
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, 'f' * 32, b'note:ff\n')
+        args = self.root, self.key, 1, recipient, 1, 'note'
+        issued = api['grant'](*args)
+        def changed(*unused, shared, reserve, **kwargs):
+            self.assertEqual(shared, {issued['grant_id']: b'\xff'})
+            api['revoke'](self.root, self.key, 1, issued['grant_id'])
+            reserve()
+        with patch('runpy.run_path', return_value={'run': changed}):
+            with self.assertRaisesRegex(RuntimeError, 'shared documents changed'):
+                launch(self.root, recipient, 1, None, None, live_mount=True)
+        api['grant'](*args)
+        select(self.root, key=self.key, revision=1, **self.second)
+        self.assertEqual(api['shares'](self.root, recipient, 1), [])
+
+    def test_shared_capacity_and_owner_uninstall(self):
+        recipient = select(self.root, **self.second)['id']
+        second = select(self.root, **self.first)['id']
+        args = self.root, recipient, 1
+        api['storage_usage'](self.root, second, 1, 0, 256)
+        with api['catalog'](self.root) as db:
+            rows = ''.join(f'f{i}:ff\n' for i in range(8)).encode()
+            api['publish_documents'](db, self.root, self.key, 'a' * 32, rows)
+            api['publish_documents'](db, self.root, second, 'b' * 32, b'large:01\n')
+        for i in range(7):
+            api['grant'](self.root, self.key, 1, recipient, 1, f'f{i}')
+        api['grant'](self.root, second, 1, recipient, 1, 'large')
+        with self.assertRaisesRegex(ValueError, 'quota'):
+            api['grant'](self.root, self.key, 1, recipient, 1, 'f7')
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, second, 'c' * 32, b'large:' + b'00' * 262144 + b'\n')
+        with self.assertRaisesRegex(ValueError, 'quota'):
+            api['shared_files'](*args)
+        usage = api['storage_usage'](*args)
+        self.assertEqual((usage['used_bytes'], usage['shared_bytes']), (0, 262151))
+        api['uninstall'](self.root, second, 1)
+        self.assertEqual(len(api['shared_files'](*args)), 7)

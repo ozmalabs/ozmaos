@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 
 from ozma_sdk import Package
@@ -145,6 +146,10 @@ def catalog(root):
         db.execute('''CREATE TABLE IF NOT EXISTS retained_installs (
             id TEXT PRIMARY KEY, revision INTEGER NOT NULL, generation TEXT NOT NULL,
             digest TEXT NOT NULL)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS grants (
+            grant_id TEXT PRIMARY KEY, owner TEXT NOT NULL, owner_revision INTEGER NOT NULL,
+            recipient TEXT NOT NULL, recipient_revision INTEGER NOT NULL,
+            path_hash TEXT NOT NULL, expires INTEGER, UNIQUE(owner, recipient, path_hash))''')
         db.execute('''CREATE TABLE IF NOT EXISTS removed_stores (
             id TEXT NOT NULL, name TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,
             PRIMARY KEY(id,name))''')
@@ -301,6 +306,7 @@ def uninstall(root, key, revision, *, delete_data=False):
         else:
             db.execute('INSERT INTO retained_installs VALUES (?,?,?,?)',
                        (key, revision + 1, row['generation'], row['digest']))
+        db.execute('DELETE FROM grants WHERE owner=? OR recipient=?', (key, key))
         db.execute('DELETE FROM installs WHERE id=?', (key,))
     if delete_data:
         collect_removed(root, key)
@@ -372,6 +378,7 @@ def select(root, *, source=None, generation=None, digest=None, key=None, revisio
         elif prior:
             if generation == prior['generation']:
                 raise ValueError('already selected')
+            db.execute('DELETE FROM grants WHERE owner=? OR recipient=?', (key, key))
             db.execute('''UPDATE installs SET revision=revision+1, previous_generation=generation,
                           previous_digest=digest, generation=?, digest=? WHERE id=?''',
                        (generation, digest, key))
@@ -708,7 +715,10 @@ def storage_usage(root, key, revision, epoch=None, kib=None):
                                  if entry.is_file(follow_symlinks=False))
         backups, stored = db.execute('SELECT count(*),coalesce(sum(length(data)),0) FROM backups WHERE id=?',
                                      (key,)).fetchone()
+        incoming, shared = resolve_shares(db, root, key, revision, enforce=False)
         return dict(epoch=current_epoch, quota_bytes=limit, used_bytes=used, available_bytes=limit-used,
+                    incoming_grants=len(incoming), shared_bytes=sum(map(len, shared.values())),
+                    shared_limit_bytes=SHARED_LIMIT,
                     entries=len(files), entry_limit=32, settings_bytes=len(private_settings(db, key)[1]),
                     current=state['current'], retained_revisions=state['latest']-base, keep=keep,
                     store_blob_bytes=blob_bytes, encrypted_documents=encrypted,
@@ -998,6 +1008,90 @@ def write_settings(db, key, data):
                (key, version, seal(db.cipher, data, 'settings', key, version)))
 
 
+SHARED_LIMIT = 256 * 1024
+
+
+def share_hash(owner, path):
+    return hashlib.sha256(f'{owner}:{path}'.encode()).hexdigest()
+
+
+def active_grants(db, key, revision, outgoing=False):
+    now = int(time.time())
+    db.execute('DELETE FROM grants WHERE expires<=?', (now,))
+    side = 'owner' if outgoing else 'recipient'
+    return db.execute(f'''SELECT g.* FROM grants g
+        JOIN installs o ON o.id=g.owner AND o.revision=g.owner_revision
+        JOIN installs r ON r.id=g.recipient AND r.revision=g.recipient_revision
+        WHERE g.{side}=? AND g.{side}_revision=? ORDER BY g.grant_id''', (key, revision)).fetchall()
+
+
+def resolve_shares(db, root, key, revision, outgoing=False, *, enforce=True):
+    cache, entries, files = {}, [], {}
+    for row in active_grants(db, key, revision, outgoing):
+        owner = row['owner']
+        if owner not in cache:
+            state = document_state(db, owner)
+            tree = read_documents(root, owner, state['current'], db)
+            cache[owner] = (state['version'], {share_hash(owner, p): (p, v)
+                                              for p, v in tree.items() if not p.endswith('/')})
+        version, tree = cache[owner]
+        path, data = tree.get(row['path_hash'], (None, None))
+        entry = dict(row)
+        del entry['path_hash']
+        entry.update(path=path, document_version=version, bytes=len(data) if data is not None else None)
+        entries.append(entry)
+        if data is not None:
+            files[row['grant_id']] = data
+    if enforce and not outgoing and (len(entries) > 8 or sum(map(len, files.values())) > SHARED_LIMIT):
+        raise ValueError('shared document quota exceeded')
+    return entries, files
+
+
+def grant(root, key, revision, recipient, recipient_revision, path, *, expires=None):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        selected(db, recipient, recipient_revision)
+        if key == recipient or path.endswith('/'):
+            raise ValueError('invalid grant')
+        if expires is not None and (type(expires) is not int or not int(time.time()) < expires < 2**63):
+            raise ValueError('invalid expiration')
+        if path not in read_documents(root, key, document_revision(db, key), db):
+            raise ValueError('missing document')
+        active_grants(db, recipient, recipient_revision)
+        grant_id = secrets.token_hex(16)
+        try:
+            db.execute('INSERT INTO grants VALUES (?,?,?,?,?,?,?)',
+                       (grant_id, key, revision, recipient, recipient_revision, share_hash(key, path), expires))
+        except sqlite3.IntegrityError as exc:
+            raise ValueError('duplicate grant') from exc
+        entries, _ = resolve_shares(db, root, recipient, recipient_revision)
+        for entry in entries:
+            if entry['grant_id'] == grant_id:
+                return entry
+        raise ValueError('grant expired during approval')
+
+
+def revoke(root, key, revision, grant_id):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        if not db.execute('DELETE FROM grants WHERE owner=? AND owner_revision=? AND grant_id=?',
+                          (key, revision, grant_id)).rowcount:
+            raise ValueError('unknown owner grant')
+        return dict(revoked=grant_id)
+
+
+def shares(root, key, revision, outgoing=False):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        return resolve_shares(db, root, key, revision, outgoing, enforce=False)[0]
+
+
+def shared_files(root, key, revision):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        return resolve_shares(db, root, key, revision)[1]
+
+
 def launch(root, key, revision, kernel, busybox, *, live_mount=False):
     runner = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))['run']
     token = secrets.token_hex(16)
@@ -1017,6 +1111,7 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
     with catalog(root) as db:
         row = selected(db, key, revision)
         snapshot = private_settings(db, key)
+        sharing = resolve_shares(db, root, key, revision) if live_mount else None
         document_selection = document_state(db, key)
         quota = quota_policy(db, key)
         backup = backup_policy(db, key)
@@ -1039,6 +1134,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
                 raise RuntimeError('backup policy changed during staging')
             if quota_policy(db, key) != quota:
                 raise RuntimeError('quota changed during staging')
+            if live_mount and sharing != resolve_shares(db, root, key, revision):
+                raise RuntimeError('shared documents changed during staging')
             if private_settings(db, key) != snapshot or document_state(db, key) != document_selection:
                 raise RuntimeError('settings changed during staging')
             if db.execute('SELECT 1 FROM running').fetchone():
@@ -1054,13 +1151,26 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
            kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
            checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
            **({'live_mount': True, 'metadata': metadata, 'backup_source': backup['source'],
-               'quota': quota[1]} if live_mount else {}))
+               'quota': quota[1], 'shared': sharing[1]} if live_mount else {}))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
+    for action in ('grant', 'shares', 'revoke'):
+        cmd = commands.add_parser(action)
+        cmd.add_argument('key')
+        cmd.add_argument('revision', type=int)
+        if action == 'grant':
+            cmd.add_argument('recipient')
+            cmd.add_argument('recipient_revision', type=int)
+            cmd.add_argument('path')
+            cmd.add_argument('--expires', type=int)
+        elif action == 'shares':
+            cmd.add_argument('--outgoing', action='store_true')
+        else:
+            cmd.add_argument('grant_id')
     commands.add_parser('retained')
     commands.add_parser('collect-removed')
     for action in ('uninstall', 'purge', 'reinstall'):
@@ -1119,7 +1229,8 @@ if __name__ == '__main__':
             cmd.add_argument('--approve-dev-guest', action='store_true', required=True)
     args = vars(parser.parse_args())
     action = args.pop('action')
-    lifecycle = {'retained': retained, 'collect-removed': collect_removed, 'uninstall': uninstall,
+    lifecycle = {'grant': grant, 'shares': shares, 'revoke': revoke,
+                 'retained': retained, 'collect-removed': collect_removed, 'uninstall': uninstall,
                  'purge': purge, 'reinstall': reinstall}
     if action in lifecycle:
         print(json.dumps(lifecycle[action](**args)))

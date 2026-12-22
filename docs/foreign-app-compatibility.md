@@ -180,6 +180,39 @@ history. The host also stores compact changes when they save space, as described
 The default snapshot mode described below remains available without
 FUSE.
 
+### Read-only sharing between installations
+
+An operator can grant a recipient access to one regular file under the
+owner's `Documents` tree. Use the installation IDs and revisions from `list`:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" grant "$OWNER" "$OWNER_REV" "$RECIPIENT" "$RECIPIENT_REV" notes/readme --expires "$UNIX_SECONDS"
+python3 scripts/appimage_catalog.py "$CATALOG" shares "$RECIPIENT" "$RECIPIENT_REV"
+python3 scripts/appimage_catalog.py "$CATALOG" shares "$OWNER" "$OWNER_REV" --outgoing
+python3 scripts/appimage_catalog.py "$CATALOG" revoke "$OWNER" "$OWNER_REV" "$GRANT_ID"
+```
+
+Omit `--expires` for no time limit. Expiry uses the host wall clock. At each
+`--live-mount` launch the broker copies the owner's currently selected bytes
+to `/Shared/<grant_id>` in the guest. Files are root-owned, mode 0444, under
+a mode 0555 directory. No owner directory is mounted. The default snapshot
+runner does not deliver shares. A missing file is omitted. The grant follows
+the path, including later replacements and restored versions; revoke it before
+reusing the name for sensitive data. The grant table stores a path hash,
+which can reveal predictable names, and plaintext relationship metadata.
+
+The host checks the grants again before reserving a guest. Changes during
+staging invalidate the launch. Revocation and expiration affect future launches;
+they cannot recall bytes already staged for a reserved guest or copies saved
+by the recipient. Updating, rolling back or uninstalling either installation
+removes its grants, including when retaining data for reinstall.
+
+Each recipient may have eight grants totaling 256 KiB. `usage` reports
+`incoming_grants`, `shared_bytes` and `shared_limit_bytes` separately from
+private storage. If later changes exceed the budget, the live launch fails;
+use `shares` and `revoke` to reduce it. Copies made inside the recipient's
+private Documents tree count against its own quota.
+
 ### Document quotas and usage
 
 Rebuild both Rust binaries and update the launcher together. The live mount
@@ -458,7 +491,7 @@ Executable rollback retains the selected documents. Deletion removes a file
 from the current view, but retained history remains. The store also has
 finite history and receipt limits; exhausting them can block recovery. Preserve
 the catalog and store together for investigation. No host filesystem mapping,
-or cross-installation sharing is provided.
+or cross-installation sharing is provided in the default snapshot runner.
 
 ### Save documents while the application runs
 
