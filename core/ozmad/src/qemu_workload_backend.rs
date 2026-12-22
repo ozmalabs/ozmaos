@@ -404,12 +404,11 @@ impl DisposableAdmission {
         &mut self,
         store: &mut LocalWorkloadStore,
         id: &WorkloadId,
-        digest: &str,
-        memory_mib: u32,
-        vcpus: u8,
+        artifact: &QemuVmArtifact,
+        owner: WorkloadOwnerId,
         requirements: WorkloadRequirements,
     ) -> Result<WorkloadOwnerId, WorkloadError> {
-        let owner = WorkloadOwnerId::parse(format!("appimage-dev:{digest}"))?;
+        let (memory_mib, vcpus) = (artifact.memory_mib, artifact.vcpus);
         let claim = |units| ResourceClaim {
             units,
             minimum_enforcement: MinimumEnforcement::ObserveOnly,
@@ -421,7 +420,7 @@ impl DisposableAdmission {
             workload_id: id.clone(),
             backend: BackendKind::VirtualMachine,
             phase: DesiredPhase::Running,
-            artifact_digest: digest.into(),
+            artifact_digest: artifact.digest.clone(),
             requirements,
             expected_admission_revision: self.0.revision(),
             lease_ttl_ms: 60_000,
@@ -453,10 +452,31 @@ pub fn reconcile_disposable(
     artifact: QemuVmArtifact,
     requirements: crate::workload::WorkloadRequirements,
 ) -> Result<Vec<u8>, WorkloadError> {
+    reconcile_installation(artifact, requirements, None)
+}
+
+/// Development only. The installation ID comes from the trusted host catalog,
+/// never from application metadata. It grants no broker access.
+pub fn reconcile_installation(
+    artifact: QemuVmArtifact,
+    requirements: WorkloadRequirements,
+    installation: Option<&str>,
+) -> Result<Vec<u8>, WorkloadError> {
     use crate::workload::reconcile_workload;
     let root = artifact.state_root.clone();
-    let (memory_mib, vcpus) = (artifact.memory_mib, artifact.vcpus);
     let digest = artifact.digest.clone();
+    let owner = match installation {
+        Some(key)
+            if key.len() == 32
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+        {
+            WorkloadOwnerId::parse(format!("appimage-install:{key}"))?
+        }
+        Some(_) => return Err(WorkloadError::Invalid("installation ID")),
+        None => WorkloadOwnerId::parse(format!("appimage-dev:{digest}"))?,
+    };
     let id = WorkloadId::parse("appimage")?;
     let mut backend = QemuVmWorkloadBackend::open(root.join("vm.json"), [artifact])?;
     let mut store = LocalWorkloadStore::open(root.join("desired.json"))?;
@@ -466,7 +486,13 @@ pub fn reconcile_disposable(
     backend.disposable = true;
     backend.capabilities().check_requirements(&requirements)?;
     let mut admission = DisposableAdmission::open(&root)?;
-    let owner = admission.reserve(&mut store, &id, &digest, memory_mib, vcpus, requirements)?;
+    let owner = admission.reserve(
+        &mut store,
+        &id,
+        backend.artifact(&digest)?,
+        owner,
+        requirements,
+    )?;
     // Include cold TCG firmware and kernel startup in the outer deadline.
     // The guest independently limits AppRun to eight seconds.
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -698,7 +724,22 @@ mod tests {
         let id = WorkloadId::parse("appimage").unwrap();
         let digest = "a".repeat(64);
         let owner = admission
-            .reserve(&mut store, &id, &digest, 512, 1, Default::default())
+            .reserve(
+                &mut store,
+                &id,
+                &QemuVmArtifact {
+                    digest,
+                    memory_mib: 512,
+                    vcpus: 1,
+                    qemu: PathBuf::new(),
+                    kernel: PathBuf::new(),
+                    initramfs: PathBuf::new(),
+                    state_root: root.clone(),
+                    kernel_cmdline: String::new(),
+                },
+                WorkloadOwnerId::parse("appimage-install:test").unwrap(),
+                Default::default(),
+            )
             .unwrap();
         assert_eq!(store.snapshot().owner(&id), Some(&owner));
         let mut stop = WorkloadStopMutation {

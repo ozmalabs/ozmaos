@@ -32,7 +32,7 @@ $bb poweroff -f
 '''
 
 
-def run(pack_path, generation, sha256, kernel, busybox):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None):
     if os.geteuid() == 0:
         raise PermissionError('run QEMU as an unprivileged user')
     with tempfile.TemporaryDirectory() as tmp:
@@ -67,8 +67,13 @@ def run(pack_path, generation, sha256, kernel, busybox):
         local_qemu.chmod(0o500)
         local_kernel.chmod(0o400)
         archive.chmod(0o400)
-        result = subprocess.run([manager, local_qemu, local_kernel, archive, tmp],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
+        command = [manager, local_qemu, local_kernel, archive, tmp]
+        if installation is not None:
+            command.append(installation)
+        on_stopped = reserve() if reserve is not None else None
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
+        if on_stopped is not None:
+            on_stopped()
         markers = [line for line in result.stdout.splitlines() if line.startswith(b'ozma-guest:')]
         if markers != [b'ozma-guest: starting', b'ozma-guest: exit=0']:
             raise RuntimeError(f'guest did not report success: {markers[:2]!r}')

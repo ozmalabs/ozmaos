@@ -11,6 +11,7 @@ from unittest.mock import patch
 from ozma_sdk.ozmapack_appimage import import_appimage
 
 run = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))['run']
+catalog_api = runpy.run_path(str(Path(__file__).with_name('appimage_catalog.py')))
 
 
 @unittest.skipUnless(all(os.getenv(k) for k in ('APPIMAGE_TEST_RUNTIME', 'OZMA_KERNEL', 'OZMA_BUSYBOX')),
@@ -44,6 +45,8 @@ echo ok > "$HOME/test"
                 pack = work / 'pack'
                 generation = import_appimage(image, pack, sha256=digest, architecture='x86_64')['generation']
                 inputs = (os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'])
+                catalog = work / 'catalog'
+                installed = catalog_api['select'](catalog, source=pack, generation=generation, digest=digest)
                 with patch('subprocess.run') as spawn:
                     with self.assertRaisesRegex(ValueError, 'digest mismatch'):
                         run(pack, generation, '0' * 64, *inputs)
@@ -54,12 +57,12 @@ echo ok > "$HOME/test"
                 def check_journal(args, **kwargs):
                     result = execute(args, **kwargs)
                     if Path(args[0]).name == 'appimage-guest':
-                        state = Path(args[-1])
+                        state = Path(args[4])
                         desired = json.loads((state / 'desired.json').read_bytes())
                         record, = desired['workloads']
                         vm, = json.loads((state / 'vm.json').read_bytes())['records']
                         reservation, = json.loads((state / 'admission.json').read_bytes())['reservations']
-                        self.assertEqual(record['owner'], 'appimage-dev:' + vm['artifact_digest'])
+                        self.assertEqual(record['owner'], 'appimage-install:' + installed['id'])
                         self.assertEqual(reservation['caller_id'], 'owner-' + hashlib.sha256(
                             record['owner'].encode()).hexdigest())
                         self.assertEqual(reservation['reservation_id'],
@@ -85,7 +88,9 @@ echo ok > "$HOME/test"
                     if status:
                         expected = 137 if status == 'timeout' else status
                         with self.assertRaisesRegex(RuntimeError, f'exit={expected}'):
-                            run(pack, generation, digest, *inputs)
+                            catalog_api['launch'](catalog, installed['id'], 1, *inputs)
                     else:
-                        run(pack, generation, digest, *inputs)
+                        catalog_api['launch'](catalog, installed['id'], 1, *inputs)
                 self.assertEqual(len(completed), 1)
+                with catalog_api['catalog'](catalog) as db:
+                    self.assertIsNone(db.execute('SELECT * FROM running').fetchone())

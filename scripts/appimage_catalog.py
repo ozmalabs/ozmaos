@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Host-local development catalog for approved OzmaPack AppImages."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import secrets
+import sqlite3
+import tempfile
+from contextlib import contextmanager
+
+from ozma_sdk import Package
+from ozma_sdk.ozmapack_appimage import stage_guest_image
+
+
+@contextmanager
+def catalog(root):
+    root.mkdir(mode=0o700, exist_ok=True)
+    st = root.lstat()
+    if root.is_symlink() or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise PermissionError('requires private locally owned catalog')
+    db = sqlite3.connect(root / 'catalog.sqlite', timeout=0)
+    db.row_factory = sqlite3.Row
+    try:
+        db.execute('PRAGMA synchronous=FULL')
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('''CREATE TABLE IF NOT EXISTS installs (
+            id TEXT PRIMARY KEY, revision INTEGER NOT NULL, generation TEXT NOT NULL,
+            digest TEXT NOT NULL, previous_generation TEXT, previous_digest TEXT)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS running (
+            slot INTEGER PRIMARY KEY CHECK(slot=1), id TEXT NOT NULL, revision INTEGER NOT NULL,
+            token TEXT NOT NULL)''')
+        yield db
+        db.commit()
+    finally:
+        db.close()
+
+
+def selected(db, key, revision):
+    row = db.execute('SELECT * FROM installs WHERE id=?', (key,)).fetchone()
+    if not row or row['revision'] != revision:
+        raise ValueError('missing installation or stale revision')
+    return row
+
+
+def verify(path, generation, digest, tmp):
+    if not re.fullmatch('[0-9a-f]{64}', generation):
+        raise ValueError('invalid generation')
+    with Package.open(path) as pack:
+        stage_guest_image(pack, tmp / 'check', generation=generation, sha256=digest,
+                          architecture='x86_64', max_bytes=64 * 1024 * 1024)
+
+
+def select(root, *, source=None, generation=None, digest=None, key=None, revision=None):
+    """Install, update or explicitly reapprove the retained previous generation."""
+    with catalog(root) as db, tempfile.TemporaryDirectory(dir=root) as tmp:
+        prior = selected(db, key, revision) if key else None
+        if db.execute('SELECT 1 FROM running WHERE id=?', (key,)).fetchone():
+            raise RuntimeError('installation in use')
+        if not re.fullmatch('[0-9a-f]{64}', generation or ''):
+            raise ValueError('invalid generation')
+        path = root / (generation + '.pack')
+        if source is None:
+            if not prior or (generation, digest) != (prior['previous_generation'], prior['previous_digest']):
+                raise ValueError('rollback approval mismatch')
+        elif not path.exists():
+            with Package.open(source) as pack:
+                if pack.head != generation:
+                    raise ValueError('source generation mismatch')
+                pack.standalone(Path(tmp) / 'snapshot')
+            stage = Path(tmp) / 'snapshot'
+            verify(stage, generation, digest, Path(tmp))
+            stage.chmod(0o400)
+            with stage.open('rb') as f:
+                os.fsync(f.fileno())
+            os.link(stage, path)
+        if not (Path(tmp) / 'snapshot').exists():
+            verify(path, generation, digest, Path(tmp))
+        fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if prior:
+            if generation == prior['generation']:
+                raise ValueError('already selected')
+            db.execute('''UPDATE installs SET revision=revision+1, previous_generation=generation,
+                          previous_digest=digest, generation=?, digest=? WHERE id=?''',
+                       (generation, digest, key))
+        else:
+            key = secrets.token_hex(16)
+            db.execute('INSERT INTO installs VALUES (?,1,?,?,NULL,NULL)', (key, generation, digest))
+        return dict(db.execute('SELECT * FROM installs WHERE id=?', (key,)).fetchone())
+
+
+def launch(root, key, revision, kernel, busybox):
+    runner = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))['run']
+    token = secrets.token_hex(16)
+    with catalog(root) as db:
+        row = selected(db, key, revision)
+
+    def reserve():
+        with catalog(root) as db:
+            if selected(db, key, revision) != row:
+                raise RuntimeError('installation changed')
+            if db.execute('SELECT 1 FROM running').fetchone():
+                raise RuntimeError('catalog guest budget occupied')
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (key, revision, token))
+        return release
+    # A crash or uncertain manager outcome leaves the slot held. Never expire a
+    # potentially live guest merely because the launcher is gone.
+    def release():
+        with catalog(root) as db:
+            if db.execute('DELETE FROM running WHERE slot=1 AND token=?', (token,)).rowcount != 1:
+                raise RuntimeError('guest ownership changed')
+    runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
+           kernel, busybox, installation=key, reserve=reserve)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('root', type=Path)
+    commands = parser.add_subparsers(dest='action', required=True)
+    for action in ('install', 'update', 'rollback', 'run', 'list'):
+        cmd = commands.add_parser(action)
+        if action in ('update', 'rollback', 'run'):
+            cmd.add_argument('key')
+            cmd.add_argument('revision', type=int)
+        if action in ('install', 'update'):
+            cmd.add_argument('source', type=Path)
+        if action in ('install', 'update', 'rollback'):
+            cmd.add_argument('generation')
+            cmd.add_argument('digest')
+        if action == 'run':
+            cmd.add_argument('kernel')
+            cmd.add_argument('busybox')
+            cmd.add_argument('--approve-dev-guest', action='store_true', required=True)
+    args = vars(parser.parse_args())
+    action = args.pop('action')
+    if action == 'list':
+        with catalog(args['root']) as db:
+            print(json.dumps([dict(row) for row in db.execute('''SELECT installs.*, running.slot IS NOT NULL AS held
+                FROM installs LEFT JOIN running USING(id) ORDER BY installs.id''')]))
+    elif action == 'run':
+        del args['approve_dev_guest']
+        launch(**args)
+    else:
+        print(json.dumps(select(**args)))

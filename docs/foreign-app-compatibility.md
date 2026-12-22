@@ -34,6 +34,38 @@ unverified publisher and any unresolved `AppRun` link. `launch=false` and
 empty grants apply to every image. Disable automatic desktop registration
 and embedded updaters. Type 1 is unsupported.
 
+## Persistent development installations
+
+Use a private, locally owned catalog directory under a trusted parent on a
+local Linux filesystem. Run as a non-root user. Build the Rust example below
+before launch. Supply generation and digest pins from trusted host policy.
+
+```sh
+export PYTHONPATH=../ozma-sdk/python
+python3 scripts/appimage_catalog.py "$CATALOG" install viewer.pack "$GEN1" "$SHA1"
+python3 scripts/appimage_catalog.py "$CATALOG" list
+python3 scripts/appimage_catalog.py "$CATALOG" update "$ID" 1 newer.pack "$GEN2" "$SHA2"
+python3 scripts/appimage_catalog.py "$CATALOG" run "$ID" 2 "$OZMA_KERNEL" "$OZMA_BUSYBOX" --approve-dev-guest
+python3 scripts/appimage_catalog.py "$CATALOG" rollback "$ID" 2 "$GEN1" "$SHA1"
+```
+
+Use the random installation `id` returned by install. The selector checks
+the expected revision and revalidates the pack before switching. Rollback
+requires explicit approval of the prior pair and advances the revision to 3.
+`appimage-install:<id>` stays stable while the registered VM digest changes.
+This is local identity only. Approval, revocation and source continuity are
+operator responsibilities. Catalog copies are standalone and retained on
+disk; there is no garbage collection or persistent guest home yet.
+
+SQLite serializes selection and reserves one guest slot per catalog after
+staging. Launch rechecks selection before taking that slot. The holder cannot
+be updated during execution. The slot is released on successful manager return
+after observed stop, even when AppRun failed. A crash or manager error leaves
+the catalog blocked (`held=1`); preserve state for operator investigation.
+There is no automatic stale-slot recovery. This cooperative limit does not
+cover direct fixture invocations or independent catalogs. Exercise the catalog
+with `APPIMAGE_TEST_RUNTIME` set and `python3 -m unittest scripts/test_appimage_catalog.py`.
+
 ## Disposable x86-64 AppImage guest experiment
 
 Only use trusted development fixtures. This standalone script exercises the
@@ -42,7 +74,7 @@ Python stages the pinned image and builds the initramfs. It makes private,
 read-only copies of the trusted kernel and QEMU executable for the VM artifact
 registry. Use a local executable temporary filesystem, with space for those
 copies and the image and archive. The Rust example registers the bundle digest
-and derives a development owner `appimage-dev:<bundle digest>` from the trusted
+and for direct invocations derives a development owner `appimage-dev:<bundle digest>` from the trusted
 registry. This identifies the run's inputs; it does not authenticate a publisher
 or provide a stable identity across updates.
 
