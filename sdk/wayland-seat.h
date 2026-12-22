@@ -38,6 +38,8 @@ struct ozma_seat_client {
   struct wl_resource *keyboard;
   struct wl_resource *pointer;
   uint32_t pointer_serial;
+  uint32_t key_serial;
+  uint32_t enter_serial;
   uint32_t pointer_buttons;
 };
 
@@ -210,8 +212,8 @@ static void ozma_seat_get_keyboard(struct wl_client *client,
       if (key)
         *key = ozma_seat.keys[i];
     }
-    wl_keyboard_send_enter(c->keyboard, ozma_seat_serial(), ozma_seat.focus,
-                           &keys);
+    c->enter_serial = c->key_serial = ozma_seat_serial();
+    wl_keyboard_send_enter(c->keyboard, c->key_serial, ozma_seat.focus, &keys);
     ozma_seat_send_modifiers(c->keyboard);
     wl_array_release(&keys);
   }
@@ -274,7 +276,8 @@ static void seat_focus(struct wl_resource *surface) {
           if (p)
             *p = ozma_seat.keys[i];
         }
-        wl_keyboard_send_enter(c->keyboard, ozma_seat_serial(), surface, &keys);
+        c->enter_serial = c->key_serial = ozma_seat_serial();
+        wl_keyboard_send_enter(c->keyboard, c->key_serial, surface, &keys);
         ozma_seat_send_modifiers(c->keyboard);
         wl_array_release(&keys);
       }
@@ -409,11 +412,12 @@ static void seat_input(const char *line) {
   wl_list_for_each(c, &ozma_seat.clients,
                    link) if (c->keyboard &&
                              wl_resource_get_client(c->resource) ==
-                                 wl_resource_get_client(ozma_seat.focus))
-      wl_keyboard_send_key(c->keyboard, ozma_seat_serial(), ozma_seat_time(),
-                           code,
-                           down ? WL_KEYBOARD_KEY_STATE_PRESSED
-                                : WL_KEYBOARD_KEY_STATE_RELEASED);
+                                 wl_resource_get_client(ozma_seat.focus)) {
+    c->key_serial = ozma_seat_serial();
+    wl_keyboard_send_key(c->keyboard, c->key_serial, ozma_seat_time(), code,
+                         down ? WL_KEYBOARD_KEY_STATE_PRESSED
+                              : WL_KEYBOARD_KEY_STATE_RELEASED);
+  }
   if (ozma_seat.focus) {
     wl_list_for_each(c, &ozma_seat.clients,
                      link) if (c->keyboard &&

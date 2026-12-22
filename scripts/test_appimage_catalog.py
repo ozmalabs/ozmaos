@@ -157,6 +157,26 @@ class SaveProtocol(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('APPIMAGE_TEST_RUNTIME'), 'needs x86-64 AppImage runtime')
 class Catalog(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('OZMA_NATIVE_SCHEDULER') == '1', 'requires sqlite-provider bridge')
+    def test_simultaneous_native_claims(self):
+        from concurrent.futures import ThreadPoolExecutor
+        api['manage'](self.root, self.key, 1, enabled=True)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(lambda _: api['claim_service'](self.root, ('host','boot')), range(4)))
+        self.assertEqual([item['id'] for item in results if item], [self.key])
+
+    def test_portal_roundtrip(self):
+        portal = runpy.run_path(str(Path(__file__).with_name('appimage_portal.py')))
+        source = self.work / 'input.txt'
+        source.write_bytes(b'guest document')
+        args = self.root, self.key, 1, 'note.txt'
+        portal['import_document'](*args, source)
+        with self.assertRaises(ValueError):
+            portal['import_document'](*args, source)
+        target = self.work / 'export.txt'
+        portal['export_document'](*args, target)
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

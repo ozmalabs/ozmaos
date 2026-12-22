@@ -1,4 +1,4 @@
-/* Bounded xdg-shell v1 placement; no interactive grabs. */
+/* Bounded xdg-shell v1 placement and pointer-initiated popup grabs. */
 struct placement {
   int x, y, w, h, dx, dy;
 };
@@ -59,7 +59,16 @@ static void positioner(struct wl_client *c, struct wl_resource *r,
   wl_resource_set_implementation(pos, &ops, p, release_pos);
 }
 static void grab(struct wl_client *c, struct wl_resource *r,
-                 struct wl_resource *seat, uint32_t serial) {}
+                 struct wl_resource *seat, uint32_t serial) {
+  struct window *win = wl_resource_get_user_data(r);
+  struct ozma_seat_client *device = wl_resource_get_user_data(seat);
+  if (win->mapped || !win->parent || win->parent->surface != ozma_seat.focus ||
+      !ozma_seat.mouse_mask || !serial || device->pointer_serial != serial) {
+    xdg_popup_send_popup_done(r);
+    return;
+  }
+  win->grabbed = 1;
+}
 static int clamp(int n, int limit) {
   return n < 0 ? 0 : n >= limit ? limit - 1 : n;
 }
@@ -75,6 +84,7 @@ static void popup(struct wl_client *c, struct wl_resource *r, uint32_t id,
     return;
   }
   win->popup = 1;
+  win->parent = owner;
   win->x = clamp(owner->x + p->x + p->dx, width);
   win->y = clamp(owner->y + p->y + p->dy, height);
   win->dx = win->x - owner->x;

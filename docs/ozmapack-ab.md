@@ -143,6 +143,10 @@ The experimental artifact digest is SHA-256 of the complete distributed
 
 ## Qualification order
 
+For slow TCG hosts the smoke runner accepts `--timeout SECONDS` (1–120 per
+case, default 14). The markers for trial, fallback and dual rejection are
+unchanged. This option has no effect on installed boot policy.
+
 On a dedicated Linux UEFI/TPM2 lab target, run `python3 scripts/ozmapack_hardware_preflight.py LABEL_A LABEL_B LABEL_RECOVERY`
 with the actual GPT partition labels. This reads the firmware SecureBoot flag,
 TPM major version and distinct block device numbers. An exit status of zero

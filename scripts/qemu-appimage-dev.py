@@ -7,6 +7,7 @@ import runpy
 from pathlib import Path
 import shutil
 import socket
+import stat
 import sqlite3
 import subprocess
 import sys
@@ -487,6 +488,17 @@ if test -x /bin/ozma-frame; then
     $bb chmod 600 /dev/ozdisplay
     $bb chown 65534:65534 /dev/ozdisplay
 fi
+if test -x /bin/ozma-play; then
+    count=0
+    until test -c /dev/vport0p3; do
+        count=$((count+1))
+        if test "$count" -gt 100; then echo 'ozma-guest: missing speaker port'; $bb poweroff -f; exit 1; fi
+        $bb usleep 20000
+    done
+    $bb ln -s /dev/vport0p3 /dev/ozspeaker
+    $bb chmod 600 /dev/ozspeaker
+    $bb chown 65534:65534 /dev/ozspeaker
+fi
 if test -f /virtio-clipboard; then
     count=0
     until test -c /dev/vport0p2; do
@@ -549,7 +561,7 @@ status=0
 $bb timeout -s KILL GUEST_TIMEOUT $bb su -s /bin/sh -c '
     cd /tmp/home || exit 125
     if test -x /bin/ozma-wayland; then
-        exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin HOME=/tmp/home TMPDIR=/tmp XDG_RUNTIME_DIR=/tmp/wayland WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 QT_QPA_PLATFORM=wayland QT_WAYLAND_DISABLE_WINDOWDECORATION=1 QT_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt5/plugins /image --appimage-extract-and-run
+        exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin HOME=/tmp/home TMPDIR=/tmp XDG_RUNTIME_DIR=/tmp/wayland WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland GSK_RENDERER=cairo QT_QUICK_BACKEND=software QT_OPENGL=software GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 QT_QPA_PLATFORM=wayland QT_WAYLAND_DISABLE_WINDOWDECORATION=1 QT_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt5/plugins:/usr/lib/x86_64-linux-gnu/qt6/plugins /image --appimage-extract-and-run
     fi
     exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin HOME=/tmp/home TMPDIR=/tmp /image --appimage-extract-and-run
 ' nobody </dev/null >/dev/null 2>&1 || status=$?
@@ -607,7 +619,50 @@ def staging_parent():
     return parent
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None, wayland=False, paste_file=None, copy_to=None):
+def stage_foreign(root, pack_path, generation, ecosystem, command):
+    from ozma_sdk.ozmapack_guest import stage
+    projection = root.parent / 'projection'
+    guard = Path(__file__).resolve().parents[1] / 'target/foreign-guard'
+    if not guard.is_file() or guard.is_symlink():
+        raise RuntimeError('build target/foreign-guard first')
+    shutil.copyfile(guard, root / 'bin/foreign-guard')
+    (root / 'bin/foreign-guard').chmod(0o755)
+    executable = stage(pack_path, generation, projection, ecosystem, command)
+    for item in projection.iterdir():
+        item.rename(root / item.name)
+    for base in ('app','usr'):
+        directory = root / base
+        if directory.is_dir():
+            directory.chmod(0o755)
+            for child in directory.rglob('*'):
+                if child.is_dir():
+                    child.chmod(0o755)
+    script = '#!/bin/sh\nset -eu\n'
+    if ecosystem == 'snap':
+        # Resolve only the system extractor's dependencies. The host never opens the SquashFS.
+        builder = runpy.run_path(str(Path(__file__).with_name('wayland_profiles.py')))
+        extractor = Path('/usr/bin/unsquashfs')
+        for dependency in builder['_closure'](extractor):
+            builder['_copy'](dependency, root)
+        shutil.copyfile(extractor, root / 'bin/unsquashfs')
+        (root / 'bin/unsquashfs').chmod(0o755)
+        script += ('/bin/unsquashfs -strict-errors -processors 1 -no-xattrs -dest /tmp/snap /image.snap\n'
+                   'export SNAP=/tmp/snap SNAP_USER_DATA=/tmp/home PATH=/tmp/snap/bin:/bin\n')
+    else:
+        script += 'export PATH=/app/bin:/usr/bin:/bin LD_LIBRARY_PATH=/app/lib:/usr/lib\n'
+    # SDK validates every path component; quote independently at this shell boundary.
+    import shlex
+    (root / 'image').write_text(script + 'exec ' + shlex.quote(executable) + '\n')
+
+
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None, foreign=None):
+    if foreign is not None and (any(v is not None for v in (installation, reserve, settings, documents, shared,
+            display_dir, paste_file, copy_to, microphone, speaker, checkpoint, guest_group)) or live_mount or wayland):
+        raise ValueError('foreign development guests require an isolated grant-free launch')
+    if session_seconds is not None and (type(session_seconds) is not int or not 25 <= session_seconds <= 3600 or not installation or not wayland):
+        raise ValueError('extended sessions require a Wayland installation and 25..3600 seconds')
+    if wayland_clipboard and (not wayland or (paste_file is None and copy_to is None)):
+        raise ValueError('native clipboard requires Wayland and an explicit transfer grant')
     if wayland and display_dir is None:
         raise ValueError('--wayland requires --display-dir')
     if type(memory_mib) is not int or memory_mib not in (512, 768, 1024):
@@ -637,9 +692,12 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         for name in ('bin', 'dev', 'etc', 'proc', 'tmp'):
             (root / name).mkdir(parents=True, mode=0o755)
             (root / name).chmod(0o755)
-        with Package.open(pack_path) as pack:
-            stage_guest_image(pack, root / 'image', generation=generation, sha256=sha256,
-                              architecture='x86_64', max_bytes=64 * 1024 * 1024)
+        if foreign is not None:
+            stage_foreign(root, pack_path, generation, *foreign)
+        else:
+            with Package.open(pack_path) as pack:
+                stage_guest_image(pack, root / 'image', generation=generation, sha256=sha256,
+                                  architecture='x86_64', max_bytes=64 * 1024 * 1024)
         shutil.copyfile(busybox, root / 'bin/busybox')
         (root / 'bin/busybox').chmod(0o755)
         (root / 'bin/sh').symlink_to('busybox')
@@ -648,7 +706,13 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         mode = os.getenv('OZMA_OUTPUT', '640x400')
         if mode not in ('320x200', '640x400', '800x600'):
             raise ValueError('unsupported output mode')
-        (root / 'init').write_text(INIT.replace('GUEST_OUTPUT', mode).replace('GUEST_TIMEOUT', '24' if wayland else '8'))
+        if session_seconds:
+            (Path(tmp) / 'session.seconds').write_text(str(session_seconds))
+        timeout = session_seconds or (24 if wayland else 8)
+        init = INIT.replace('GUEST_OUTPUT', mode).replace('GUEST_TIMEOUT', str(timeout))
+        if foreign is not None:
+            init = init.replace('/image --appimage-extract-and-run', '/bin/foreign-guard')
+        (root / 'init').write_text(init)
         if wayland:
             runtime = Path(__file__).resolve().parents[1] / 'target/wayland-runtime'
             if not (runtime / 'bin/ozma-wayland').is_file():
@@ -677,10 +741,23 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         if stop_requested is not None:
             (root / 'bin/ozma-wait-stop').write_text(WAIT_STOP)
             (root / 'bin/ozma-wait-stop').chmod(0o755)
+        audio = runpy.run_path(str(Path(__file__).with_name('appimage_audio.py')))
+        if microphone is not None or speaker is not None:
+            staged = audio['stage'](Path(tmp), microphone, speaker)
+            if microphone is not None:
+                staged['microphone'].rename(root / 'microphone.wav')
+                (root / 'microphone.wav').chmod(0o444)
+            for helper, grant in [('play', speaker), ('record', microphone)]:
+                if grant is not None:
+                    path = root / ('bin/ozma-' + helper)
+                    path.write_text(audio[helper.upper()])
+                    path.chmod(0o755)
         channel = runpy.run_path(str(Path(__file__).with_name('appimage_clipboard.py')))
         paste = None
         if paste_file is not None:
-            with Path(paste_file).open('rb') as stream:
+            with os.fdopen(os.open(paste_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError('expected regular paste file')
                 paste = stream.read(4097).decode('utf-8')
         if paste_file is not None or copy_to is not None:
             (root / 'bin/ozma-copy').write_text(channel['COPY'])
@@ -688,6 +765,11 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             (root / 'bin/ozma-paste').write_text(channel['PASTE'])
             (root / 'bin/ozma-paste').chmod(0o755)
             (root / 'virtio-clipboard').touch()
+            if wayland_clipboard:
+                if paste_file is not None:
+                    (root / 'native-paste').touch()
+                if copy_to is not None:
+                    (root / 'native-copy').touch()
         if ready_notify is not None or heartbeat_notify is not None:
             (root / 'bin/ozma-ready').write_text(APP_READY)
             (root / 'bin/ozma-ready').chmod(0o755)
@@ -768,6 +850,7 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             command.append(installation)
         with (save_channel(tmp, checkpoint, live_mount, documents, settings, metadata, quota),
               share_channel(tmp, writable, shared_commit, shared_refresh), graphics['display_channel'](tmp, display_dir),
+              audio['speaker_channel'](tmp, speaker),
               channel['clipboard_channel'](tmp, paste, copy_to)):
             if reserve is not None:
                 receipt_args, on_stopped = reserve()

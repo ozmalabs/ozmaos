@@ -10,6 +10,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 metadata = runpy.run_path(str(Path(__file__).with_name('appimage_metadata.py')))
+portal = runpy.run_path(str(Path(__file__).with_name('appimage_portal.py')))
 
 def read_metadata(path):
     if path.is_symlink() or not path.is_file():
@@ -235,11 +236,26 @@ def main():
             ttk.Button(editor, text=f'Apply {kind}', command=lambda k=kind: apply(k)).grid(
                 row=row, column=2, rowspan=2 if kind != 'health' else 3, padx=6, pady=3)
 
+    def document_exchange(export=False):
+        if not table.selection():
+            return
+        key, = table.selection()
+        rev = table.set(key, 'revision')
+        name = simpledialog.askstring('Private document', 'Document name:')
+        if not name:
+            return
+        if export:
+            portal['choose_export'](window, args.catalog, key, int(rev), name)
+        else:
+            portal['choose_import'](window, args.catalog, key, int(rev), name)
+
     ttk.Button(window, text='Install', command=install).pack(side='left', padx=4, pady=8)
     for title, action in [('Queue & enable', 'enable-service'), ('Disable', 'disable-service'),
                           ('Request stop', 'request-stop'), ('Share document', 'grant'), ('Document permissions', 'shares')]:
         ttk.Button(window, text=title, command=lambda a=action: act(a)).pack(side='left', padx=4, pady=8)
     ttk.Button(window, text='Policies', command=edit_policy).pack(side='left', padx=4, pady=8)
+    ttk.Button(window, text='Import document', command=lambda: document_exchange()).pack(side='left', padx=4, pady=8)
+    ttk.Button(window, text='Export document', command=lambda: document_exchange(True)).pack(side='left', padx=4, pady=8)
     refresh()
     def cancel_refresh(event):
         if event.widget is window:

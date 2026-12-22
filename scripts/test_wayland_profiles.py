@@ -13,6 +13,11 @@ spec.loader.exec_module(wayland_profiles)
 
 
 class WaylandProfilesTests(unittest.TestCase):
+    def test_gtk4_and_qt6_profiles_are_supported(self):
+        self.assertTrue({"gtk4", "qt6", "all"}.issubset(wayland_profiles._PROFILES))
+        self.assertEqual(wayland_profiles._GTK4.name, "libgtk-4.so.1")
+        self.assertEqual(wayland_profiles._QT6_PLUGIN.name, "libqwayland-generic.so")
+
     def test_rejects_unknown_profile_without_touching_root(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "guest"

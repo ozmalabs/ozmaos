@@ -2,6 +2,7 @@ import importlib.util
 import os
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,6 +15,16 @@ spec.loader.exec_module(display)
 
 
 class DisplayProtocolTests(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('OZMA_EGL_CHECK'), 'requires built GL viewer and EGL device')
+    def test_egl_projection(self):
+        viewer = MODULE.parents[1] / 'target/gl-viewer'
+        with tempfile.TemporaryDirectory() as tmp:
+            for width, height in (*display.DIMENSIONS, (200,100)):
+                frame = f'P6\n{width} {height}\n255\n'.encode() + b'\xff\x10\x00' + bytes(width*height*3-3)
+                (Path(tmp) / 'frame.ppm').write_bytes(frame)
+                result = subprocess.run([viewer, tmp, '--egl-check'], timeout=15)
+                self.assertEqual(result.returncode, int(width == 200))
+
     @unittest.skipUnless(os.getenv('DISPLAY'), 'requires Tk display or xvfb-run')
     def test_viewer_scaled_pixels_and_mouse(self):
         with tempfile.TemporaryDirectory(dir='/tmp') as tmp, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:

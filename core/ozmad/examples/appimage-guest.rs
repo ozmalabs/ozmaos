@@ -292,6 +292,126 @@ fn restart_status(
     Ok("retry-scheduled")
 }
 
+/// Atomically reserve the next managed service candidate, matching the catalog
+/// scheduler's launching/pending accounting. Caller passes locally running jobs.
+#[cfg(feature = "sqlite-provider")]
+fn claim_service(
+    root: &Path,
+    boot: &str,
+    busy: &[String],
+) -> Result<Option<serde_json::Value>, Box<dyn std::error::Error>> {
+    use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+    let mut db = Connection::open_with_flags(
+        root.join("catalog.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(std::time::Duration::from_secs(3))?;
+    db.execute_batch("PRAGMA synchronous=FULL;")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (slots,): (i64,) = tx.query_row(
+        "SELECT slots FROM guest_budget WHERE singleton=1",
+        [],
+        |r| Ok((r.get(0)?,)),
+    )?;
+    let used: i64 = tx.query_row("SELECT count(*) FROM running", [], |r| r.get(0))?;
+    let mut pending_stmt = tx.prepare("SELECT m.id,coalesce(r.memory_mib,512),coalesce(r.vcpus,1) FROM managed_apps m LEFT JOIN resource_profiles r USING(id) WHERE m.boot=?1 AND m.state='launching' AND m.id NOT IN (SELECT id FROM running)")?;
+    let pending = pending_stmt
+        .query_map([boot], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(pending_stmt);
+    if slots - used <= pending.len() as i64 {
+        tx.commit()?;
+        return Ok(None);
+    }
+    let (mut ram, mut cpu): (i64, i64) = tx.query_row(
+        "SELECT 512*slots,1000*slots FROM guest_budget WHERE singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut stmt = tx.prepare(
+        "SELECT r.memory_mib,r.vcpus FROM running x LEFT JOIN resource_profiles r USING(id)",
+    )?;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Option<i64>>(0)?.unwrap_or(512),
+            r.get::<_, Option<i64>>(1)?.unwrap_or(1),
+        ))
+    })? {
+        let (m, c) = row?;
+        ram -= m;
+        cpu -= c * 1000;
+    }
+    drop(stmt);
+    for (_, m, c) in pending {
+        ram -= m;
+        cpu -= c * 1000;
+    }
+    let mut candidates = tx.prepare("SELECT m.id,m.revision,m.boot,m.state,m.live,coalesce(r.memory_mib,512),coalesce(r.vcpus,1)
+        FROM managed_apps m JOIN installs i ON i.id=m.id AND i.revision=m.revision
+        LEFT JOIN resource_profiles r ON r.id=m.id WHERE (m.boot IS NULL OR m.boot<>?1)
+        AND m.id NOT IN (SELECT id FROM running) ORDER BY m.id")?;
+    let rows = candidates
+        .query_map([boot], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(candidates);
+    for (id, revision, previous, state, live, memory, vcpus) in rows {
+        if busy.contains(&id) || memory > ram || vcpus * 1000 > cpu {
+            continue;
+        }
+        tx.execute(
+            "UPDATE managed_apps SET boot=?1,state='launching' WHERE id=?2 AND revision=?3",
+            (&boot, &id, revision),
+        )?;
+        tx.commit()?;
+        return Ok(Some(
+            serde_json::json!({"id":id,"revision":revision,"live":live,"state":state,"boot":previous}),
+        ));
+    }
+    tx.commit()?;
+    Ok(None)
+}
+
+#[cfg(feature = "sqlite-provider")]
+fn scheduler_cli(args: &[std::ffi::OsString]) -> Result<bool, Box<dyn std::error::Error>> {
+    if args.first().is_none_or(|a| a != "scheduler-claim") {
+        return Ok(false);
+    }
+    let [_, root, boot, busy @ ..] = args else {
+        return Err(
+            "usage: scheduler-claim CATALOG_ROOT BOOT_ID [BUSY_INSTALLATION_ID ...]".into(),
+        );
+    };
+    let root = Path::new(root);
+    let meta = fs::symlink_metadata(root)?;
+    if !meta.is_dir() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err("unsafe catalog root".into());
+    }
+    let boot = boot.to_str().ok_or("invalid boot ID")?;
+    let busy = busy
+        .iter()
+        .map(|s| s.to_str().map(str::to_owned).ok_or("invalid busy ID"))
+        .collect::<Result<Vec<_>, _>>()?;
+    serde_json::to_writer(std::io::stdout().lock(), &claim_service(root, boot, &busy)?)?;
+    println!();
+    Ok(true)
+}
+
 fn restart_cli(args: &[std::ffi::OsString]) -> Result<bool, Box<dyn std::error::Error>> {
     use std::io::Write;
     if args
@@ -327,6 +447,10 @@ fn restart_cli(args: &[std::ffi::OsString]) -> Result<bool, Box<dyn std::error::
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(feature = "sqlite-provider")]
+    if scheduler_cli(&args)? {
+        return Ok(());
+    }
     if restart_cli(&args)? {
         return Ok(());
     }
@@ -510,6 +634,41 @@ mod tests {
         apply_change, encode_change, restart_delay, restart_status, settings, valid_snapshot,
         HEADER,
     };
+
+    #[cfg(feature = "sqlite-provider")]
+    #[test]
+    fn scheduler_claim_is_atomic_and_revision_boot_scoped() {
+        use rusqlite::Connection;
+        use std::os::unix::fs::DirBuilderExt;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ozma-claim-{}-{stamp}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let db = Connection::open(dir.join("catalog.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE guest_budget(singleton INTEGER PRIMARY KEY,epoch INTEGER,slots INTEGER,headroom_mib INTEGER);
+            INSERT INTO guest_budget VALUES(1,0,2,0);
+            CREATE TABLE running(slot INTEGER,id TEXT,revision INTEGER,token TEXT);
+            CREATE TABLE installs(id TEXT,revision INTEGER);
+            CREATE TABLE managed_apps(id TEXT,revision INTEGER,boot TEXT,state TEXT,live INTEGER);
+            CREATE TABLE resource_profiles(id TEXT,epoch INTEGER,memory_mib INTEGER,vcpus INTEGER);
+            INSERT INTO installs VALUES('a',1),('b',1),('0',2);
+            INSERT INTO managed_apps VALUES('a',1,NULL,'stopped',0),('b',1,NULL,'stopped',0),('0',1,NULL,'queued',1);").unwrap();
+        drop(db);
+        let a = super::claim_service(&dir, "boot", &[]).unwrap().unwrap();
+        assert_eq!(a["id"], "a");
+        assert_eq!(
+            super::claim_service(&dir, "boot", &[]).unwrap().unwrap()["id"],
+            "b"
+        );
+        assert!(super::claim_service(&dir, "boot", &[]).unwrap().is_none());
+        assert_eq!(
+            super::claim_service(&dir, "boot2", &[]).unwrap().unwrap()["id"],
+            "a"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn restart_policy_matches_catalog_schedule_and_decisions() {

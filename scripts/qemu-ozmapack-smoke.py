@@ -49,7 +49,7 @@ echo 'pack: rejected {slot}'
     return slots
 
 
-def boot(root, kernel, case, expected):
+def boot(root, kernel, case, expected, timeout=14):
     archive = root.parent / 'guest.cpio'
     names = sorted(str(p.relative_to(root)) for p in root.rglob('*'))
     assert 'bin/ozmad' not in names
@@ -63,7 +63,7 @@ def boot(root, kernel, case, expected):
                             '-m', '768', '-nic', 'none', '-display', 'none', '-serial', 'stdio',
                             '-no-reboot', '-kernel', str(kernel), '-initrd', str(archive),
                             '-append', 'console=ttyS0 panic=-1 rdinit=/init quiet'],
-                           stdout=out, stderr=subprocess.STDOUT, timeout=14, check=True)
+                           stdout=out, stderr=subprocess.STDOUT, timeout=timeout, check=True)
         except subprocess.TimeoutExpired:
             pass
     text = log.read_text(errors='replace')
@@ -80,6 +80,7 @@ def boot(root, kernel, case, expected):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--timeout', type=int, choices=range(1,121), metavar='SECONDS', default=14)
     for arg in ('kernel', 'ozmad', 'busybox', 'reader', 'out'):
         parser.add_argument(arg, type=Path)
     args = parser.parse_args()
@@ -89,7 +90,7 @@ def main():
     slots = build(root, args)
     (args.out / 'slots.json').write_text(json.dumps(slots, indent=2))
     healthy = ['ozmad: supervisor role=forked-child', 'ozmad-broker: owner-UID read-only health socket ready']
-    boot(root, args.kernel, 'trial', ['pack: verified B ' + slots['B']['generation'], *healthy])
+    boot(root, args.kernel, 'trial', ['pack: verified B ' + slots['B']['generation'], *healthy], args.timeout)
     for slot in ('B', 'A'):
         with Image(root / slot, pin=slots[slot]['pin']) as reader:
             init = reader.resolve('init')
@@ -100,8 +101,8 @@ def main():
             image.seek(offset)
             image.write(bytes([byte ^ 1]))
         if slot == 'B':
-            boot(root, args.kernel, 'fallback', ['pack: rejected B', 'pack: verified A ' + slots['A']['generation'], *healthy])
-    boot(root, args.kernel, 'neither', ['pack: rejected B', 'pack: rejected A', 'pack: no eligible Core'])
+            boot(root, args.kernel, 'fallback', ['pack: rejected B', 'pack: verified A ' + slots['A']['generation'], *healthy], args.timeout)
+    boot(root, args.kernel, 'neither', ['pack: rejected B', 'pack: rejected A', 'pack: no eligible Core'], args.timeout)
 
 
 if __name__ == '__main__':

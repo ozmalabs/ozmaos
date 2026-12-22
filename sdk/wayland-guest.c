@@ -22,6 +22,8 @@
 static struct wl_display *server;
 #define LIMIT 16
 struct window {
+  struct window *parent;
+  int grabbed;
   struct wl_resource *surface, *xdg, *top, *pending, *callback;
   struct wl_listener buffer_gone;
   int configured, mapped, x, y, w, h, scale, unmap, popup, dx, dy, ready;
@@ -35,15 +37,18 @@ static int edge, start_x, start_y, start_w, start_h;
 static unsigned char rgb[800 * 600 * 3], packed[sizeof rgb + 4096];
 static atomic_int sending;
 static pthread_t writer;
+#include "wayland-clipboard.h"
 static void focus(struct window *win) {
   seat_origin(win ? win->x : 0, win ? win->y : 0);
   seat_focus(win ? win->surface : NULL);
+  clipboard_focus();
 }
 static void hide(struct window *win) {
   if (drag == win)
     drag = NULL;
   if (!win->mapped)
     return;
+  win->grabbed = 0;
   for (int i = 0; i < count; i++)
     if (stack[i] == win) {
       memmove(stack + i, stack + i + 1, (count - i - 1) * sizeof *stack);
@@ -98,6 +103,17 @@ static void attach(struct wl_client *c, struct wl_resource *r,
 }
 static void clear_resource(struct wl_resource *r) {
   struct window *win = wl_resource_get_user_data(r);
+  if (r == win->top || r == win->surface || r == win->xdg) {
+    for (int i = 0; i < LIMIT; i++)
+      if (windows[i].parent == win) {
+        windows[i].parent = NULL;
+        if (windows[i].popup && windows[i].top) {
+          xdg_popup_send_popup_done(windows[i].top);
+          hide(&windows[i]);
+        }
+      }
+    win->parent = NULL;
+  }
   if (r == win->surface) {
     hide(win);
     if (win->pending)
@@ -346,6 +362,21 @@ static void resize_window(struct wl_client *c, struct wl_resource *r,
 static void menu(struct wl_client *c, struct wl_resource *r,
                  struct wl_resource *seat, uint32_t serial, int32_t x,
                  int32_t y) {}
+static void set_parent(struct wl_client *c, struct wl_resource *r,
+                       struct wl_resource *parent) {
+  struct window *win = wl_resource_get_user_data(r),
+                *owner = parent ? wl_resource_get_user_data(parent) : NULL;
+  for (struct window *p = owner; p; p = p->parent)
+    if (p == win) {
+      wl_resource_post_error(r, 0, "parent cycle");
+      return;
+    }
+  win->parent = owner;
+  if (owner && !win->mapped) {
+    win->x = (owner->x + 24) % width;
+    win->y = (owner->y + 24) % height;
+  }
+}
 static const struct xdg_toplevel_interface top_ops = {.destroy = destroy,
                                                       .move = move_window,
                                                       .resize = resize_window,
@@ -354,7 +385,7 @@ static const struct xdg_toplevel_interface top_ops = {.destroy = destroy,
                                                       .set_app_id = text,
                                                       .set_min_size = size,
                                                       .set_max_size = size,
-                                                      .set_parent = object,
+                                                      .set_parent = set_parent,
                                                       .set_fullscreen = object,
                                                       .unset_fullscreen =
                                                           ignore,
@@ -447,9 +478,20 @@ static int input(void *timer) {
     unsigned mask;
     if (sscanf(line, "mouse %d %d %u", &x, &y, &mask) == 3 && mask &&
         !ozma_seat.mouse_mask) {
+      struct window *front = stack[count - 1];
+      if (front->grabbed &&
+          (x < front->x || y < front->y || x >= front->x + front->w ||
+           y >= front->y + front->h)) {
+        xdg_popup_send_popup_done(front->top);
+        hide(front);
+        goto again;
+      }
       for (int i = count - 1; i >= 0; i--) {
         struct window *w = stack[i];
         if (x >= w->x && x < w->x + w->w && y >= w->y && y < w->y + w->h) {
+          for (int j = i + 1; j < count; j++)
+            if (stack[j]->parent == w)
+              w = stack[j];
           raise_window(w);
           break;
         }
@@ -493,39 +535,8 @@ again:
   wl_event_source_timer_update(*(struct wl_event_source **)timer, 40);
   return 0;
 }
-/* Toolkit seat discovery needs a data device. No host or peer offers. */
-static void selection(struct wl_client *c, struct wl_resource *r,
-                      struct wl_resource *src, uint32_t serial) {
-  if (src)
-    wl_data_source_send_cancelled(src);
-}
-static void device(struct wl_client *c, struct wl_resource *r, uint32_t id,
-                   struct wl_resource *seat) {
-  static const struct wl_data_device_interface ops = {.set_selection =
-                                                          selection};
-  struct wl_resource *dev =
-      wl_resource_create(c, &wl_data_device_interface, 1, id);
-  if (dev)
-    wl_resource_set_implementation(dev, &ops, NULL, NULL);
-}
-static void source(struct wl_client *c, struct wl_resource *r, uint32_t id) {
-  static const struct wl_data_source_interface ops = {.offer = text,
-                                                      .destroy = destroy};
-  struct wl_resource *src =
-      wl_resource_create(c, &wl_data_source_interface, 1, id);
-  if (src)
-    wl_resource_set_implementation(src, &ops, NULL, NULL);
-}
-static void data_manager(struct wl_client *c, void *data, uint32_t v,
-                         uint32_t id) {
-  static const struct wl_data_device_manager_interface ops = {
-      .create_data_source = source, .get_data_device = device};
-  struct wl_resource *r =
-      wl_resource_create(c, &wl_data_device_manager_interface, 1, id);
-  if (r)
-    wl_resource_set_implementation(r, &ops, NULL, NULL);
-}
 int main(void) {
+  signal(SIGCHLD, SIG_IGN);
   port = open("/dev/ozdisplay", O_RDWR | O_CLOEXEC | O_NOCTTY);
   if (port < 0)
     return 1;

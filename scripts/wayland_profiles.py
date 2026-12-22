@@ -8,10 +8,12 @@ import shutil
 import subprocess
 
 
-_PROFILES = {"minimal", "gtk3", "qt5", "both"}
+_PROFILES = {"minimal", "gtk3", "qt5", "both", "gtk4", "qt6", "all"}
 _ARCH = "x86_64-linux-gnu"
 _GTK = Path(f"/usr/lib/{_ARCH}/libgtk-3.so.0")
 _QT_PLUGIN = Path(f"/usr/lib/{_ARCH}/qt5/plugins/platforms/libqwayland-generic.so")
+_GTK4 = Path(f"/usr/lib/{_ARCH}/libgtk-4.so.1")
+_QT6_PLUGIN = Path(f"/usr/lib/{_ARCH}/qt6/plugins/platforms/libqwayland-generic.so")
 
 
 def _regular_file(path: Path) -> Path:
@@ -51,11 +53,16 @@ def stage(root: Path, profile: str) -> None:
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     seeds: list[Path] = []
-    if profile in {"gtk3", "both"}:
+    if profile in {"gtk3", "both", "all"}:
         seeds.append(_GTK)
-    if profile in {"qt5", "both"}:
+    if profile in {"qt5", "both", "all"}:
         seeds.extend([_QT_PLUGIN, Path(f'/usr/lib/{_ARCH}/libQt5Widgets.so.5'),
                       _QT_PLUGIN.parents[1] / 'wayland-shell-integration/libxdg-shell.so'])
+    if profile in {"gtk4", "all"}:
+        seeds.append(_GTK4)
+    if profile in {"qt6", "all"}:
+        seeds.extend([_QT6_PLUGIN, Path(f'/usr/lib/{_ARCH}/libQt6Widgets.so.6'),
+                      _QT6_PLUGIN.parents[1] / 'wayland-shell-integration/libxdg-shell.so'])
 
     # Essential GUI runtime data is included for every profile, including minimal.
     fontconfig = _regular_file(Path("/etc/fonts/fonts.conf"))
@@ -71,7 +78,7 @@ def stage(root: Path, profile: str) -> None:
     _copy(font, root)
     if profile == 'minimal':
         return
-    if profile in {'gtk3', 'both'}:
+    if profile in {'gtk3', 'both', 'gtk4', 'all'}:
         _copy(Path('/usr/share/glib-2.0/schemas/gschemas.compiled'), root)
         _copy(Path('/usr/share/mime/mime.cache'), root)
     xkb_dest = root / "usr/share/X11/xkb"
@@ -86,5 +93,3 @@ def stage(root: Path, profile: str) -> None:
                 raise RuntimeError(f"symlink in xkb data: {Path(directory) / name}")
     config = root / "etc/fonts/conf.d"
     config.mkdir(parents=True, exist_ok=True)
-    (root / "etc/fonts/fonts.conf").parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(fontconfig, root / "etc/fonts/fonts.conf")

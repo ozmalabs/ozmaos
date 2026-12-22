@@ -839,7 +839,7 @@ exit 0
 
 The helper signals readiness over ttyS3 and blocks until the broker sends
 the request. Early requests remain queued. The AppRun watchdog remains active
-(eight seconds, or 24 for Wayland). The helper does not signal arbitrary processes or
+(eight seconds, or 24 by default for Wayland). The helper does not signal arbitrary processes or
 force termination. Cooperative recovery needs a valid receipt and an empty group.
 `telemetry-history` links recovered constrained runs to their execution IDs
 and `stop_requested_at` Unix timestamps. A timestamp does not prove that the
@@ -1075,15 +1075,21 @@ It samples XRGB8888 or premultiplied ARGB8888 shared memory at integer buffer
 scales 1–4, clipping to the output. Select `OZMA_OUTPUT=320x200`, `640x400`
 (default) or `800x600` at launch. The output is fixed during a run. Client
 move requests and right/bottom edge resize requests use pointer button serials.
-Popup gravity, grabs, full transient window policy, IMEs, GPU buffers, X11 and
-drag-and-drop remain unsupported. The optional graphical watchdog allows 24
-seconds for toolkit startup. A 40 ms timer coalesces damage; one background
+Transient parents influence stacking. A popup may grab on a focused parent's
+current pointer press; an outside press dismisses it. Popup gravity, keyboard
+grabs, IMEs, GPU buffers, guest X11 and drag-and-drop remain unsupported.
+The graphical watchdog defaults to 24 seconds. On a catalog `run` or `supervise`
+with `--wayland`, `--session-seconds 900` permits a 15-minute session. Valid
+overrides are 25–3600 seconds per attempt. The Rust admission lease and QEMU
+deadline include another 60 seconds for boot and shutdown. Expiry can discard
+unpublished documents. Use checkpoints and cooperative stop where available.
+A 40 ms timer coalesces damage; one background
 writer compresses and sends a frame at a time. Input shares the acknowledgement
 stream, so a slow receiver also delays input.
 
-Choose `OZMA_WAYLAND_PROFILE=minimal` (default), `gtk3`, `qt5` or `both` at
-build time. The latter profiles assume Ubuntu x86-64 system paths, GTK 3,
-GLib schemas, shared MIME data and/or Qt 5 Widgets with the Qt Wayland platform
+Choose `OZMA_WAYLAND_PROFILE=minimal` (default), `gtk3`, `gtk4`, `qt5`, `qt6`,
+`both` (GTK 3 + Qt 5), or `all` at build time. The profiles assume Ubuntu
+x86-64 paths, GLib schemas, shared MIME data and/or Qt Widgets with the Wayland platform
 and xdg-shell plugins. They stage trusted system dependencies only. Choose a
 single XKB layout with e.g. `OZMA_XKB_LAYOUT=de` at build time. Set
 `OZMA_EVDEV_KEYS=1` on the Tk viewer for an X11 evdev keycode map (offset 8).
@@ -1094,6 +1100,34 @@ For QEMU tests set `OZMA_WAYLAND_CLIENT` to `weston-simple-shm`,
 Widgets analogclock example after building `both`. `OZMA_MEASURE_DISPLAY=1`
 prints host frame publication rate during the Weston fixture. The toolkit
 fixtures validate rendered pixels and terminate the applications after 15 seconds.
+With `all`, set `OZMA_GTK4_CLIENT` to `gtk4-builder-tool` and `OZMA_QT6_CLIENT`
+to the Qt 6 Widgets analogclock binary. `OZMA_XFCE_ROOT` points to an **absolute,
+trusted** extracted distribution tree containing Mousepad, Thunar, their libraries
+and schemas. The fixture builder uses `ldd` on those trusted binaries; never
+point it at user-supplied images. It also requires host GTKSourceView 4,
+`glib-compile-schemas`, and the remaining system dependencies. These smoke
+tests check rendering only. They do not exercise interactive edits or navigation.
+Set `OZMA_EXTENDED_TEST=1` to run Weston for 28 seconds with a 45-second policy.
+
+### Optional OpenGL presentation
+
+```sh
+cc -O2 -Wall -Werror sdk/gl-viewer.c -o target/gl-viewer -lGL -lX11 -lEGL
+target/gl-viewer "$DISPLAY_DIR"                  # GLX viewer on X11
+target/gl-viewer "$DISPLAY_DIR" --egl-check      # offscreen upload and readback
+python3 scripts/virtio_gpu_probe.py /dev/dri/renderD128
+```
+
+Select an accessible render node appropriate to the host for the last command.
+The viewer accepts the same private directory and exact PPM formats as Tk;
+it stretches the texture to the window and uses X11 evdev keycodes. It prints
+the actual renderer (which can be software). `--check` checks GLX readback;
+`--egl-check` selects an available EGL device without requiring X11. Both
+compare a rendered pixel with the supplied frame. `OZMA_EGL_CHECK=1` enables
+the EGL integration tests. The separate QMP probe initializes a paused, empty
+VM and checks the PCI device. Application VMs still receive no host render
+node or accelerated command channel. Guest buffer allocation, fencing and
+renderer isolation require separate qualification before that can change.
 
 ### Explicit clipboard transfer
 
@@ -1102,12 +1136,43 @@ independently. The guest can read the supplied text once with `/bin/ozma-paste`
 and publish once with `/bin/ozma-copy` on stdin. Each transfer allows 4096 UTF-8
 bytes, including tabs and newlines. The output must be new and is created with
 mode 0600. Choose a private destination and treat received text as untrusted.
-No port is attached by default. This cooperative protocol on virtio port 2
-does not read a desktop clipboard or forward Wayland selection offers.
+No port is attached by default. Add `--wayland-clipboard` to `--wayland` and
+at least one file grant to expose UTF-8 text via the guest `wl_data_device`
+selection. A focused client can consume the paste or submit a selection with
+a current input serial. Offers expire on focus changes. The one-shot port is
+shared with the cooperative helpers: grants apply to the whole VM. There is no
+ambient access to the desktop clipboard. The guest helpers and compositor run
+under the same UID and cannot isolate mutually untrusted clients.
+
+### Audio clips and documents
+
+`run --microphone INPUT.wav --speaker NEW.wav` grants independent input and
+output clips. Use canonical mono 16 kHz signed PCM16 WAV, up to 60 seconds.
+The guest reads raw samples from `/bin/ozma-record` and pipes raw samples to
+`/bin/ozma-play` on virtio port 3. No device is attached without a grant.
+For actual ALSA devices, `--record-microphone-seconds N` explicitly pre-records
+1–60 seconds from the default microphone via `arecord`; `--play-on-speakers`
+plays the result with `aplay` after the run. These alternatives use temporary
+clips under `/dev/shm`. Input is captured before launch and may be recorded
+even if launch later fails. Use low output volume for untrusted content.
+There is no live capture, PipeWire passthrough or automatic device permission.
+
+The Tk manager's **Import document** picker copies one locally owned regular
+file into a new top-level private document in an idle installation. The
+operation checks the selected revision, document version, quota, 32-entry
+limit and 256 KiB size limit. The restore journal protects publication across
+interruptions. **Export document** saves a selected snapshot file as a new
+0600 host file. Exported bytes are plaintext. Use a private destination.
+These pickers do not expose a host directory or a desktop D-Bus service.
 
 The release `appimage-guest` binary now decides restart delays and exit outcomes.
-Rebuild it before running the catalog. Python owns transaction checks, persistence
-and dispatch; the Rust policy helper receives no catalog paths or guest data.
+To enable native SQLite dispatch claims, build `cargo build --locked --release
+-p ozmad --features sqlite-provider --bin ozmad --example appimage-guest` and
+set `OZMA_NATIVE_SCHEDULER=1` in the user service environment. The Rust helper
+uses an immediate transaction to account for running and pending profiles,
+check installation revisions and record one boot-scoped launch. A missing
+feature fails the request. Python remains the default scheduler and still
+owns migration, recovery, final admission, worker dispatch and guest policy.
 
 `python3 scripts/appimage_manager.py "$CATALOG"` opens a separate local
 console to inspect jobs, health and memory, queue or disable snapshot-mode
@@ -1198,11 +1263,11 @@ The SDK stages at most 64 MiB. The ephemeral initramfs contains no host
 directories or data disks. QEMU runs TCG with 512 MiB RAM by default, seccomp sandbox
 options, no NIC and no display. Guest init runs `--appimage-extract-and-run`
 as UID 65534 with no new privileges, private temporary storage and no application
-stdio. The guest watchdog allows eight seconds (24 for Wayland); the workload runner allows 60
+stdio. By default the guest watchdog allows eight seconds (24 for Wayland); the workload runner allows 60
 seconds. The manager checks the serial file against a 256 KiB limit and
 rejects excess output. Guest status and settings are untrusted. A zero exit cannot authorize a
-grant, update or subsequent launch. There is no GUI, general home persistence, FUSE or
-desktop integration. Dynamic dependencies beyond BusyBox are unavailable.
+grant, update or subsequent launch. The standalone CLI path omits the catalog's
+optional graphical runtime and persistent document integration.
 
 For the regression, also set `APPIMAGE_TEST_RUNTIME` to a trusted upstream
 x86-64 Type 2 runtime. Unlike inventory tests, this test executes that runtime
@@ -1229,7 +1294,7 @@ review cannot reconstruct source verification from the pack alone. With the
 additional pin the pack includes `compat:flatpak-runtime`, a nested OzmaPack.
 Optional `extension_commits` maps declared direct extension refs to approved
 commit hashes. The importer checks the signed owner and embeds each extension
-as a nested pack. Recursive dependencies and execution remain unresolved.
+as a nested pack. Automatic recursive dependency resolution remains unresolved.
 
 ## Offline Snap signature verification
 
@@ -1246,6 +1311,49 @@ not verify Snap Store assertions or authorize installation or execution.
 For Store-signed images use the SDK's separate `import_store_snap` API and
 `tools/snap-assertions` helper. Pin the expected name and Snap ID independently.
 The offline assertion stream cannot establish freshness or current revocation.
+
+## Explicit foreign command experiment
+
+```sh
+cc -static -O2 -Wall -Werror sdk/foreign-guard.c -o target/foreign-guard
+python3 scripts/qemu-foreign-dev.py flatpak combined.pack "$APPROVED_HEAD" bin/fixture "$KERNEL" "$BUSYBOX" --approve-dev-guest
+python3 scripts/qemu-foreign-dev.py snap hello.pack "$APPROVED_SNAP_HEAD" bin/echo "$KERNEL" "$BUSYBOX" --approve-dev-guest
+```
+
+Build the release guest bridge first. Use only trusted development fixtures
+and exact heads independently retained from approved SDK imports. An arbitrary
+pack can claim any metadata. The launcher checks the head and declared command;
+it does not reauthenticate upstream signatures. Import grants no launch rights.
+The SDK projects Flatpak files into `/app` and the pinned direct runtime into
+`/usr`. The Snap path stages the intact image and trusted `/usr/bin/unsquashfs`
+with its loader and libraries. Extraction and execution run as UID 65534 inside
+the VM, with no new privileges. The static guard requires x86-64 seccomp, checks
+that socket creation is denied and limits process and descriptor counts.
+No network interface, host filesystem, catalog persistence or transfer grants
+are provided. This supports tiny CLI fixtures, including Store hello-world 29
+and a signed Flatpak app invoking its own runtime script. It does not recreate
+snapd, AppArmor, Flatpak namespaces, extensions, D-Bus, base images or portals.
+To reproduce, set `OZMA_FOREIGN_TESTS=1` plus the SDK's Store fixture/helper
+environment variables and run `test_foreign_guest` with the normal VM fixtures.
+
+### Combined development regression
+
+Build `all`, the static foreign guard and the SQLite-enabled Rust bridge.
+Review the trusted inputs listed in `scripts/test-desktop-integration.py`.
+Use absolute paths in a private shell environment file, including `PYTHONPATH`
+for the SDK, `PATH` for OSTree and `SQLITE_AMALGAMATION` for the SQLite tests.
+Optionally build `target/gl-viewer` and set `OZMA_EGL_CHECK=1`. From OzmaOS:
+
+```sh
+systemd-run --user --wait --pipe --same-dir --unit="ozma-desktop-test-$$" \
+  -p Delegate=yes -p OOMPolicy=continue bash -c \
+  'source "$1" && exec python3 scripts/test-desktop-integration.py --approve-trusted-fixtures' \
+  _ "$FIXTURE_ENV_FILE"
+```
+
+This launches trusted development images, tests delegated resource exhaustion
+inside the disposable unit, starts Xvfb and exercises the file-backed audio
+path. The device command tests use mocks. Do not run it in a shared service.
 
 ## Provider design and research
 

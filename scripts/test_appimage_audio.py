@@ -1,0 +1,98 @@
+import importlib.util
+from pathlib import Path
+import socket
+import struct
+import tempfile
+from unittest.mock import patch
+import unittest
+
+MODULE_PATH = Path(__file__).with_name('appimage_audio.py')
+spec = importlib.util.spec_from_file_location('appimage_audio', MODULE_PATH)
+audio = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(audio)
+
+
+def wav(pcm):
+    return struct.pack('<4sI4s4sIHHIIHH4sI', b'RIFF', 36+len(pcm), b'WAVE', b'fmt ', 16, 1, 1, 16000, 32000, 2, 16, b'data', len(pcm)) + pcm
+
+
+class AudioTests(unittest.TestCase):
+    def test_device_grants_use_private_clips_and_expire(self):
+        pcm = b'\x00\x01' * 16000
+        with patch.object(audio.subprocess, 'check_output', return_value=pcm) as capture, patch.object(audio.subprocess, 'run') as play:
+            with audio.devices(None, None):
+                pass
+            capture.assert_not_called()
+            play.assert_not_called()
+            with audio.devices(None, None, 1, True) as (mic, speaker):
+                self.assertEqual(audio._wav(mic), pcm)
+                audio._write_wav(speaker, pcm)
+            self.assertFalse(mic.exists() or speaker.exists())
+            self.assertEqual(play.call_args.kwargs['input'], pcm)
+        with self.assertRaises(ValueError):
+            with audio.devices(None, None, 61):
+                pass
+
+    def test_stage_granted_microphone_and_exclusive_capture_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / 'private'
+            root.mkdir(mode=0o700)
+            mic = Path(td) / 'mic.wav'
+            mic.write_bytes(wav(b'\x01\0' * 4))
+            result = audio.stage(root, mic, root / 'speaker.wav')
+            self.assertEqual((root / 'microphone.wav').read_bytes(), mic.read_bytes())
+            self.assertEqual(result['speaker'], root / 'speaker.wav')
+            (root / 'speaker.sock').touch(mode=0o600)
+            with self.assertRaises(FileExistsError):
+                with audio.speaker_channel(root, root / 'reserved.wav'):
+                    pass
+
+    def test_stage_rejects_oversize_microphone(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / 'private'
+            root.mkdir(mode=0o700)
+            mic = Path(td) / 'bad.wav'
+            mic.write_bytes(wav(b'\0' * (audio.MAX_PCM + 2)))
+            with self.assertRaises(ValueError):
+                audio.stage(root, mic, None)
+
+    def test_reject_invalid_frames_and_existing_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / 'out.wav'
+            for packet in (b'3\nabc', b'4098\n', b'4\nxx', b'junk\n'):
+                with self.assertRaises(ValueError):
+                    with audio.speaker_channel(root, target):
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                            client.settimeout(3)
+                            client.connect(str(root/'speaker.sock'))
+                            client.sendall(packet)
+                            client.shutdown(socket.SHUT_WR)
+                            try:
+                                self.assertEqual(client.recv(3), b'')
+                            except ConnectionResetError:
+                                pass
+                self.assertFalse(target.exists())
+            target.write_bytes(b'original')
+            with self.assertRaises(FileExistsError):
+                with audio.speaker_channel(root,target):
+                    pass
+            self.assertEqual(target.read_bytes(), b'original')
+
+    def test_broker_frames_and_writes_finalized_wav(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / 'private'
+            root.mkdir(mode=0o700)
+            target = root / 'capture.wav'
+            with audio.speaker_channel(root, target):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(3)
+                    client.connect(str(root / 'speaker.sock'))
+                    client.sendall(b'4\n\x10\0\x20\0')
+                    self.assertEqual(client.recv(3), b'ok\n')
+            self.assertEqual(target.read_bytes(), wav(b'\x10\0\x20\0'))
+
+
+if __name__ == '__main__':
+    unittest.main()

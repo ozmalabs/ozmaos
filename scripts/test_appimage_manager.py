@@ -26,6 +26,14 @@ class Manager(unittest.TestCase):
         def interact():
             try:
                 window.winfo_children()[0].selection_set(key)
+                note = fixture.work / 'note.txt'
+                note.write_text('private document')
+                with (patch.object(manager.simpledialog, 'askstring', return_value='note.txt'),
+                      patch.object(manager.filedialog, 'askopenfilename', return_value=str(note)),
+                      patch.object(manager.filedialog, 'asksaveasfilename', return_value=str(fixture.work/'saved'))):
+                    invoke(window, 'Import document')
+                    invoke(window, 'Export document')
+                    self.assertEqual((fixture.work/'saved').read_bytes(), note.read_bytes())
                 invoke(window, 'Install')
                 for kind, row, value in [('resources', 0, '768'), ('isolation', 2, 'interactive'), ('restart', 4, '2'),
                                          ('health', 6, '2')]:

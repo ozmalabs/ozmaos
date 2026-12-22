@@ -1922,6 +1922,9 @@ def reconcile_boot(root, identity):
 
 
 def claim_service(root, identity, busy=()):
+    if os.environ.get('OZMA_NATIVE_SCHEDULER') == '1':
+        manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
+        return json.loads(subprocess.check_output([manager, 'scheduler-claim', root, identity[1], *busy], timeout=6))
     boot = identity[1]
     with catalog(root) as db:
         state = budget_state(db)
@@ -2005,7 +2008,7 @@ def serve(root, kernel, busybox, cgroup_root):
                     done.wait(0.5)
 
 
-def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=False, display_dir=None, managed_identity=None, wayland=False):
+def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=False, display_dir=None, managed_identity=None, wayland=False, session_seconds=None):
     if cgroup_root is None:
         raise ValueError('supervision requires --cgroup-root')
     with catalog(root) as db:
@@ -2021,6 +2024,7 @@ def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=F
             time.sleep(decide('restart-delay', policy['backoff_seconds'], index)['delay_seconds'])
         execution_id = secrets.token_hex(16)
         code = launch(root, key, revision, kernel, busybox, cgroup_root=cgroup_root, live_mount=live_mount,
+                      **({'session_seconds': session_seconds} if session_seconds is not None else {}),
                       **({'wayland': True} if wayland else {}),
                       **({'managed_identity': managed_identity} if managed_identity else {}),
                       **({'display_dir': display_dir} if display_dir is not None else {}),
@@ -2047,7 +2051,7 @@ def supervise(root, key, revision, kernel, busybox, *, cgroup_root, live_mount=F
             policy = current
 
 
-def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False, paste_file=None, copy_to=None):
+def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None, supervision=None, display_dir=None, managed_identity=None, wayland=False, paste_file=None, copy_to=None, session_seconds=None, wayland_clipboard=False, microphone=None, speaker=None):
     module = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))
     runner = module['run']
     execution_id = supervision[1] if supervision else secrets.token_hex(16)
@@ -2186,6 +2190,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_roo
     try:
         runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
                kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
+               **({k:v for k,v in dict(session_seconds=session_seconds, microphone=microphone, speaker=speaker).items() if v is not None}),
+               **({'wayland_clipboard': True} if wayland_clipboard else {}),
                **({'paste_file': paste_file} if paste_file is not None else {}),
                **({'copy_to': copy_to} if copy_to is not None else {}),
                **({'wayland': True} if wayland else {}),
@@ -2352,8 +2358,14 @@ if __name__ == '__main__':
         if action in ('run', 'supervise'):
             cmd.add_argument('--display-dir', type=Path)
             cmd.add_argument('--wayland', action='store_true')
+            cmd.add_argument('--session-seconds', type=int)
             cmd.add_argument('--live-mount', action='store_true')
             if action == 'run':
+                cmd.add_argument('--wayland-clipboard', action='store_true')
+                cmd.add_argument('--microphone', type=Path)
+                cmd.add_argument('--speaker', type=Path)
+                cmd.add_argument('--record-microphone-seconds', type=int)
+                cmd.add_argument('--play-on-speakers', action='store_true')
                 cmd.add_argument('--paste-file', type=Path)
                 cmd.add_argument('--copy-to', type=Path)
             cmd.add_argument('--cgroup-root', type=Path, required=action == 'supervise')
@@ -2433,6 +2445,11 @@ if __name__ == '__main__':
         raise SystemExit(0 if result['status'] in ('success', 'stopped') else 1)
     elif action == 'run':
         del args['approve_dev_guest']
-        launch(**args)
+        audio = runpy.run_path(str(Path(__file__).with_name('appimage_audio.py')))
+        with catalog(args['root']) as db:
+            selected(db, args['key'], args['revision'])
+        with audio['devices'](args.pop('microphone'), args.pop('speaker'),
+                              args.pop('record_microphone_seconds'), args.pop('play_on_speakers')) as (mic, out):
+            launch(**args, microphone=mic, speaker=out)
     else:
         print(json.dumps(select(**args)))

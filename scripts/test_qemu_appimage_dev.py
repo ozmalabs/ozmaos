@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -30,6 +31,10 @@ class Guest(unittest.TestCase):
     def test_wayland_seat(self):
         self.wayland_fixture(Path(__file__).resolve().parents[1] / 'target/wayland-input-test', True)
 
+    @unittest.skipUnless(os.getenv('OZMA_WAYLAND_CLIENT'), 'requires built Wayland fixture')
+    def test_wayland_grab(self):
+        self.wayland_fixture(Path(__file__).resolve().parents[1] / 'target/wayland-input-test', True, grab=True)
+
     @unittest.skipUnless(os.getenv('OZMA_QT_CLIENT'), 'requires Qt analogclock and Qt5 profile')
     def test_qt(self):
         self.wayland_fixture(Path(os.environ['OZMA_QT_CLIENT']), False, 'qt')
@@ -38,7 +43,36 @@ class Guest(unittest.TestCase):
     def test_gtk(self):
         self.wayland_fixture(Path(os.environ['OZMA_GTK_CLIENT']), False, 'gtk')
 
-    def wayland_fixture(self, client, input_test, toolkit=None):
+    @unittest.skipUnless(os.getenv('OZMA_QT6_CLIENT'), 'requires Qt6 Widgets analogclock')
+    def test_qt6(self):
+        self.wayland_fixture(Path(os.environ['OZMA_QT6_CLIENT']), False, 'qt6')
+
+    @unittest.skipUnless(os.getenv('OZMA_GTK4_CLIENT'), 'requires gtk4-builder-tool')
+    def test_gtk4(self):
+        self.wayland_fixture(Path(os.environ['OZMA_GTK4_CLIENT']), False, 'gtk4')
+
+    @unittest.skipUnless(os.getenv('OZMA_XFCE_ROOT'), 'requires trusted XFCE fixture packages')
+    def test_mousepad(self):
+        self.wayland_fixture(Path(os.environ['OZMA_XFCE_ROOT'])/'usr/bin/mousepad', False, 'mousepad')
+
+    @unittest.skipUnless(os.getenv('OZMA_XFCE_ROOT'), 'requires trusted XFCE fixture packages')
+    def test_thunar(self):
+        self.wayland_fixture(Path(os.environ['OZMA_XFCE_ROOT'])/'usr/bin/thunar', False, 'thunar')
+
+    @unittest.skipUnless(os.getenv('OZMA_EXTENDED_TEST'), 'requires a long Wayland session')
+    def test_extended_session(self):
+        self.wayland_fixture(Path(os.environ['OZMA_WAYLAND_CLIENT']), False, 'extended')
+
+    def test_session_policy_rejects_invalid_requests(self):
+        for seconds in (0, 24, 3601, True, '60'):
+            with self.assertRaisesRegex(ValueError, 'extended sessions'):
+                run(None,None,None,None,None,installation='a'*32,wayland=True,session_seconds=seconds)
+        with self.assertRaisesRegex(ValueError, 'explicit transfer'):
+            run(None,None,None,None,None,wayland=True,wayland_clipboard=True)
+        with self.assertRaisesRegex(ValueError, 'grant-free'):
+            run(None,None,None,None,None,foreign=('snap','bin/test'), microphone='private.wav')
+
+    def wayland_fixture(self, client, input_test, toolkit=None, grab=False):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             tree = work / 'AppDir'
@@ -54,11 +88,33 @@ pid=$!
 wait "$pid"
 ''')
             if input_test:
-                script.write_text('#!/bin/sh\nset -e\n/bin/ozma-paste > /tmp/text\n/bin/ozma-copy < /tmp/text\nexec "${0%/*}/client"\n')
-            if toolkit:
+                script.write_text('#!/bin/sh\nset -e\n/bin/ozma-record | /bin/ozma-play\nexec "${0%/*}/client"\n')
+                if grab:
+                    script.write_text(script.read_text().rstrip() + ' grab\n')
+            if toolkit == 'extended':
+                script.write_text(script.read_text().replace('sleep 4','sleep 28'))
+            elif toolkit:
                 (tree / 'sample.ui').write_text('<interface><object class="GtkWindow" id="window"><child><object class="GtkButton" id="button"><property name="label">Ozma</property><property name="visible">True</property></object></child></object></interface>')
-                args = 'preview "${0%/*}/sample.ui"' if toolkit == 'gtk' else ''
-                script.write_text('#!/bin/sh\n"${0%/*}/client" ' + args + ' &\npid=$!\n/bin/busybox sleep 15\n/bin/busybox kill -TERM "$pid" || exit 55\nwait "$pid"\nexit 0\n')
+                args = 'preview "${0%/*}/sample.ui"' if toolkit.startswith('gtk') else ''
+                setup = ''
+                if toolkit in ('mousepad','thunar'):
+                    # Only opt-in trusted distribution fixtures, never imported applications.
+                    libs = client.parents[1] / 'lib/x86_64-linux-gnu'
+                    client_root = Path(__file__).resolve().parents[1] / 'target/wayland-runtime'
+                    listing = subprocess.check_output(['ldd',client],env=dict(os.environ,LD_LIBRARY_PATH=str(libs)),text=True)
+                    self.assertNotIn('not found', listing)
+                    for line in listing.splitlines():
+                        if ' => /' in line:
+                            path = Path(line.split()[2])
+                            if not (client_root / path.relative_to('/')).exists():
+                                shutil.copyfile(path,tree/path.name)
+                    schemas = client.parents[1] / 'share/glib-2.0/schemas'
+                    for schema in schemas.glob('*.xml'):
+                        shutil.copyfile(schema,tree/schema.name)
+                    subprocess.run(['glib-compile-schemas',tree],check=True)
+                    setup = 'export LD_LIBRARY_PATH="${0%/*}" GSETTINGS_SCHEMA_DIR="${0%/*}"\n'
+                    args = '--disable-server' if toolkit=='mousepad' else '/tmp/home/Documents'
+                script.write_text('#!/bin/sh\n' + setup + '"${0%/*}/client" ' + args + ' &\npid=$!\n/bin/busybox sleep 15\n/bin/busybox kill -TERM "$pid" || exit 55\nwait "$pid"\nexit 0\n')
             script.chmod(0o755)
             subprocess.run(['mksquashfs', tree, work / 'fs', '-quiet', '-no-progress', '-processors', '1'], check=True)
             image = work / 'app'
@@ -79,24 +135,51 @@ wait "$pid"
                             sender.sendto(packet, str(display / 'input.sock'))
                 return spawn(args, **kwargs)
             (work / 'text').write_bytes('Héllo\n'.encode())
-            options = dict(paste_file=work / 'text', copy_to=work / 'copy') if input_test else {}
+            if input_test:
+                import wave
+                with wave.open(str(work / 'mic.wav'), 'wb') as audio:
+                    audio.setparams((1,2,16000,0,'NONE','NONE'))
+                    audio.writeframes(bytes(range(256))*20)
+            options = dict(paste_file=work / 'text', copy_to=work / 'copy', wayland_clipboard=True,
+                           microphone=work / 'mic.wav', speaker=work / 'output.wav',session_seconds=60) if input_test else {}
+            if toolkit == 'extended':
+                options['session_seconds'] = 45
             replace = os.replace
             stamps = []
+            phases = []
             def observe(src, dest, *args, **kwargs):
                 replace(src, dest, *args, **kwargs)
                 if dest == display / 'frame.ppm':
                     stamps.append(time.monotonic())
+                    if grab:
+                        data = dest.read_bytes()
+                        width = int(data.splitlines()[1].split()[0])
+                        start = 15+3*(41*width+33)
+                        color = data[start:start+3]
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                            if not phases and color == b'\xff\0\0':
+                                sender.sendto(b'mouse 30 30 1\n',str(display/'input.sock'))
+                                phases.append('dialog')
+                            elif phases == ['dialog'] and color == b'\0\xff\0':
+                                for packet in (b'mouse 30 30 0\n', b'mouse 4 4 1\n'):
+                                    sender.sendto(packet,str(display/'input.sock'))
+                                phases.append('popup')
             with patch('subprocess.run', side_effect=inject), patch('os.replace', side_effect=observe):
                 catalog_api['launch'](root, key, 1, os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'],
                                       display_dir=display, wayland=True, **options)
             if input_test:
-                self.assertEqual((work / 'copy').read_bytes(), (work / 'text').read_bytes())
+                self.assertEqual((work / 'copy').read_bytes(), b'guest reply')
+                self.assertEqual((work / 'mic.wav').read_bytes(), (work / 'output.wav').read_bytes())
             frame = (display / 'frame.ppm').read_bytes()
+            if os.getenv('OZMA_EGL_CHECK'):
+                subprocess.run([Path(__file__).resolve().parents[1]/'target/gl-viewer',display,'--egl-check'],check=True,timeout=15)
             w,h = map(int, os.getenv('OZMA_OUTPUT','640x400').split('x'))
             self.assertEqual(frame[:15], f'P6\n{w} {h}\n255\n'.encode())
             self.assertEqual(len(frame), 15+3*w*h)
             if input_test:
-                for x,y,color in [(25,25,b'\xff\0\0'), (33,41,b'\0\xff\0'), (90,90,b'\0\0\0')]:
+                if grab:
+                    self.assertEqual(phases, ['dialog','popup'])
+                for x,y,color in [(25,25,b'\xff\0\0'), (33,41,b'\xff\0\0' if grab else b'\0\xff\0'), (90,90,b'\0\0\0')]:
                     start = 15+3*(y*w+x)
                     self.assertEqual(frame[start:start+3], color)
             if not input_test:
