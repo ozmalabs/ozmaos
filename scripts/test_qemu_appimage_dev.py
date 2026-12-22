@@ -1,4 +1,5 @@
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import runpy
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +20,54 @@ catalog_api = runpy.run_path(str(Path(__file__).with_name('appimage_catalog.py')
 @unittest.skipUnless(all(os.getenv(k) for k in ('APPIMAGE_TEST_RUNTIME', 'OZMA_KERNEL', 'OZMA_BUSYBOX')),
                      'requires trusted x86-64 kernel, static BusyBox and AppImage runtime')
 class Guest(unittest.TestCase):
+    def test_simultaneous_guest_launches_reserve_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            tree = work / 'AppDir'
+            tree.mkdir()
+            script = tree / 'AppRun'
+            script.write_text('#!/bin/sh\nset -eu\nprintf x >> "$HOME/ozma-state"\n')
+            script.chmod(0o755)
+            subprocess.run(['mksquashfs', tree, work / 'fs', '-quiet', '-no-progress',
+                            '-processors', '1'], check=True)
+            image = work / 'app'
+            image.write_bytes(Path(os.environ['APPIMAGE_TEST_RUNTIME']).read_bytes()
+                              + (work / 'fs').read_bytes())
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            pack = work / 'pack'
+            generation = import_appimage(image, pack, sha256=digest, architecture='x86_64')['generation']
+            root = work / 'catalog'
+            first = catalog_api['select'](root, source=pack, generation=generation, digest=digest)
+            second = catalog_api['select'](root, source=pack, generation=generation, digest=digest)
+            installations = (first['id'], second['id'])
+            self.assertNotEqual(*installations)
+            catalog_api['set_budget'](root, 0, 2)
+            with catalog_api['catalog'](root) as db:
+                for key in installations:
+                    catalog_api['write_settings'](db, key, key.encode())
+            inputs = (os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'])
+            spawn = subprocess.run
+            def check_both():
+                state = catalog_api['budget'](root)
+                self.assertEqual((state['used'], state['memory_mib'], state['cpu_millis']), (2, 1024, 2000))
+                self.assertEqual({row['id'] for row in state['guests']}, set(installations))
+            gate = threading.Barrier(2, action=check_both)
+
+            def wait_then_spawn(args, **kwargs):
+                if Path(args[0]).name == 'appimage-guest' and args[1] not in ('documents', 'sealed-documents'):
+                    gate.wait(timeout=60)
+                return spawn(args, **kwargs)
+
+            with patch('subprocess.run', side_effect=wait_then_spawn):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(
+                        lambda key: catalog_api['launch'](root, key, 1, *inputs), installations))
+            self.assertEqual(len(results), 2)
+            self.assertEqual(catalog_api['budget'](root)['used'], 0)
+            with catalog_api['catalog'](root) as db:
+                for key in installations:
+                    self.assertEqual(catalog_api['private_settings'](db, key), (2, key.encode() + b'x'))
+
     @unittest.skipUnless(os.getenv('SQLITE_AMALGAMATION'), 'requires trusted sqlite3.c and sqlite3.h')
     def test_sqlite_rollback_journal(self):
         self.run_sqlite(False)

@@ -245,8 +245,11 @@ Returning to earlier bytes does not revive an old version. Edits to unrelated
 files leave it unchanged. Revocation blocks new writes and refreshes. An
 authorized request already recorded durably can finish during recovery.
 If acknowledgement is missing, inspect owner history before
-retrying in a fresh launch. The owner and recipient share one catalog guest
-slot. Concurrent guest editing and automatic merge are unsupported.
+retrying in a fresh launch. Multiple recipient guests may edit the same file
+when the catalog budget permits. The first committed edit advances its version;
+a stale writer must refresh and reconcile. While the owner's guest is running,
+external changes are refused to avoid overwriting its private working tree.
+Refresh still reads committed data. Automatic merge is unsupported.
 
 ### Refresh a working copy and inspect sharing activity
 
@@ -652,10 +655,29 @@ stale installation revision or stale document version prevents a switch. A
 changed document set on the next successful run appends after `latest`, keeping
 intervening history available. Restore does not reclaim storage.
 
+### Concurrent guest admission
+
+The default is one guest per catalog. Set a limit of 1–4 while idle using
+the current `epoch` returned by `budget`:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" budget
+python3 scripts/appimage_catalog.py "$CATALOG" set-budget "$EPOCH" 2
+```
+
+Each reservation accounts for 512 MiB of configured guest RAM and 1,000
+CPU milliseconds per second. `budget` lists slot holders, available slots,
+reserved totals and configured maxima. These are cooperative catalog limits;
+they exclude host overhead, staging work, other catalogs and direct launches.
+They do not enforce machine-wide resources. Only one guest may run per
+installation. Existing catalogs migrate the original slot and any active
+hold. Do not mix old and new catalog writers. Automatic document compaction
+is deferred while other guests are held.
+
 ### Slot recovery
 
-SQLite serializes selection and reserves one guest slot per catalog after
-staging. Launch rechecks selection before taking that slot. The holder cannot
+SQLite serializes selection and reserves a free guest slot after staging.
+Launch rechecks selection and the budget epoch before admission. The holder cannot
 be updated during execution. After observed stop and reservation release, the
 Rust bridge syncs a private receipt for the installation, revision and random
 run token before returning diagnostics. The catalog removes the matching hold
@@ -669,8 +691,10 @@ To reconcile without launching, including before an update, run:
 python3 scripts/appimage_catalog.py "$CATALOG" recover
 ```
 
-`released` means the exact receipt was consumed, `idle` means no slot was held,
-and `held` means no final receipt was found. A missing, partial or mismatched
+Recovery checks each observed token in its own transaction. `held` means at
+least one receipt was missing, even if peers were released. Otherwise `released`
+means at least one receipt was consumed and `idle` means none required action.
+Invalid receipts raise an error after peers are checked. A missing, partial or mismatched
 receipt cannot free the slot. Preserve the catalog for operator investigation
 if the manager stopped before publishing evidence. No elapsed-time or PID
 heuristic is used. This trusts the local catalog owner and a private local

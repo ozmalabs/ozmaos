@@ -132,7 +132,7 @@ def catalog(root):
     st = root.lstat()
     if root.is_symlink() or st.st_uid != os.geteuid() or st.st_mode & 0o077:
         raise PermissionError('requires private locally owned catalog')
-    db = sqlite3.connect(root / 'catalog.sqlite', timeout=0, factory=CatalogConnection)
+    db = sqlite3.connect(root / 'catalog.sqlite', timeout=3, factory=CatalogConnection)
     db.row_factory = sqlite3.Row
     try:
         db.execute('PRAGMA synchronous=FULL')
@@ -163,9 +163,19 @@ def catalog(root):
         db.execute('''CREATE TABLE IF NOT EXISTS removed_stores (
             id TEXT NOT NULL, name TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,
             PRIMARY KEY(id,name))''')
-        db.execute('''CREATE TABLE IF NOT EXISTS running (
-            slot INTEGER PRIMARY KEY CHECK(slot=1), id TEXT NOT NULL, revision INTEGER NOT NULL,
-            token TEXT NOT NULL)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS guest_budget (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch INTEGER NOT NULL,
+            slots INTEGER NOT NULL CHECK(slots BETWEEN 1 AND 4))''')
+        if not db.execute('SELECT 1 FROM guest_budget').fetchone():
+            # Rebuild the legacy CHECK(slot=1) table in the same transaction.
+            db.execute('''CREATE TABLE new_running (
+                slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 1 AND 4), id TEXT NOT NULL UNIQUE,
+                revision INTEGER NOT NULL, token TEXT NOT NULL UNIQUE)''')
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='running'").fetchone():
+                db.execute('INSERT INTO new_running SELECT slot,id,revision,token FROM running')
+                db.execute('DROP TABLE running')
+            db.execute('ALTER TABLE new_running RENAME TO running')
+            db.execute('INSERT INTO guest_budget VALUES (1,0,1)')
         db.execute('''CREATE TABLE IF NOT EXISTS settings (
             id TEXT PRIMARY KEY, version INTEGER NOT NULL,
             value BLOB NOT NULL CHECK(length(value) <= 4096))''')
@@ -977,15 +987,59 @@ def save_live(root, key, revision, token, snapshot, settings=None):
                 finish_save(db, root, key, token)
 
 
-def recover(root, expected_token=None):
-    """Release exactly one confirmed stop. Missing evidence never frees a slot."""
+def budget_state(db):
+    epoch, slots = db.execute('SELECT epoch,slots FROM guest_budget WHERE singleton=1').fetchone()
+    held = [dict(row) for row in db.execute('SELECT slot,id,revision FROM running ORDER BY slot')]
+    used = len(held)
+    return dict(epoch=epoch, slots=slots, used=used, available=slots-used, guests=held,
+                memory_mib=512*used, cpu_millis=1000*used,
+                max_memory_mib=512*slots, max_cpu_millis=1000*slots)
+
+
+def budget(root):
     with catalog(root) as db:
-        held = db.execute('SELECT * FROM running WHERE slot=1').fetchone()
+        return budget_state(db)
+
+
+def set_budget(root, epoch, slots):
+    with catalog(root) as db:
+        state = budget_state(db)
+        if epoch != state['epoch']:
+            raise ValueError('stale budget epoch')
+        if type(slots) is not int or not 1 <= slots <= 4:
+            raise ValueError('guest budget requires 1 to 4 slots')
+        if state['used'] or db.execute('SELECT 1 FROM pending_save').fetchone():
+            raise RuntimeError('catalog busy')
+        db.execute('UPDATE guest_budget SET epoch=epoch+1, slots=?', (slots,))
+        return budget_state(db)
+
+
+def recover(root, expected_token=None):
+    if expected_token is not None:
+        return recover_one(root, expected_token)
+    with catalog(root) as db:
+        tokens = [row[0] for row in db.execute('SELECT token FROM running ORDER BY slot')]
+    # Each release commits independently. A bad receipt cannot roll back a
+    # valid peer's release or cause a newly reused slot to be reclaimed.
+    results, errors = [], []
+    for token in tokens:
+        try:
+            results.append(recover_one(root, token))
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            errors.append(error)
+    if errors:
+        raise errors[0]
+    if 'held' in results:
+        return 'held'
+    return 'released' if 'released' in results else 'idle'
+
+
+def recover_one(root, expected_token):
+    with catalog(root) as db:
+        held = db.execute('SELECT * FROM running WHERE token=?', (expected_token,)).fetchone()
         if held is None:
             return 'idle'
         key, revision, token = held['id'], held['revision'], held['token']
-        if expected_token is not None and token != expected_token:
-            raise RuntimeError('guest ownership changed')
         selected(db, key, revision)
         if not re.fullmatch('[0-9a-f]{32}', token):
             raise RuntimeError('invalid run token')
@@ -1014,7 +1068,7 @@ def recover(root, expected_token=None):
                         raise RuntimeError('invalid stop receipt')
                     publish_documents(db, root, key, token, snapshot)
                 write_settings(db, key, value)
-        db.execute('DELETE FROM running WHERE slot=1 AND token=?', (token,))
+        db.execute('DELETE FROM running WHERE slot=? AND token=?', (held['slot'], token))
     # Delete only after durable catalog commit; stale tokens cannot release later runs.
     path.unlink(missing_ok=True)
     return 'released'
@@ -1159,6 +1213,10 @@ def save_shared(root, recipient, recipient_revision, token, grant_id, version, d
         if sum(map(len, shared.values())) > SHARED_LIMIT:
             raise ValueError('shared document quota exceeded')
         owner, path = entry['owner'], entry['path']
+        # Each owner guest publishes a full private view. An external write
+        # during its hold could be silently lost on the next private save.
+        if db.execute('SELECT 1 FROM running WHERE id=?', (owner,)).fetchone():
+            raise RuntimeError('shared document owner is running')
         attrs = {}
         files = read_documents(root, owner, document_revision(db, owner), db, attrs)
         files[path] = data
@@ -1208,7 +1266,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
     recover(root)
     with catalog(root) as db:
         base, keep = policy(db, key)
-        compact = keep and document_state(db, key)['latest'] - base > keep
+        compact = (keep and document_state(db, key)['latest'] - base > keep
+                   and not db.execute('SELECT 1 FROM running').fetchone())
         cleanup = db.execute('SELECT 1 FROM retired_stores WHERE id=?', (key,)).fetchone()
         cleanup = cleanup or db.execute('SELECT 1 FROM document_keys WHERE id=? AND retired_base IS NOT NULL',
                                         (key,)).fetchone()
@@ -1221,6 +1280,7 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
     with catalog(root) as db:
         row = selected(db, key, revision)
         snapshot = private_settings(db, key)
+        admission_epoch = budget_state(db)['epoch']
         sharing = resolve_shares(db, root, key, revision) if live_mount else None
         document_selection = document_state(db, key)
         quota = quota_policy(db, key)
@@ -1250,9 +1310,16 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
                     raise RuntimeError('shared documents changed during staging')
             if private_settings(db, key) != snapshot or document_state(db, key) != document_selection:
                 raise RuntimeError('settings changed during staging')
-            if db.execute('SELECT 1 FROM running').fetchone():
+            state = budget_state(db)
+            if state['epoch'] != admission_epoch:
+                raise RuntimeError('guest budget changed during staging')
+            if any(guest['id'] == key for guest in state['guests']):
+                raise RuntimeError('installation in use; catalog guest budget occupied')
+            occupied = {guest['slot'] for guest in state['guests']}
+            slot = next((n for n in range(1, state['slots'] + 1) if n not in occupied), None)
+            if slot is None:
                 raise RuntimeError('catalog guest budget occupied')
-            db.execute('INSERT INTO running VALUES (1,?,?,?)', (key, revision, token))
+            db.execute('INSERT INTO running VALUES (?,?,?,?)', (slot, key, revision, token))
         return [root.resolve(), str(revision), token], release
     # A crash or uncertain manager outcome leaves the slot held. Never expire a
     # potentially live guest merely because the launcher is gone.
@@ -1287,6 +1354,10 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
+    commands.add_parser('budget')
+    configure_budget = commands.add_parser('set-budget')
+    configure_budget.add_argument('epoch', type=int)
+    configure_budget.add_argument('slots', type=int)
     for action in ('grant', 'shares', 'revoke', 'share-log'):
         cmd = commands.add_parser(action)
         cmd.add_argument('key')
@@ -1359,7 +1430,8 @@ if __name__ == '__main__':
             cmd.add_argument('--approve-dev-guest', action='store_true', required=True)
     args = vars(parser.parse_args())
     action = args.pop('action')
-    lifecycle = {'grant': grant, 'shares': shares, 'revoke': revoke, 'share-log': share_log,
+    lifecycle = {'budget': budget, 'set-budget': set_budget,
+                 'grant': grant, 'shares': shares, 'revoke': revoke, 'share-log': share_log,
                  'retained': retained, 'collect-removed': collect_removed, 'uninstall': uninstall,
                  'purge': purge, 'reinstall': reinstall}
     if action in lifecycle:

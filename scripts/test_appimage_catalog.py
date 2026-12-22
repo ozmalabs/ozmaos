@@ -474,6 +474,81 @@ class Catalog(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'in use'):
             select(self.root, key=self.key, revision=1, **self.second)
 
+    def test_guest_budget_multiple_reservations_and_per_installation_exclusion(self):
+        other = select(self.root, **self.second)['id']
+        def usage():
+            state = api['budget'](self.root)
+            return {k: state[k] for k in ('epoch', 'slots', 'used', 'memory_mib', 'cpu_millis')}
+        self.assertEqual(usage(), {
+            'epoch': 0, 'slots': 1, 'used': 0, 'memory_mib': 0, 'cpu_millis': 0,
+        })
+        self.assertEqual(api['set_budget'](self.root, 0, 2)['slots'], 2)
+        held = {}
+
+        def reserve_runner(*args, installation, reserve, **kwargs):
+            lease, release = reserve()
+            held[installation] = (lease, release)
+
+        with patch('runpy.run_path', return_value={'run': reserve_runner}):
+            launch(self.root, self.key, 1, None, None)
+            launch(self.root, other, 1, None, None)
+            self.assertEqual(usage(), {
+                'epoch': 1, 'slots': 2, 'used': 2,
+                'memory_mib': 1024, 'cpu_millis': 2000,
+            })
+            with self.assertRaisesRegex(RuntimeError, 'in use|already running|reserved'):
+                launch(self.root, self.key, 1, None, None)
+            third_package = self.fixture('three')
+            third = select(self.root, **third_package)['id']
+            with self.assertRaisesRegex(RuntimeError, 'capacity|budget|occupied'):
+                launch(self.root, third, 1, None, None)
+
+        # Releasing one real reservation leaves the other guest accounted for.
+        def stop(key):
+            (_, _, token), release = held[key]
+            receipt = self.root / (token + '.stopped')
+            receipt.write_text(f'ozma-appimage-stopped-v1 {key} 1 {token}\n')
+            receipt.chmod(0o600)
+            release()
+        stop(self.key)
+        self.assertEqual(usage(), {
+            'epoch': 1, 'slots': 2, 'used': 1,
+            'memory_mib': 512, 'cpu_millis': 1000,
+        })
+        stop(other)
+        self.assertEqual(api['budget'](self.root)['used'], 0)
+
+    def test_guest_budget_change_requires_idle_and_token_recovery(self):
+        other = select(self.root, **self.second)['id']
+        held = {}
+        api['set_budget'](self.root, 0, 2)
+
+        def reserve_runner(*args, installation, reserve, **kwargs):
+            lease, release = reserve()
+            held[installation] = (lease, release)
+
+        with patch('runpy.run_path', return_value={'run': reserve_runner}):
+            launch(self.root, self.key, 1, None, None)
+            with self.assertRaisesRegex(RuntimeError, 'busy'):
+                api['set_budget'](self.root, 1, 3)
+            launch(self.root, other, 1, None, None)
+
+        token = held[self.key][0][2]
+        self.assertEqual(api['recover'](self.root, token), 'held')
+        receipt = self.root / (token + '.stopped')
+        receipt.write_text(f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n')
+        receipt.chmod(0o600)
+        self.assertEqual(api['recover'](self.root, token), 'released')
+        self.assertEqual(api['budget'](self.root)['used'], 1)
+
+        other_token = held[other][0][2]
+        other_receipt = self.root / (other_token + '.stopped')
+        other_receipt.write_text(f'ozma-appimage-stopped-v1 {other} 1 {other_token}\n')
+        other_receipt.chmod(0o600)
+        self.assertEqual(api['recover'](self.root), 'released')
+        self.assertEqual(api['budget'](self.root)['used'], 0)
+        self.assertEqual(api['set_budget'](self.root, 1, 4)['slots'], 4)
+
     def test_recovery_requires_exact_private_receipt(self):
         token = 'a' * 32
         with api['catalog'](self.root) as db:
@@ -500,11 +575,61 @@ class Catalog(unittest.TestCase):
         path.chmod(0o600)
         self.assertEqual(api['recover'](self.root), 'released')
         self.assertEqual(api['recover'](self.root), 'idle')
+
         # A replay after catalog commit cannot release a fresh run.
         path.write_text(exact)
         with api['catalog'](self.root) as db:
             db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, 'c' * 32))
         self.assertEqual(api['recover'](self.root), 'held')
+
+    def test_budget_migrates_a_held_legacy_slot(self):
+        with api['catalog'](self.root) as db:
+            db.execute('DROP TABLE guest_budget')
+            db.execute('DROP TABLE running')
+            db.execute('CREATE TABLE running(slot INTEGER PRIMARY KEY CHECK(slot=1), id, revision, token)')
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, 'a' * 32))
+        state = api['budget'](self.root)
+        self.assertEqual((state['available'], state['used']), (0, 1))
+        self.assertEqual(api['recover'](self.root, 'a' * 32), 'held')
+        self.assertEqual(api['recover'](self.root, 'b' * 32), 'idle')
+        self.assertEqual(api['budget'](self.root)['used'], 1)
+
+    def test_bad_receipt_does_not_block_peer_release(self):
+        other = select(self.root, **self.second)['id']
+        api['set_budget'](self.root, 0, 2)
+        with api['catalog'](self.root) as db:
+            for slot, key in enumerate((self.key, other), 1):
+                token = str(slot) * 32
+                db.execute('INSERT INTO running VALUES (?,?,?,?)', (slot, key, 1, token))
+                path = self.root / (token + '.stopped')
+                path.write_text('invalid' if slot == 1 else f'ozma-appimage-stopped-v1 {key} 1 {token}\n')
+                path.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, 'invalid stop receipt'):
+            api['recover'](self.root)
+        self.assertEqual(api['budget'](self.root)['guests'], [{'slot': 1, 'id': self.key, 'revision': 1}])
+
+    def test_two_recipients_and_active_owner(self):
+        api['set_budget'](self.root, 0, 3)
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, 'a' * 32, b'note:00\n')
+        writers = []
+        for slot in (1, 2):
+            recipient = select(self.root, **self.second)['id']
+            grant = api['grant'](self.root, self.key, 1, recipient, 1, 'note', writable=True)
+            token = str(slot) * 32
+            with api['catalog'](self.root) as db:
+                db.execute('INSERT INTO running VALUES (?,?,?,?)', (slot, recipient, 1, token))
+            writers.append((self.root, recipient, 1, token, grant['grant_id']))
+        self.assertEqual(api['save_shared'](*writers[0], 1, b'first'), 2)
+        with self.assertRaisesRegex(ValueError, 'stale owner'):
+            api['save_shared'](*writers[1], 1, b'stale')
+        self.assertEqual(api['refresh_shared'](*writers[1]), (2, b'first'))
+        self.assertEqual(api['save_shared'](*writers[1], 2, b'second'), 3)
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES (3,?,?,?)', (self.key, 1, 'a' * 32))
+        with self.assertRaisesRegex(RuntimeError, 'owner is running'):
+            api['save_shared'](*writers[1], 3, b'overwrite')
+        self.assertEqual(api['refresh_shared'](*writers[0]), (3, b'second'))
 
     def test_update_during_preparation(self):
         def stale(*args, reserve, **kwargs):
