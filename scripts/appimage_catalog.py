@@ -33,6 +33,9 @@ def catalog(root):
         db.execute('''CREATE TABLE IF NOT EXISTS running (
             slot INTEGER PRIMARY KEY CHECK(slot=1), id TEXT NOT NULL, revision INTEGER NOT NULL,
             token TEXT NOT NULL)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS settings (
+            id TEXT PRIMARY KEY, version INTEGER NOT NULL,
+            value BLOB NOT NULL CHECK(length(value) <= 4096))''')
         yield db
         db.commit()
     finally:
@@ -117,19 +120,33 @@ def recover(root, expected_token=None):
         with os.fdopen(fd, 'rb') as stream:
             st = os.fstat(fd)
             if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077
-                    or stream.read(len(expected) + 1) != expected):
+                    or stream.read(len(expected)) != expected):
                 raise RuntimeError('invalid stop receipt')
+            extra = stream.read(8203)
+            if extra:
+                if not re.fullmatch(rb'settings:(?:[a-f0-9]{2}){0,4096}\n', extra):
+                    raise RuntimeError('invalid stop receipt')
+                value = bytes.fromhex(extra[9:-1].decode('ascii'))
+                db.execute('''INSERT INTO settings VALUES (?,1,?) ON CONFLICT(id)
+                              DO UPDATE SET version=version+1,value=excluded.value''', (key, value))
         db.execute('DELETE FROM running WHERE slot=1 AND token=?', (token,))
     # Delete only after durable catalog commit; stale tokens cannot release later runs.
     path.unlink(missing_ok=True)
     return 'released'
 
 
+def private_settings(db, key):
+    row = db.execute('SELECT version,value FROM settings WHERE id=?', (key,)).fetchone()
+    return tuple(row) if row else (0, b'')
+
+
 def launch(root, key, revision, kernel, busybox):
     runner = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))['run']
     token = secrets.token_hex(16)
+    recover(root)
     with catalog(root) as db:
         row = selected(db, key, revision)
+        snapshot = private_settings(db, key)
 
     def reserve():
         # Reconcile a lost completion reply before competing for the slot.
@@ -139,6 +156,8 @@ def launch(root, key, revision, kernel, busybox):
         with catalog(root) as db:
             if selected(db, key, revision) != row:
                 raise RuntimeError('installation changed')
+            if private_settings(db, key) != snapshot:
+                raise RuntimeError('settings changed during staging')
             if db.execute('SELECT 1 FROM running').fetchone():
                 raise RuntimeError('catalog guest budget occupied')
             db.execute('INSERT INTO running VALUES (1,?,?,?)', (key, revision, token))
@@ -149,7 +168,7 @@ def launch(root, key, revision, kernel, busybox):
         if recover(root, token) == 'held':
             raise RuntimeError('missing stop receipt')
     runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
-           kernel, busybox, installation=key, reserve=reserve)
+           kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1])
 
 
 if __name__ == '__main__':

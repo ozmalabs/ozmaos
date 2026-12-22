@@ -115,7 +115,8 @@ class Catalog(unittest.TestCase):
         other = select(self.root, **self.second)['id']
         tokens = []
 
-        def stopped(*args, installation, reserve):
+        def stopped(*args, installation, reserve, settings):
+            self.assertEqual(settings, b'')
             (root, revision, token), release = reserve()
             tokens.append(token)
             path = root / (token + '.stopped')
@@ -131,3 +132,41 @@ class Catalog(unittest.TestCase):
             launch(self.root, other, 1, None, None)
         self.assertEqual(len(set(tokens)), 2)
         self.assertEqual(api['recover'](self.root), 'idle')
+
+    def test_private_settings_follow_installation_across_switches(self):
+        other = select(self.root, **self.first)['id']
+        value = bytes(range(256)) * 16
+        token = 'd' * 32
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, token))
+        receipt = self.root / (token + '.stopped')
+        prefix = f'ozma-appimage-stopped-v1 {self.key} 1 {token}\nsettings:'
+        for invalid in ['xx', '0', value.hex() + 'ff', '00\nsettings:01']:
+            receipt.write_text(prefix + invalid + '\n')
+            receipt.chmod(0o600)
+            with self.assertRaisesRegex(RuntimeError, 'invalid stop receipt'):
+                api['recover'](self.root)
+            with api['catalog'](self.root) as db:
+                self.assertEqual(api['private_settings'](db, self.key), (0, b''))
+                self.assertIsNotNone(db.execute('SELECT * FROM running').fetchone())
+        receipt.write_text(prefix + value.hex() + '\n')
+        self.assertEqual(api['recover'](self.root), 'released')
+        self.assertEqual(api['recover'](self.root), 'idle')
+        select(self.root, key=self.key, revision=1, **self.second)
+        for revision in (2, 3):
+            with api['catalog'](self.root) as db:
+                self.assertEqual(api['private_settings'](db, self.key), (1, value))
+                self.assertEqual(api['private_settings'](db, other), (0, b''))
+            if revision == 2:
+                select(self.root, key=self.key, revision=2,
+                       generation=self.first['generation'], digest=self.first['digest'])
+
+    def test_stale_settings_block_launch(self):
+        def stale(*args, reserve, **kwargs):
+            with api['catalog'](self.root) as db:
+                db.execute('INSERT INTO settings VALUES (?, 1, ?)', (self.key, b'newer'))
+            reserve()
+
+        with patch('runpy.run_path', return_value={'run': stale}):
+            with self.assertRaisesRegex(RuntimeError, 'settings changed'):
+                launch(self.root, self.key, 1, None, None)

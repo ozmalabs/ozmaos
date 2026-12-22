@@ -20,6 +20,11 @@ $bb chmod 600 /dev/ttyS0 /dev/console
 $bb mount -t tmpfs -o size=192m,nosuid,nodev,mode=1777 tmpfs /tmp
 $bb mkdir /tmp/home
 $bb chown 65534:65534 /tmp/home
+if test -f /settings; then
+    $bb cp /settings /tmp/home/ozma-state
+    $bb chmod 600 /tmp/home/ozma-state
+    $bb chown 65534:65534 /tmp/home/ozma-state
+fi
 $bb chmod 755 /image
 echo 'ozma-guest: starting'
 status=0
@@ -27,12 +32,24 @@ $bb timeout -s KILL 8 $bb su -s /bin/sh -c '
     cd /tmp/home || exit 125
     exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin HOME=/tmp/home TMPDIR=/tmp /image --appimage-extract-and-run
 ' nobody </dev/null >/dev/null 2>&1 || status=$?
+if test "$status" = 0 && test -f /settings; then
+    if encoded=$($bb timeout -s KILL 2 $bb su -s /bin/sh -c '
+        set -o pipefail
+        f=/tmp/home/ozma-state
+        test -f "$f" && test ! -L "$f" || exit 1
+        /bin/busybox head -c 4097 "$f" | /bin/busybox od -An -v -tx1 | /bin/busybox tr -d "[:space:]"
+    ' nobody </dev/null 2>/dev/null); then
+        echo "ozma-state:$encoded"
+    else
+        status=125
+    fi
+fi
 echo "ozma-guest: exit=$status"
 $bb poweroff -f
 '''
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None):
     if os.geteuid() == 0:
         raise PermissionError('run QEMU as an unprivileged user')
     with tempfile.TemporaryDirectory() as tmp:
@@ -49,6 +66,11 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         (root / 'etc/passwd').write_text('root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/tmp/home:/bin/sh\n')
         (root / 'etc/group').write_text('root:x:0:\nnogroup:x:65534:\n')
         (root / 'init').write_text(INIT)
+        if settings is not None:
+            if installation is None or len(settings) > 4096:
+                raise ValueError('invalid installation settings')
+            (root / 'settings').write_bytes(settings)
+            (root / 'settings').chmod(0o600)
         (root / 'init').chmod(0o755)
         archive = Path(tmp) / 'initrd'
         names = sorted(str(p.relative_to(root)) for p in root.rglob('*'))

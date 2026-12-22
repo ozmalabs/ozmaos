@@ -55,7 +55,29 @@ requires explicit approval of the prior pair and advances the revision to 3.
 `appimage-install:<id>` stays stable while the registered VM digest changes.
 This is local identity only. Approval, revocation and source continuity are
 operator responsibilities. Catalog copies are standalone and retained on
-disk; there is no garbage collection or persistent guest home yet.
+disk; there is no garbage collection. Only the settings file below persists.
+
+### Per-installation settings
+
+Catalog launches provide `$HOME/ozma-state`, initially an empty regular file.
+AppRun can replace its contents with up to 4,096 bytes. Truncate the file to
+clear the value. Everything else under `$HOME` remains temporary. Direct
+fixture launches outside the catalog have no persistent settings.
+
+The launcher copies the selected installation's current value into its private
+initramfs and rechecks the settings version before reserving the slot. The
+guest reads the result as UID 65534 after successful application exit. The
+Rust manager accepts a single bounded hex frame and writes it into the stop
+receipt. Recovery commits the settings and releases the hold in the same
+SQLite transaction. Failed application exits, timeouts and invalid frames
+preserve prior settings. Old stop receipts without settings remain valid.
+
+Each installation ID has separate state, including two installs of the same
+pack. Updates and rollback retain the **latest** settings. Only approve
+compatible generations from a trusted source: either generation can read the
+settings, and no migration or state rollback is provided. Data is plaintext
+in the private catalog, temporary initramfs, serial log and receipt. Do not
+store secrets. No host directory is mounted into the guest.
 
 SQLite serializes selection and reserves one guest slot per catalog after
 staging. Launch rechecks selection before taking that slot. The holder cannot
@@ -127,8 +149,8 @@ options, no NIC and no display. Guest init runs `--appimage-extract-and-run`
 as UID 65534 with no new privileges, private temporary storage and no application
 stdio. The guest watchdog allows eight seconds; the workload runner allows 60
 seconds. The manager checks the serial file against a 256 KiB limit and
-rejects excess output. Serial status is diagnostic only. A zero exit cannot authorize a
-grant, update or subsequent launch. There is no GUI, persistence, FUSE or
+rejects excess output. Guest status and settings are untrusted. A zero exit cannot authorize a
+grant, update or subsequent launch. There is no GUI, general home persistence, FUSE or
 desktop integration. Dynamic dependencies beyond BusyBox are unavailable.
 
 For the regression, also set `APPIMAGE_TEST_RUNTIME` to a trusted upstream
