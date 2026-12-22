@@ -554,6 +554,17 @@ impl Filesystem for Home {
             Err(e) => r.error(e),
         }
     }
+    // Keep POSIX byte-range locks local to the single guest kernel. Do not
+    // negotiate FUSE_POSIX_LOCKS without a cross-client lock provider.
+    fn flush(&mut self, req: &Request<'_>, ino: u64, fh: u64, _: u64, r: ReplyEmpty) {
+        self.fsync(req, ino, fh, false, r)
+    }
+
+    fn fsyncdir(&mut self, req: &Request<'_>, ino: u64, fh: u64, data: bool, r: ReplyEmpty) {
+        self.fsync(req, ino, fh, data, r)
+    }
+
+    // All linked mutations wait for host publication before returning.
     fn fsync(&mut self, _: &Request<'_>, _: u64, _: u64, _: bool, r: ReplyEmpty) {
         if self.failed {
             r.error(libc::EIO)

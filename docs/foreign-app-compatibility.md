@@ -105,12 +105,40 @@ quota until FUSE releases the last open handle. Subsequent writes to that
 inode stay in guest memory and disappear on final release or guest shutdown.
 Earlier committed versions remain subject to the history retention policy.
 
-This development mount has one writer and no external refresh,
-persistent metadata or database compatibility
-guarantee. Large or frequent writes can exhaust the watchdog or retained
+This development mount has one guest and no external refresh or persistent
+metadata. Large or frequent writes can exhaust the watchdog or retained
 history. The host also stores compact changes when they save space, as described below.
 The default snapshot mode described below remains available without
 FUSE.
+
+### SQLite rollback journal experiment
+
+The live mount uses Linux's local POSIX byte-range locks within one guest.
+File flush, file sync and directory sync report an I/O error after channel
+failure. Linked changes already wait for the broker's commit acknowledgement;
+these operations do not add a host power-loss guarantee.
+
+In QEMU, SQLite 3.50.2 with 512-byte pages, `journal_mode=DELETE` and
+`synchronous=FULL` rejected a second process's `BEGIN IMMEDIATE` with
+`SQLITE_BUSY`. After a cache flush and abrupt application exit, the stored
+database contained the uncommitted value and its journal held the old row.
+Opening it in a new guest recovered the committed row, removed the journal
+and allowed a new transaction. Both guest and host ran `integrity_check`.
+
+To reproduce, build both Rust binaries above. Set `APPIMAGE_TEST_RUNTIME`,
+`OZMA_KERNEL`, `OZMA_BUSYBOX` and the SDK Python path as for the guest tests.
+Supply a trusted SQLite amalgamation with `sqlite3.h` beside `sqlite3.c`, a
+static C toolchain, and Python with `sqlite3.Connection.deserialize`:
+
+```sh
+SQLITE_AMALGAMATION=/path/to/sqlite3.c PYTHONPATH="scripts:$PYTHONPATH" \
+  python3 -m unittest -v test_qemu_appimage_dev.Guest.test_sqlite_rollback_journal
+```
+
+The test skips without the amalgamation. The database and journal share the
+64 KiB quota. History records individual file changes, including intermediate
+transaction states. Arbitrary history revisions are not database backups.
+WAL, multi-guest locking, host crashes and power loss remain unqualified.
 
 ### Per-installation settings (default mode)
 

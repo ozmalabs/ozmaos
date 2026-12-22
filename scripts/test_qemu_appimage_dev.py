@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -17,6 +18,43 @@ catalog_api = runpy.run_path(str(Path(__file__).with_name('appimage_catalog.py')
 @unittest.skipUnless(all(os.getenv(k) for k in ('APPIMAGE_TEST_RUNTIME', 'OZMA_KERNEL', 'OZMA_BUSYBOX')),
                      'requires trusted x86-64 kernel, static BusyBox and AppImage runtime')
 class Guest(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('SQLITE_AMALGAMATION'), 'requires trusted sqlite3.c and sqlite3.h')
+    def test_sqlite_rollback_journal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            tree = work / 'AppDir'
+            tree.mkdir()
+            source = Path(os.environ['SQLITE_AMALGAMATION'])
+            subprocess.run(['cc', '-static', '-DSQLITE_OMIT_LOAD_EXTENSION', '-I', source.parent,
+                            Path(__file__).with_name('appimage-sqlite-fixture.c'), source,
+                            '-pthread', '-lm', '-o', tree / 'AppRun'], check=True)
+            subprocess.run(['mksquashfs', tree, work / 'fs', '-quiet', '-no-progress', '-processors', '1'], check=True)
+            image = work / 'app'
+            image.write_bytes(Path(os.environ['APPIMAGE_TEST_RUNTIME']).read_bytes() + (work / 'fs').read_bytes())
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            pack = work / 'pack'
+            generation = import_appimage(image, pack, sha256=digest, architecture='x86_64')['generation']
+            root = work / 'catalog'
+            key = catalog_api['select'](root, source=pack, generation=generation, digest=digest)['id']
+            args = (root, key, 1, os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'])
+
+            def documents():
+                head = catalog_api['history'](root, key, 1)['current']
+                return catalog_api['read_documents'](root, key, head)
+
+            with self.assertRaisesRegex(RuntimeError, 'exit=91'):
+                catalog_api['launch'](*args, live_mount=True)
+            dirty = documents()
+            self.assertIn(b'uncommitted', dirty['test.db'])
+            self.assertIn(b'committed', dirty['test.db-journal'])
+            catalog_api['launch'](*args, live_mount=True)
+            clean = documents()
+            self.assertEqual(set(clean), {'test.db'})
+            with sqlite3.connect(':memory:') as db:
+                db.deserialize(clean['test.db'])
+                self.assertEqual(db.execute('PRAGMA integrity_check').fetchall(), [('ok',)])
+                self.assertEqual(db.execute('SELECT value FROM state').fetchall(), [('recovered',)])
+
     def test_live_mount(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
