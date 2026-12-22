@@ -8,6 +8,7 @@ import shutil
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 from contextlib import contextmanager
@@ -441,7 +442,7 @@ def staging_parent():
     return parent
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None):
     if type(memory_mib) is not int or memory_mib not in (512, 768, 1024):
         raise ValueError('memory_mib must be 512, 768, or 1024')
     if type(vcpus) is not int or vcpus not in (1, 2):
@@ -556,6 +557,9 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
                 command.extend(receipt_args)
             if live_mount:
                 command.append('live-mount')
+            if guest_group is not None:
+                leaf, inode = guest_group
+                command[:0] = [sys.executable, '-I', Path(__file__).with_name('appimage_cgroup.py'), leaf, str(inode)]
             result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
         if reserve is not None:
             on_stopped()

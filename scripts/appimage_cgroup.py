@@ -1,0 +1,48 @@
+"""Opt-in cgroup v2 leaf for a disposable guest manager and its children."""
+import os
+from pathlib import Path
+import sys
+
+
+def limits(profile):
+    ram = profile['memory_mib']
+    return {'cpu.max': f"{profile['vcpus'] * 100000} 100000",
+            'memory.high': str((ram + 128) * 1024**2),
+            'memory.max': str((ram + 256) * 1024**2),
+            'pids.max': '128'}
+
+
+def create(root, token, profile):
+    root = Path(root).resolve(strict=True)
+    if not root.is_relative_to('/sys/fs/cgroup') or root.stat().st_uid != os.geteuid():
+        raise PermissionError('requires an owned delegated cgroup v2 directory')
+    if not {'cpu', 'memory', 'pids'} <= set((root / 'cgroup.subtree_control').read_text().split()):
+        raise RuntimeError('delegate and enable cpu, memory and pids first')
+    leaf = root / ('ozma-' + token)
+    leaf.mkdir()
+    try:
+        for name, value in limits(profile).items():
+            control = leaf / name
+            control.write_text(value)
+            if control.read_text().strip() != value:
+                raise RuntimeError('cgroup limit mismatch: ' + name)
+        return leaf, leaf.stat().st_ino
+    except BaseException:
+        leaf.rmdir()
+        raise
+
+
+def verify(leaf, inode):
+    if leaf.resolve(strict=True) != leaf or not leaf.is_relative_to('/sys/fs/cgroup') or leaf.stat().st_ino != inode:
+        raise RuntimeError('guest cgroup identity changed')
+
+
+if __name__ == '__main__':
+    # Run as a separate process: preexec_fn would deadlock with broker threads.
+    leaf, inode, *command = sys.argv[1:]
+    leaf = Path(leaf)
+    verify(leaf, int(inode))
+    (leaf / 'cgroup.procs').write_text('0')
+    if str(os.getpid()) not in (leaf / 'cgroup.procs').read_text().split():
+        raise RuntimeError('failed to enter guest cgroup')
+    os.execv(command[0], command)

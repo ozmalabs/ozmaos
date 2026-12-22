@@ -743,6 +743,46 @@ unknown readings and accepts unlimited hierarchies. Zero margin still checks
 capacity. These launch-time samples can double-count resident guests, miss
 hidden ancestors and change after admission. They do not throttle running VMs.
 
+### Enforce guest limits with a delegated cgroup v2 directory
+
+For a catalog launch, supply an existing, locally owned, delegated directory
+under `/sys/fs/cgroup`. Enable `cpu`, `memory` and `pids` in its
+`cgroup.subtree_control` first. Keep the parent alive through stop recovery.
+The launcher must have permission to move its child into the new leaf. Use
+a dedicated delegation with the launcher in a sibling leaf. The catalog does
+not change the parent's controllers or move other processes.
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" run "$ID" "$INSTALL_REVISION" \
+  "$OZMA_KERNEL" "$OZMA_BUSYBOX" --approve-dev-guest --cgroup-root "$DELEGATED_ROOT"
+python3 scripts/appimage_catalog.py "$CATALOG" telemetry "$ID" "$INSTALL_REVISION"
+```
+
+The launcher creates a fresh leaf at reservation time and verifies each
+control by reading it back. A child enters that leaf before executing the
+Rust bridge; QEMU inherits membership. The development defaults are:
+
+| Control | Value |
+| --- | --- |
+| `cpu.max` | 100,000 microseconds per vCPU per 100,000 microseconds |
+| `memory.high` | Guest RAM plus 128 MiB |
+| `memory.max` | Guest RAM plus 256 MiB |
+| `pids.max` | 128 tasks including threads |
+
+The memory allowances cover some emulator overhead. Catalog and pool claims
+still count guest RAM only. Swap, launcher staging and Python brokers are
+outside these limits. This per-launch option is off by default. Unavailable
+controllers or setup failures abort the requested constrained launch.
+
+`telemetry` reports `active` on demand and `last` for the most recently
+recovered constrained run. Counters include memory usage and peak, OOM kills,
+CPU usage and throttling time, task count and device I/O bytes. Missing
+counters are null. Only the last sample is retained, as plaintext metadata.
+An exact stop receipt and `populated 0` are both required before release.
+Cleanup checks the saved leaf identity and retries after a removal failure.
+An OOM kill or failed manager start without a stop receipt leaves the hold
+for investigation. An empty leaf alone cannot prove a confirmed stop.
+
 ### Slot recovery
 
 SQLite serializes selection and reserves a free guest slot after staging.
@@ -787,8 +827,8 @@ or provide a stable identity across updates.
 owner-scoped `Running` mutation in a fresh `LocalWorkloadStore`. The per-run
 default budget is 512 MiB of configured guest RAM and 1,000 CPU milliseconds for
 one vCPU. Oversized claims are denied before VM startup. Both dimensions use
-`ObserveOnly`: separate invocations do not share capacity accounting and
-there is no host cgroup enforcement or accounting for emulator overhead.
+`ObserveOnly` in the Rust coordinator. Shared pools and optional kernel
+limits are applied separately by the Python catalog launcher.
 `reconcile_workload` checks hard requirements before `QemuVmWorkloadBackend`
 rechecks the registered inputs and starts the sandboxed guest. The backend
 advertises hard artifact verification only. Requiring hard network isolation,

@@ -69,11 +69,12 @@ printf '%s' "$cpu" >> "$HOME/ozma-state"
             gate = threading.Barrier(2, action=check_both)
 
             def wait_then_spawn(args, **kwargs):
-                if Path(args[0]).name == 'appimage-guest' and args[1] not in ('documents', 'sealed-documents'):
+                bridge = args[5:] if len(args) > 5 and args[1] == '-I' else args
+                if Path(bridge[0]).name == 'appimage-guest' and bridge[1] not in ('documents', 'sealed-documents'):
                     gate.wait(timeout=60)
                     result = spawn(args, **kwargs)
-                    custom = args[1] == '--memory-mib'
-                    state = Path(args[8 if custom else 4])
+                    custom = bridge[1] == '--memory-mib'
+                    state = Path(bridge[8 if custom else 4])
                     reservation, = json.loads((state / 'admission.json').read_bytes())['reservations']
                     claims = reservation['claims']
                     self.assertEqual(claims['memory_bytes']['units'], (768 if custom else 512) * 1024**2)
@@ -83,13 +84,22 @@ printf '%s' "$cpu" >> "$HOME/ozma-state"
                 return spawn(args, **kwargs)
 
             admission = work / 'pool'
+            delegation = os.environ.get('OZMA_TEST_CGROUP_ROOT')
             admission.mkdir(mode=0o700)
             with patch.dict(os.environ, OZMA_ADMISSION_ROOT=str(admission)), patch('subprocess.run', side_effect=wait_then_spawn):
                 subprocess.check_output(command + ['set-pool', '0', '1280', '3'])
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     results = list(pool.map(
-                        lambda key: catalog_api['launch'](root, key, 1, *inputs), installations))
+                        lambda key: catalog_api['launch'](root, key, 1, *inputs, cgroup_root=delegation), installations))
                 self.assertEqual(catalog_api['pool']()['used'], 0)
+            if delegation:
+                for key in installations:
+                    stats = catalog_api['telemetry'](root, key, 1)
+                    self.assertIsNone(stats['active'])
+                    self.assertGreater(stats['last']['cpu_usage_usec'], 0)
+                    self.assertGreater(stats['last']['memory_peak_bytes'], 1024**2)
+                    self.assertEqual(stats['last']['oom_kill'], 0)
+                self.assertFalse(list(Path(delegation).glob('ozma-*')))
             self.assertEqual(len(results), 2)
             self.assertEqual(catalog_api['budget'](root)['used'], 0)
             with catalog_api['catalog'](root) as db:

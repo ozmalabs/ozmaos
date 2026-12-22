@@ -751,6 +751,40 @@ class Catalog(unittest.TestCase):
             launch(self.root, self.key, 1, None, None)
             self.assertEqual(api['budget'](self.root)['used'], 1)
 
+    def test_group_recovery_waits_for_empty_leaf(self):
+        token = 'a' * 32
+        leaf = self.work / ('ozma-' + token)
+        leaf.mkdir()
+        events = leaf / 'cgroup.events'
+        events.write_text('populated 1\n')
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, token))
+            db.execute('INSERT INTO guest_groups VALUES (?,?,?)', (token, str(leaf), leaf.stat().st_ino))
+        receipt = self.root / (token + '.stopped')
+        receipt.write_text(f'ozma-appimage-stopped-v1 {self.key} 1 {token}\n')
+        receipt.chmod(0o600)
+        with self.assertRaisesRegex(RuntimeError, 'identity changed'):
+            api['recover'](self.root)
+        with patch.dict(api['groups'], verify=lambda *args: None):
+            self.assertEqual(api['recover'](self.root), 'held')
+            self.assertTrue(receipt.exists())
+            self.assertEqual(api['budget'](self.root)['used'], 1)
+            events.write_text('populated 0\n')
+            # Ordinary fixture files block rmdir, unlike kernel controls.
+            with self.assertRaises(OSError):
+                api['recover'](self.root)
+            self.assertEqual(api['budget'](self.root)['used'], 0)
+            events.unlink()
+            self.assertEqual(api['recover'](self.root), 'idle')
+            self.assertFalse(leaf.exists())
+
+    def test_group_setup_failure_does_not_consume_slot(self):
+        def stage(*args, reserve, **kwargs):
+            reserve()
+        with patch('runpy.run_path', return_value={'run': stage}), self.assertRaises(PermissionError):
+            launch(self.root, self.key, 1, None, None, cgroup_root=self.work)
+        self.assertEqual(api['budget'](self.root)['used'], 0)
+
     def test_recovery_requires_exact_private_receipt(self):
         token = 'a' * 32
         with api['catalog'](self.root) as db:

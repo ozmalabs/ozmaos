@@ -20,6 +20,8 @@ from ozma_sdk import Package
 from ozma_sdk.ozmapack_appimage import stage_guest_image
 
 sample_pressure = runpy.run_path(str(Path(__file__).with_name('appimage_pressure.py')))['sample']
+groups = runpy.run_path(str(Path(__file__).with_name('appimage_cgroup.py')))
+read_stats = runpy.run_path(str(Path(__file__).with_name('appimage_cgroup_stats.py')))['read_stats']
 
 
 def pool_path():
@@ -239,6 +241,8 @@ def catalog(root, *, admission=False):
             seq INTEGER PRIMARY KEY AUTOINCREMENT, timestamp INTEGER, action TEXT,
             grant_id TEXT, owner TEXT, recipient TEXT, file_version INTEGER)''')
         db.execute('CREATE TABLE IF NOT EXISTS pending_share (request TEXT PRIMARY KEY, grant_id TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS guest_groups(token TEXT PRIMARY KEY, leaf TEXT, inode INTEGER)')
+        db.execute('CREATE TABLE IF NOT EXISTS guest_stats(id TEXT PRIMARY KEY, revision INTEGER, stats TEXT)')
         db.execute('CREATE TABLE IF NOT EXISTS pool_binding (singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT, catalog TEXT)')
         db.execute('''CREATE TABLE IF NOT EXISTS pressure_policy (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                       cpu INTEGER, memory INTEGER, io INTEGER, cgroup_margin INTEGER)''')
@@ -375,7 +379,7 @@ def queue_removal(db, root, key):
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or path.is_mount():
             raise RuntimeError('unsafe removal target')
         db.execute('INSERT INTO removed_stores VALUES (?,?,?,?)', (key, name, st.st_dev, st.st_ino))
-    for table in ('settings', 'documents', 'quotas', 'resource_profiles', 'document_keys', 'document_builds', 'document_epochs',
+    for table in ('settings', 'documents', 'quotas', 'resource_profiles', 'guest_stats', 'document_keys', 'document_builds', 'document_epochs',
                   'document_heads', 'retention', 'retired_stores', 'backups', 'backup_policy', 'backup_pins'):
         db.execute(f'DELETE FROM {table} WHERE id=?', (key,))
 
@@ -1174,7 +1178,38 @@ def set_budget(root, epoch, slots, headroom_mib=None):
         return budget_state(db)
 
 
+def telemetry(root, key, revision):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        active = db.execute('SELECT leaf,inode FROM running JOIN guest_groups USING(token) WHERE id=?', (key,)).fetchone()
+        previous = db.execute('SELECT revision,stats FROM guest_stats WHERE id=?', (key,)).fetchone()
+        result = dict(active=None, last=None)
+        if previous:
+            result['last'] = dict(revision=previous['revision'], **json.loads(previous['stats']))
+        if active:
+            leaf = Path(active['leaf'])
+            groups['verify'](leaf, active['inode'])
+            result['active'] = read_stats(leaf)
+        return result
+
+
+def collect_groups(root):
+    with catalog(root) as db:
+        rows = db.execute('SELECT * FROM guest_groups WHERE token NOT IN (SELECT token FROM running)').fetchall()
+        for row in rows:
+            leaf = Path(row['leaf'])
+            if leaf.name != 'ozma-' + row['token']:
+                raise RuntimeError('invalid guest cgroup path')
+            try:
+                groups['verify'](leaf, row['inode'])
+                leaf.rmdir()
+            except FileNotFoundError:
+                pass
+            db.execute('DELETE FROM guest_groups WHERE token=?', (row['token'],))
+
+
 def recover(root, expected_token=None):
+    collect_groups(root)
     if expected_token is not None:
         return recover_one(root, expected_token)
     with catalog(root) as db:
@@ -1214,6 +1249,14 @@ def recover_one(root, expected_token):
             if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077
                     or stream.read(len(expected)) != expected):
                 raise RuntimeError('invalid stop receipt')
+            group = db.execute('SELECT leaf,inode FROM guest_groups WHERE token=?', (token,)).fetchone()
+            if group:
+                leaf = Path(group['leaf'])
+                groups['verify'](leaf, group['inode'])
+                if 'populated 0' not in (leaf / 'cgroup.events').read_text().splitlines():
+                    return 'held'
+                db.execute('INSERT OR REPLACE INTO guest_stats VALUES (?,?,?)',
+                           (key, revision, json.dumps(read_stats(leaf))))
             finish_save(db, root, key, token)
             extra = stream.readline(8203)
             if extra:
@@ -1234,6 +1277,8 @@ def recover_one(root, expected_token):
         db.execute('DELETE FROM running WHERE slot=? AND token=?', (held['slot'], token))
     # Delete only after durable catalog commit; stale tokens cannot release later runs.
     path.unlink(missing_ok=True)
+    if group:
+        collect_groups(root)
     return 'released'
 
 
@@ -1423,7 +1468,7 @@ def shared_files(root, key, revision):
         return resolve_shares(db, root, key, revision)[1]
 
 
-def launch(root, key, revision, kernel, busybox, *, live_mount=False):
+def launch(root, key, revision, kernel, busybox, *, live_mount=False, cgroup_root=None):
     runner = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py')))['run']
     token = secrets.token_hex(16)
     recover(root)
@@ -1457,6 +1502,7 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
             raise ValueError('document metadata requires --live-mount')
 
     def reserve():
+        nonlocal admitted
         # Reconcile a lost completion reply before competing for the slot.
         # Recheck occupancy under the write transaction below: another caller
         # may have taken the slot after recovery committed.
@@ -1503,6 +1549,10 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
                 db.execute('INSERT INTO ledger.claims VALUES (?,?,?,?,?)',
                            (db.pool_id, token, key, profile['memory_mib'], profile['vcpus']))
             db.execute('INSERT INTO running VALUES (?,?,?,?)', (slot, key, revision, token))
+            if cgroup_root is not None:
+                guest_group.extend(groups['create'](cgroup_root, token, profile))
+                db.execute('INSERT INTO guest_groups VALUES (?,?,?)', (token, str(guest_group[0]), guest_group[1]))
+        admitted = True
         return [root.resolve(), str(revision), token], release
     # A crash or uncertain manager outcome leaves the slot held. Never expire a
     # potentially live guest merely because the launcher is gone.
@@ -1525,13 +1575,22 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
             versions[grant_id] = version
         return data, accept
 
-    runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
-           kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
-           checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
-           **({'memory_mib': profile['memory_mib'], 'vcpus': profile['vcpus']} if profile['epoch'] else {}),
-           **({'live_mount': True, 'metadata': metadata, 'backup_source': backup['source'],
-               'quota': quota[1], 'shared': sharing[1], 'writable': writers,
-               'shared_commit': commit_shared, 'shared_refresh': refresh} if live_mount else {}))
+    # Populated by reserve only after admission checks, before manager spawn.
+    guest_group = []
+    admitted = False
+
+    try:
+        runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
+               kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
+               checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
+               **({'guest_group': guest_group} if cgroup_root is not None else {}),
+               **({'memory_mib': profile['memory_mib'], 'vcpus': profile['vcpus']} if profile['epoch'] else {}),
+               **({'live_mount': True, 'metadata': metadata, 'backup_source': backup['source'],
+                   'quota': quota[1], 'shared': sharing[1], 'writable': writers,
+                   'shared_commit': commit_shared, 'shared_refresh': refresh} if live_mount else {}))
+    finally:
+        if guest_group and not admitted:
+            guest_group[0].rmdir()
 
 
 if __name__ == '__main__':
@@ -1539,6 +1598,9 @@ if __name__ == '__main__':
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('budget')
+    stats = commands.add_parser('telemetry')
+    stats.add_argument('key')
+    stats.add_argument('revision', type=int)
     commands.add_parser('pool')
     configure_pool = commands.add_parser('set-pool')
     for field in ('epoch', 'memory_mib', 'vcpus'):
@@ -1626,12 +1688,14 @@ if __name__ == '__main__':
             cmd.add_argument('digest')
         if action == 'run':
             cmd.add_argument('--live-mount', action='store_true')
+            cmd.add_argument('--cgroup-root', type=Path)
             cmd.add_argument('kernel')
             cmd.add_argument('busybox')
             cmd.add_argument('--approve-dev-guest', action='store_true', required=True)
     args = vars(parser.parse_args())
     action = args.pop('action')
     lifecycle = {'budget': budget, 'set-budget': set_budget,
+                 'telemetry': telemetry,
                  'resources': resources, 'set-resources': set_resources,
                  'grant': grant, 'shares': shares, 'revoke': revoke, 'share-log': share_log,
                  'retained': retained, 'collect-removed': collect_removed, 'uninstall': uninstall,
