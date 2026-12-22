@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the complete opt-in development guest suite in a dedicated delegated service."""
 import os
+import subprocess
 from pathlib import Path
 import sys
 
@@ -40,7 +41,14 @@ def main():
                       OZMA_DISPLAY_TRANSPORT='virtio', TMPDIR='/tmp')
     scripts = str(Path(__file__).resolve().parent)
     os.environ['PYTHONPATH'] = os.pathsep.join([scripts, os.environ.get('PYTHONPATH', '')])
-    os.execvp('xvfb-run', ['xvfb-run', '-a', sys.executable, '-m', 'unittest', '-v', *SUITES])
+    # Tcl interpreters must be finalized on their creating thread. A later
+    # broker thread can trigger cyclic GC of a destroyed Tk window, which
+    # aborts the interpreter even after the GUI assertions have passed.
+    gui = ('test_appimage_display', 'test_appimage_manager')
+    for graphical in (True, False):
+        suites = [name for name in SUITES if (name.split('.')[0] in gui) == graphical]
+        if suites:
+            subprocess.run(['xvfb-run', '-a', sys.executable, '-m', 'unittest', '-v', *suites],check=True)
 
 
 if __name__ == '__main__':
