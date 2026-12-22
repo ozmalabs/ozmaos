@@ -58,6 +58,46 @@ operator responsibilities. Catalog copies are standalone and retained on
 disk until explicitly collected. Rebuild the Rust example below before
 using this catalog, including for document recovery tests.
 
+### Uninstall, retain data and reinstall
+
+Keep an approved source pack outside the catalog before uninstalling. By
+default, uninstall removes the executable selection and retains the installation
+ID, settings, document history, encryption keys, quotas, backup policy and
+retained backups. A retained installation cannot run. Package collection may
+reclaim its current and rollback copies once no active installation needs them.
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" uninstall "$ID" "$INSTALL_REVISION"
+python3 scripts/appimage_catalog.py "$CATALOG" retained
+python3 scripts/appimage_catalog.py "$CATALOG" reinstall "$ID" "$RETAINED_REVISION" "$PACK" "$GENERATION" "$DIGEST"
+```
+
+Use the revision, generation and digest from `retained`. Reinstall verifies
+the supplied pack against the last approved pair, reattaches the original data
+and starts with no executable rollback slot. Both transitions advance the
+installation revision. Document revisions are independent. To switch to another
+generation, reinstall the last approved pack first and then use `update`.
+
+### Permanently remove installation data
+
+Choose **one** destructive command according to the installation state:
+
+```sh
+# Active installation:
+python3 scripts/appimage_catalog.py "$CATALOG" uninstall "$ID" "$INSTALL_REVISION" --delete-data
+# Previously retained installation:
+python3 scripts/appimage_catalog.py "$CATALOG" purge "$ID" "$RETAINED_REVISION"
+```
+
+These commands remove private catalog rows, including pins, backups and wrapped
+document keys. They commit the deletion and a cleanup queue before removing
+tracked store directories. After interruption run
+`python3 scripts/appimage_catalog.py "$CATALOG" collect-removed`. A changed
+directory identity or symlink stops cleanup for inspection. Cleanup never scans
+for arbitrary untracked directories. Use package collection separately.
+The shared catalog key, offline copies, temporary files and filesystem snapshots
+are outside this operation. This is logical deletion without secure erasure.
+
 ### Reclaim obsolete package copies
 
 ```sh

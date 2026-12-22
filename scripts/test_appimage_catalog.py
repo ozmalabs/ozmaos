@@ -157,6 +157,118 @@ class Catalog(unittest.TestCase):
         self.assertEqual((restored['id'], restored['revision'], restored['generation']),
                          (self.key, 3, self.first['generation']))
 
+    def test_uninstall_retains_install_and_reinstall_requires_exact_approval(self):
+        uninstall = api['uninstall']
+        reinstall = api['reinstall']
+        retained = api['retained']
+        with api['catalog'](self.root) as db:
+            api['write_settings'](db, self.key, b'private settings')
+
+        removed = uninstall(self.root, self.key, 1)
+        self.assertEqual(removed['revision'], 2)
+        with api['catalog'](self.root) as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM installs WHERE id=?', (self.key,)).fetchone())
+            self.assertEqual(api['private_settings'](db, self.key), (1, b'private settings'))
+        rows = retained(self.root)
+        self.assertTrue(any(row.get('id', row.get('key')) == self.key for row in rows))
+
+        with self.assertRaisesRegex(ValueError, 'stale revision'):
+            reinstall(self.root, self.key, 1, self.first['source'],
+                      self.first['generation'], self.first['digest'])
+        with self.assertRaisesRegex(ValueError, 'approval|generation|digest'):
+            reinstall(self.root, self.key, 2, self.first['source'],
+                      self.first['generation'], '0' * 64)
+        installed = reinstall(self.root, self.key, 2, self.first['source'],
+                              self.first['generation'], self.first['digest'])
+        self.assertEqual(installed['revision'], 3)
+        with api['catalog'](self.root) as db:
+            self.assertEqual(api['private_settings'](db, self.key), (1, b'private settings'))
+            self.assertIsNotNone(db.execute('SELECT 1 FROM installs WHERE id=?', (self.key,)).fetchone())
+        self.assertFalse(any(row.get('id', row.get('key')) == self.key for row in retained(self.root)))
+
+    def test_uninstall_busy_and_delete_data_isolated_purge(self):
+        uninstall = api['uninstall']
+        purge = api['purge']
+        other = select(self.root, **self.first)['id']
+        token = 'f' * 32
+        with api['catalog'](self.root) as db:
+            api['write_settings'](db, self.key, b'keep me')
+            api['write_settings'](db, other, b'other')
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, token))
+        with self.assertRaisesRegex(RuntimeError, 'in use|busy'):
+            uninstall(self.root, self.key, 1)
+        with api['catalog'](self.root) as db:
+            db.execute('DELETE FROM running')
+
+        removed = uninstall(self.root, self.key, 1, delete_data=True)
+        self.assertEqual(removed['revision'], 2)
+        with self.assertRaisesRegex(ValueError, 'stale revision'):
+            purge(self.root, self.key, 1)
+        with self.assertRaisesRegex(ValueError, 'missing retained'):
+            purge(self.root, self.key, 2)
+        with api['catalog'](self.root) as db:
+            self.assertEqual(api['private_settings'](db, other), (1, b'other'))
+            self.assertEqual(api['private_settings'](db, self.key), (0, b''))
+
+    def test_uninstall_and_shared_package_collection(self):
+        other = select(self.root, **self.first)['id']
+        third = self.fixture('three')
+        select(self.root, key=self.key, revision=1, **self.second)
+        select(self.root, key=other, revision=1, **self.second)
+        select(self.root, key=self.key, revision=2, **third)
+        select(self.root, key=other, revision=2, **third)
+
+        api['uninstall'](self.root, self.key, 3)
+        self.assertEqual(api['collect_packages'](self.root)['generations'], [self.first['generation']])
+        api['uninstall'](self.root, other, 3)
+        self.assertEqual(set(api['collect_packages'](self.root)['generations']),
+                         {self.first['generation'], self.second['generation'], third['generation']})
+        api['purge'](self.root, self.key, 4)
+        api['purge'](self.root, other, 4)
+        collected = api['collect_packages'](self.root)
+        self.assertIn(third['generation'], collected['generations'])
+
+    def test_collect_removed_retries_orphan_cleanup(self):
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, 'a' * 32, b'note:00\n')
+        store = self.root / ('documents-' + self.key)
+        api['uninstall'](self.root, self.key, 1)
+        collect = api['collect_removed']
+        with patch('shutil.rmtree', side_effect=OSError('deferred')):
+            with self.assertRaisesRegex(OSError, 'deferred'):
+                api['purge'](self.root, self.key, 2)
+        self.assertTrue(store.exists())
+        self.assertEqual(api['retained'](self.root), [])
+        original = self.work / 'moved'
+        store.rename(original)
+        store.mkdir()
+        with self.assertRaisesRegex(RuntimeError, 'unsafe removed store'):
+            collect(self.root)
+        store.rmdir()
+        original.rename(store)
+        collect(self.root)
+        self.assertFalse(store.exists())
+        self.assertEqual(collect(self.root), {'removed': []})
+
+    def test_purge_rotated_encrypted_store(self):
+        self.key_dir()
+        api['encrypt_catalog'](self.root)
+        args = self.root, self.key, 1
+        api['encrypt_documents'](*args)
+        api['storage_usage'](*args, 0, 128)
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, 'a' * 32, b'note:00\n')
+            api['write_settings'](db, self.key, b'private')
+        api['encrypt_documents'](*args, rotate_epoch=0)
+        path = api['epoch_root'](self.root, self.key, 1)
+        api['uninstall'](*args)
+        self.assertTrue(path.exists())
+        api['purge'](self.root, self.key, 2)
+        self.assertFalse(path.exists())
+        with api['catalog'](self.root) as db:
+            for table in ('document_keys', 'document_heads', 'documents', 'settings', 'quotas', 'document_epochs'):
+                self.assertIsNone(db.execute(f'SELECT 1 FROM {table} WHERE id=?', (self.key,)).fetchone())
+
     def test_package_collection_protects_shared_and_rollback_copies(self):
         collect = api['collect_packages']
         other = select(self.root, **self.first)['id']

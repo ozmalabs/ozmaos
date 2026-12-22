@@ -318,20 +318,32 @@ fi
                         self.assertEqual(catalog_api['read_documents'](catalog, installed['id'], 1),
                                          {'note.txt': b'hello'})
                 if status == 0:
-                    # Boot again through a fresh runner and require restored data.
-                    catalog_api['launch'](catalog, installed['id'], 1, *inputs)
-                    with catalog_api['catalog'](catalog) as db:
-                        self.assertEqual(catalog_api['private_settings'](db, installed['id']), (2, b'restored'))
-                        self.assertEqual(catalog_api['document_revision'](db, installed['id']), 2)
-                        self.assertEqual(catalog_api['read_documents'](catalog, installed['id'], 2), {})
+                    # Uninstall without dropping data, collect old packages, then reinstall.
+                    key = installed['id']
                     command = ['python3', Path(__file__).with_name('appimage_catalog.py'), catalog]
-                    listing = json.loads(execute(command + ['history', installed['id'], '1'],
+                    uninstall = execute(command + ['uninstall', key, '1'],
+                                        capture_output=True, check=True)
+                    self.assertEqual(json.loads(uninstall.stdout)['revision'], 2)
+                    retained = execute(command + ['retained'], capture_output=True, check=True)
+                    self.assertEqual([row['id'] for row in json.loads(retained.stdout)], [key])
+                    execute(command + ['collect-packages', '--apply'], capture_output=True, check=True)
+                    self.assertFalse((catalog / (generation + '.pack')).exists())
+                    reinstall = execute(command + ['reinstall', key, '2', str(pack), str(generation), digest],
+                                        capture_output=True, check=True)
+                    self.assertEqual(json.loads(reinstall.stdout)['revision'], 3)
+                    # Boot again through the reinstalled runner and require retained data.
+                    catalog_api['launch'](catalog, key, 3, *inputs)
+                    with catalog_api['catalog'](catalog) as db:
+                        self.assertEqual(catalog_api['private_settings'](db, key), (2, b'restored'))
+                        self.assertEqual(catalog_api['document_revision'](db, key), 2)
+                        self.assertEqual(catalog_api['read_documents'](catalog, key, 2), {})
+                    listing = json.loads(execute(command + ['history', key, '3'],
                                                  capture_output=True, check=True).stdout)
                     self.assertEqual([e['revision'] for e in listing['entries']], [1, 2])
-                    restored = execute(command + ['restore', installed['id'], '1', str(listing['version']), '1'],
+                    restored = execute(command + ['restore', key, '3', str(listing['version']), '1'],
                                        capture_output=True, check=True)
                     self.assertEqual(json.loads(restored.stdout), {'current': 1, 'latest': 2, 'version': 3})
-                    catalog_api['launch'](catalog, installed['id'], 1, *inputs)
-                    self.assertEqual(catalog_api['read_documents'](catalog, installed['id'], 3),
+                    catalog_api['launch'](catalog, key, 3, *inputs)
+                    self.assertEqual(catalog_api['read_documents'](catalog, key, 3),
                                      {'note.txt': b'edited'})
-                    self.assertEqual(catalog_api['read_documents'](catalog, installed['id'], 2), {})
+                    self.assertEqual(catalog_api['read_documents'](catalog, key, 2), {})

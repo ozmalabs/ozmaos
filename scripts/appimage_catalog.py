@@ -142,6 +142,12 @@ def catalog(root):
         db.execute('''CREATE TABLE IF NOT EXISTS installs (
             id TEXT PRIMARY KEY, revision INTEGER NOT NULL, generation TEXT NOT NULL,
             digest TEXT NOT NULL, previous_generation TEXT, previous_digest TEXT)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS retained_installs (
+            id TEXT PRIMARY KEY, revision INTEGER NOT NULL, generation TEXT NOT NULL,
+            digest TEXT NOT NULL)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS removed_stores (
+            id TEXT NOT NULL, name TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,
+            PRIMARY KEY(id,name))''')
         db.execute('''CREATE TABLE IF NOT EXISTS running (
             slot INTEGER PRIMARY KEY CHECK(slot=1), id TEXT NOT NULL, revision INTEGER NOT NULL,
             token TEXT NOT NULL)''')
@@ -207,10 +213,128 @@ def verify(path, generation, digest, tmp):
                           architecture='x86_64', max_bytes=64 * 1024 * 1024)
 
 
-def select(root, *, source=None, generation=None, digest=None, key=None, revision=None):
+def retained(root):
+    with catalog(root) as db:
+        return [dict(row) for row in db.execute('SELECT * FROM retained_installs ORDER BY id')]
+
+
+def retained_install(db, key, revision):
+    row = db.execute('SELECT * FROM retained_installs WHERE id=? AND revision=?', (key, revision)).fetchone()
+    if not row:
+        raise ValueError('missing retained installation or stale revision')
+    return row
+
+
+def require_idle(db, key):
+    if not re.fullmatch('[0-9a-f]{32}', key):
+        raise ValueError('invalid installation identity')
+    if db.execute('SELECT 1 FROM running WHERE id=?', (key,)).fetchone():
+        raise RuntimeError('installation in use')
+    if any(db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
+           for table in ('pending_save', 'pending_settings')):
+        raise RuntimeError('guest recovery pending')
+
+
+def queue_removal(db, root, key):
+    # Capture only paths owned by this installation before dropping the keys
+    # and policy rows that identify them. Never sweep by filename prefix.
+    bases = {policy(db, key)[0]} if document_state(db, key)['latest'] else set()
+    bases.update(r[0] for r in db.execute('SELECT base FROM retired_stores WHERE id=?', (key,)))
+    protected = db.execute('SELECT retired_base FROM document_keys WHERE id=?', (key,)).fetchone()
+    epochs = set()
+    if protected:
+        epochs.add(document_epoch(db, key))
+        bases = {protected[0]} if protected[0] is not None else set()
+    if db.execute('SELECT 1 FROM document_builds WHERE id=?', (key,)).fetchone():
+        epochs.add(0)
+    row = db.execute('SELECT retired,building FROM document_epochs WHERE id=?', (key,)).fetchone()
+    if row:
+        epochs.update(n for n in row if n is not None)
+    names = {epoch_root(Path('.'), key, e).name for e in epochs}
+    names.update(store_root(Path('.'), key, b).name if b else 'documents-' + key for b in bases)
+    for name in names:
+        path = root / name
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or path.is_mount():
+            raise RuntimeError('unsafe removal target')
+        db.execute('INSERT INTO removed_stores VALUES (?,?,?,?)', (key, name, st.st_dev, st.st_ino))
+    for table in ('settings', 'documents', 'quotas', 'document_keys', 'document_builds', 'document_epochs',
+                  'document_heads', 'retention', 'retired_stores', 'backups', 'backup_policy', 'backup_pins'):
+        db.execute(f'DELETE FROM {table} WHERE id=?', (key,))
+
+
+def collect_removed(root, key=None):
+    removed = []
+    with catalog(root) as db:
+        rows = db.execute('SELECT * FROM removed_stores WHERE ? IS NULL OR id=?', (key, key)).fetchall()
+        for owner, name, device, inode in rows:
+            require_idle(db, owner)
+            if (db.execute('SELECT id FROM installs WHERE id=? UNION SELECT id FROM retained_installs WHERE id=?',
+                           (owner, owner)).fetchone() or not re.fullmatch(
+                    rf'(?:documents-{owner}|history-{owner}-[0-9]+|sealed-{owner}(?:-[0-9]+)?)', name)):
+                raise RuntimeError('unsafe removal record')
+            path = root / name
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or path.is_mount()
+                        or (st.st_dev, st.st_ino) != (device, inode)):
+                    raise RuntimeError('unsafe removed store')
+                shutil.rmtree(path)
+                removed.append(name)
+            sync_directory(root)
+            db.execute('DELETE FROM removed_stores WHERE id=? AND name=?', (owner, name))
+    return dict(removed=removed)
+
+
+def uninstall(root, key, revision, *, delete_data=False):
+    with catalog(root) as db:
+        row = selected(db, key, revision)
+        require_idle(db, key)
+        if delete_data:
+            queue_removal(db, root, key)
+        else:
+            db.execute('INSERT INTO retained_installs VALUES (?,?,?,?)',
+                       (key, revision + 1, row['generation'], row['digest']))
+        db.execute('DELETE FROM installs WHERE id=?', (key,))
+    if delete_data:
+        collect_removed(root, key)
+    return dict(id=key, revision=revision + 1, retained=not delete_data)
+
+
+def purge(root, key, revision):
+    with catalog(root) as db:
+        retained_install(db, key, revision)
+        require_idle(db, key)
+        queue_removal(db, root, key)
+        db.execute('DELETE FROM retained_installs WHERE id=?', (key,))
+    return collect_removed(root, key)
+
+
+def reinstall(root, key, revision, source, generation, digest):
+    return select(root, key=key, revision=revision, source=source, generation=generation,
+                  digest=digest, reattach=True)
+
+
+def select(root, *, source=None, generation=None, digest=None, key=None, revision=None, reattach=False):
     """Install, update or explicitly reapprove the retained previous generation."""
     with catalog(root) as db, tempfile.TemporaryDirectory(dir=root) as tmp:
-        prior = selected(db, key, revision) if key else None
+        if reattach:
+            saved = retained_install(db, key, revision)
+            require_idle(db, key)
+            if source is None or (generation, digest) != (saved['generation'], saved['digest']):
+                raise ValueError('reinstall approval mismatch')
+            if (root / (generation + '.pack')).exists():
+                with tempfile.TemporaryDirectory(dir=tmp) as check:
+                    verify(source, generation, digest, Path(check))
+            prior = None
+        else:
+            prior = selected(db, key, revision) if key else None
         if db.execute('SELECT 1 FROM running WHERE id=?', (key,)).fetchone():
             raise RuntimeError('installation in use')
         if not re.fullmatch('[0-9a-f]{64}', generation or ''):
@@ -242,7 +366,10 @@ def select(root, *, source=None, generation=None, digest=None, key=None, revisio
             os.fsync(fd)
         finally:
             os.close(fd)
-        if prior:
+        if reattach:
+            db.execute('INSERT INTO installs VALUES (?,?,?,?,NULL,NULL)', (key, revision + 1, generation, digest))
+            db.execute('DELETE FROM retained_installs WHERE id=?', (key,))
+        elif prior:
             if generation == prior['generation']:
                 raise ValueError('already selected')
             db.execute('''UPDATE installs SET revision=revision+1, previous_generation=generation,
@@ -934,6 +1061,18 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
+    commands.add_parser('retained')
+    commands.add_parser('collect-removed')
+    for action in ('uninstall', 'purge', 'reinstall'):
+        cmd = commands.add_parser(action)
+        cmd.add_argument('key')
+        cmd.add_argument('revision', type=int)
+        if action == 'uninstall':
+            cmd.add_argument('--delete-data', action='store_true')
+        elif action == 'reinstall':
+            cmd.add_argument('source', type=Path)
+            cmd.add_argument('generation')
+            cmd.add_argument('digest')
     for action in ('usage', 'set-quota'):
         cmd = commands.add_parser(action)
         cmd.add_argument('key')
@@ -980,7 +1119,11 @@ if __name__ == '__main__':
             cmd.add_argument('--approve-dev-guest', action='store_true', required=True)
     args = vars(parser.parse_args())
     action = args.pop('action')
-    if action in ('usage', 'set-quota'):
+    lifecycle = {'retained': retained, 'collect-removed': collect_removed, 'uninstall': uninstall,
+                 'purge': purge, 'reinstall': reinstall}
+    if action in lifecycle:
+        print(json.dumps(lifecycle[action](**args)))
+    elif action in ('usage', 'set-quota'):
         print(json.dumps(storage_usage(**args)))
     elif action == 'key-status':
         with catalog(args['root']) as db:
