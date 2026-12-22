@@ -105,8 +105,20 @@ quota until FUSE releases the last open handle. Subsequent writes to that
 inode stay in guest memory and disappear on final release or guest shutdown.
 Earlier committed versions remain subject to the history retention policy.
 
-This development mount has one guest and no external refresh or persistent
-metadata. Large or frequent writes can exhaust the watchdog or retained
+The live mount stores owner permissions and modification times in the same
+revision as the document tree. Creation and content changes record guest time;
+`chmod` and explicit modification times also persist. Directory times reflect
+creation or explicit changes; child operations do not update the parent time.
+Times use nonnegative Unix nanoseconds up to the signed 64-bit limit.
+Only owner bits survive, ownership stays at UID/GID 65534, and the mount
+remains `noexec`. Access and status-change times are not persisted. Legacy
+entries default to mode 0600 (0700 for directories) and the Unix epoch.
+Rebuild both binaries and update the launcher together. Snapshots with
+metadata require `--live-mount`, including flat collections. Older bridges
+cannot decode these revisions.
+
+This development mount has one guest and no external refresh.
+Large or frequent writes can exhaust the watchdog or retained
 history. The host also stores compact changes when they save space, as described below.
 The default snapshot mode described below remains available without
 FUSE.

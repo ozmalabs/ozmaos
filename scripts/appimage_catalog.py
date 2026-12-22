@@ -241,19 +241,21 @@ def document_store(root, key, revision, token='read', data=b''):
     return subprocess.check_output([manager, 'documents', root, key, str(revision), token], input=data)
 
 
-def read_documents(root, key, revision, db=None):
+def read_documents(root, key, revision, db=None, metadata=None):
     if not revision:
         return {}
     if db is None:
         with sqlite3.connect(root / 'catalog.sqlite') as reader:
             reader.execute('BEGIN')
-            return read_documents(root, key, revision, reader)
+            return read_documents(root, key, revision, reader, metadata)
     base, _ = policy(db, key)
     if revision <= base:
         raise ValueError('document revision pruned')
     files = {}
     for line in document_store(store_root(root, key, base), key, revision - base).decode('ascii').splitlines():
-        name, data = line.split(':')
+        name, data, *attrs = line.split(':')
+        if attrs and metadata is not None:
+            metadata[name] = ':'.join(attrs)
         files[name] = bytes.fromhex(data)
     return files
 
@@ -369,7 +371,10 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
         row = selected(db, key, revision)
         snapshot = private_settings(db, key)
         document_selection = document_state(db, key)
-        files = read_documents(root, key, document_selection['current'], db)
+        metadata = {}
+        files = read_documents(root, key, document_selection['current'], db, metadata)
+        if metadata and not live_mount:
+            raise ValueError('document metadata requires --live-mount')
 
     def reserve():
         # Reconcile a lost completion reply before competing for the slot.
@@ -393,7 +398,7 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
     runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
            kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
            checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
-           **({'live_mount': True} if live_mount else {}))
+           **({'live_mount': True, 'metadata': metadata} if live_mount else {}))
 
 
 if __name__ == '__main__':

@@ -39,7 +39,7 @@ fn record_stop(
     File::open(root)?.sync_all()
 }
 
-const MAX_SNAPSHOT: usize = 132 * 1024;
+const MAX_SNAPSHOT: usize = 133 * 1024;
 
 fn valid_snapshot(snapshot: &[u8]) -> bool {
     if snapshot.len() > MAX_SNAPSHOT || (!snapshot.is_empty() && !snapshot.ends_with(b"\n")) {
@@ -53,6 +53,22 @@ fn valid_snapshot(snapshot: &[u8]) -> bool {
     for line in text.split_terminator('\n') {
         let Some((name, data)) = line.split_once(':') else {
             return false;
+        };
+        let data = if let Some((payload, attrs)) = data.split_once(':') {
+            let Some((mode, time)) = attrs.split_once(':') else {
+                return false;
+            };
+            if mode.len() != 3
+                || !matches!(mode.as_bytes(), [b'0'..=b'7', b'0', b'0'])
+                || time.len() > 19
+                || !time.bytes().all(|b| b.is_ascii_digit())
+                || time.parse::<i64>().is_err()
+            {
+                return false;
+            }
+            payload
+        } else {
+            data
         };
         total += data.len();
         let path = name.strip_suffix('/').unwrap_or(name);
@@ -335,8 +351,12 @@ mod tests {
     fn document_snapshot_limits() {
         assert!(valid_snapshot(b""));
         assert!(valid_snapshot(b"a.txt:00ff\nb:\n"));
+        assert!(!valid_snapshot(b"a/:000:1\n"));
+        assert!(valid_snapshot(b"a/::500:1\na/b:00:400:1234567890\n"));
         assert!(valid_snapshot(b"a/:\na/b/:\na/b/c:00ff\na/empty/:\n"));
         for bad in [
+            "a:00:755:1\n",
+            "a:00:600:9223372036854775808\n",
             "a/:00\n",
             "a:ff\na/:\n",
             "a/:\na/../x:ff\n",

@@ -107,18 +107,54 @@ def apply_delta(line, sequence, documents, settings):
     return files, settings
 
 
-def serve_saves(conn, checkpoint, live_mount=False, documents=None, settings=b''):
+def apply_metadata(line, sequence, documents, settings, metadata):
+    attrs = metadata.copy()
+    value = None
+    if line.startswith(b'!'):
+        header, _, line = line[1:].partition(b' ')
+        if not re.fullmatch(rb'[0-7]00:[0-9]{1,19}', header) or int(header[4:]) > 2**63 - 1:
+            raise ValueError('invalid document metadata')
+        value = header.decode('ascii')
+    if not line.endswith(b'\n'):
+        raise ValueError('incomplete mutation')
+    parts = line[:-1].decode('ascii').split(':', 3)
+    if len(parts) < 3:
+        raise ValueError('invalid mutation')
+    seq, op, name = parts[:3]
+    if op == 'attr':
+        if seq != str(sequence) or len(parts) != 3 or name not in documents or not value:
+            raise ValueError('invalid attribute target')
+        files = documents
+    else:
+        files, settings = apply_delta(line, sequence, documents, settings)
+    if value:
+        if op not in ('create', 'patch', 'attr') or name not in files:
+            raise ValueError('unexpected attributes')
+        attrs[name] = value
+    elif op == 'rename':
+        target = parts[3]
+        attrs.pop(target, None)
+        for key in list(attrs):
+            if key == name or (name.endswith('/') and key.startswith(name)):
+                attrs[target + key[len(name):]] = attrs.pop(key)
+    elif op == 'delete':
+        attrs.pop(name, None)
+    return files, settings, attrs
+
+
+def serve_saves(conn, checkpoint, live_mount=False, documents=None, settings=b'', metadata=None):
     with conn.makefile('rb') as stream:
         sequence = 1
         while True:
             if live_mount:
-                line = stream.readline(2 * 65536 + 192)
+                line = stream.readline(2 * 65536 + 224)
                 if not line:
                     return
-                files, value = apply_delta(line, sequence, documents or {}, settings)
-                snapshot = ''.join(f'{k}:{files[k].hex()}\n' for k in sorted(files)).encode('ascii')
+                files, value, attrs = apply_metadata(line, sequence, documents or {}, settings, metadata or {})
+                snapshot = ''.join(f'{k}:{files[k].hex()}' + (':' + attrs[k] if k in attrs else '')
+                                   + '\n' for k in sorted(files)).encode('ascii')
                 checkpoint(snapshot, value)
-                documents, settings = files, value
+                documents, settings, metadata = files, value, attrs
                 sequence += 1
                 conn.sendall(b'committed\n')
                 continue
@@ -148,7 +184,7 @@ def serve_saves(conn, checkpoint, live_mount=False, documents=None, settings=b''
 
 
 @contextmanager
-def save_channel(tmp, checkpoint, live_mount=False, documents=None, settings=None):
+def save_channel(tmp, checkpoint, live_mount=False, documents=None, settings=None, metadata=None):
     if checkpoint is None:
         yield
         return
@@ -167,7 +203,7 @@ def save_channel(tmp, checkpoint, live_mount=False, documents=None, settings=Non
                 with conn:
                     conn.settimeout(65)
                     try:
-                        serve_saves(conn, checkpoint, live_mount, documents, settings)
+                        serve_saves(conn, checkpoint, live_mount, documents, settings, metadata)
                     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
                         if live_mount:
                             try:
@@ -259,7 +295,7 @@ $bb poweroff -f
 '''
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None):
     if os.geteuid() == 0:
         raise PermissionError('run QEMU as an unprivileged user')
     with tempfile.TemporaryDirectory() as tmp:
@@ -282,6 +318,8 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             helper = Path(__file__).resolve().parents[1] / 'sdk/appimage-fuse/target/x86_64-unknown-linux-musl/release/appimage-fuse'
             shutil.copyfile(helper, root / 'bin/appimage-fuse')
             (root / 'bin/appimage-fuse').chmod(0o755)
+            (root / 'metadata').write_text(''.join(f'{k}:{v}\n' for k, v in (metadata or {}).items()))
+            (root / 'metadata').chmod(0o600)
         elif checkpoint is not None:
             if len(documents or {}) > 8 or sum(map(len, (documents or {}).values())) > 16384:
                 raise ValueError('document set requires --live-mount')
@@ -323,7 +361,7 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         command = [manager, local_qemu, local_kernel, archive, tmp]
         if installation is not None:
             command.append(installation)
-        with save_channel(tmp, checkpoint, live_mount, documents, settings):
+        with save_channel(tmp, checkpoint, live_mount, documents, settings, metadata):
             if reserve is not None:
                 receipt_args, on_stopped = reserve()
                 command.extend(receipt_args)

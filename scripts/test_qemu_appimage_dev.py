@@ -68,6 +68,10 @@ cd "$HOME/Documents"
 if test -s ../ozma-state; then
     test "$($bb cat ../ozma-state)" = saved
     test -d archive/empty
+    test "$($bb stat -c %a archive/empty)" = 500
+    test "$($bb stat -c %a archive/deep/note)" = 400
+    test "$($bb stat -c %Y archive/deep/note)" = 1700000000
+    $bb chmod 600 archive/deep/note
     test "$($bb cat archive/deep/note)" = data
     $bb mv archive/deep/note note
     $bb rmdir archive/deep archive/empty archive
@@ -93,6 +97,9 @@ fi
 for n in 1 2 3 4 5 6 7 8 9; do printf data > "file$n"; done
 $bb mkdir -p drafts/deep drafts/empty
 $bb mv file9 drafts/deep/note
+$bb chmod 500 drafts/empty
+$bb chmod 400 drafts/deep/note
+$bb touch -d @1700000000 drafts/deep/note
 if $bb rmdir drafts/deep; then exit 45; fi
 $bb mv drafts archive
 printf saved > ../ozma-state
@@ -119,7 +126,7 @@ exit 23
             self.assertFalse((root / ('documents-' + key)).exists())
             catalog_api['launch'](*args, live_mount=True)
             latest = catalog_api['history'](root, key, 1)['latest']
-            self.assertEqual(latest, head + 9)
+            self.assertEqual(latest, head + 10)
             final = catalog_api['read_documents'](root, key, latest)
             self.assertEqual(set(final), {f'file{i}' for i in range(2, 9)})
             self.assertEqual(final['file2'], b'fresh')

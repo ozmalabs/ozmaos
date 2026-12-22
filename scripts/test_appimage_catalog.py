@@ -17,6 +17,21 @@ serve_saves = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py'
 
 
 class SaveProtocol(unittest.TestCase):
+    def test_document_metadata_moves_and_rejects_invalid_values(self):
+        apply = serve_saves.__globals__['apply_metadata']
+        tree = {'a/': b'', 'a/b': b'x'}
+        attributes = {'a/': '700:1', 'a/b': '400:1234567890'}
+        moved, _, attrs = apply(b'1:rename:a/:c/\n', 1, tree, b'', attributes)
+        self.assertEqual(attrs, {'c/': '700:1', 'c/b': '400:1234567890'})
+        files, _, updated = apply(b'!600:2 2:attr:c/b\n', 2, moved, b'', attrs)
+        self.assertEqual(files, moved)
+        self.assertEqual(updated['c/b'], '600:2')
+        for line in [b'!777:0 1:attr:a/b\n', b'!600:-1 1:attr:a/b\n',
+                     b'!700:9223372036854775808 1:attr:a/b\n', b'!600:1 1:attr:missing\n',
+                     b'!600:1 1:delete:a/b\n', b'1:attr:a/b\n']:
+            with self.assertRaises(ValueError):
+                apply(line, 1, tree, b'', attributes)
+
     def test_tree_mutations_preserve_structure(self):
         apply = serve_saves.__globals__['apply_delta']
         tree = {'a/': b'', 'a/b/': b'', 'a/b/file': b'x', 'c/': b'', 'c/f': b'z'}

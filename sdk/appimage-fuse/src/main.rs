@@ -22,6 +22,7 @@ struct Home {
     sequence: u64,
     failed: bool,
     handles: Handles,
+    metadata: BTreeMap<u64, (u16, SystemTime)>,
 }
 
 // FUSE issues one release per successful open/create, including when the
@@ -174,13 +175,35 @@ impl Home {
         ))
     }
     fn commit(&mut self, files: Files) -> Result<(), i32> {
+        self.publish(files, None)
+    }
+    fn publish(&mut self, files: Files, attrs: Option<(u64, u16, SystemTime)>) -> Result<(), i32> {
         if self.failed {
             return Err(libc::EIO);
         }
-        if self.files == files {
+        if self.files == files && attrs.is_none() {
             return Ok(());
         }
-        let frame = delta(&self.files, &files, self.sequence)?;
+        let mut frame = if self.files == files {
+            let id = attrs.ok_or(libc::EINVAL)?.0;
+            format!(
+                "{}:attr:{}\n",
+                self.sequence,
+                files.get(&id).ok_or(libc::ENOENT)?.0
+            )
+        } else {
+            delta(&self.files, &files, self.sequence)?
+        };
+        if let Some((_, mode, time)) = attrs {
+            let ns = time
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(|_| libc::EINVAL)?
+                .as_nanos();
+            if ns > i64::MAX as u128 {
+                return Err(libc::EOVERFLOW);
+            }
+            frame = format!("!{mode:03o}:{ns} {frame}");
+        }
         self.handles.check_budget(&files, None)?;
         let mut ack = [0; 10];
         if self
@@ -195,6 +218,11 @@ impl Home {
         }
         // Keep the old inode only once unlink/rename is durably acknowledged.
         self.handles.detach_removed(&mut self.files, &files);
+        self.metadata
+            .retain(|id, _| files.contains_key(id) || self.handles.detached.contains_key(id));
+        if let Some((id, mode, time)) = attrs {
+            self.metadata.insert(id, (mode, time));
+        }
         self.files = files;
         self.sequence += 1;
         Ok(())
@@ -243,7 +271,16 @@ impl Home {
         }
         let mut files = self.files.clone();
         update(&mut files.get_mut(&ino).ok_or(libc::ENOENT)?.1);
-        self.commit(files)
+        let attrs = if ino > SETTINGS && self.files != files {
+            Some((
+                ino,
+                self.attr(ino).ok_or(libc::ENOENT)?.perm,
+                SystemTime::now(),
+            ))
+        } else {
+            None
+        };
+        self.publish(files, attrs)
     }
 
     fn attr(&self, ino: u64) -> Option<FileAttr> {
@@ -254,12 +291,17 @@ impl Home {
             self.contents(ino)?.len() as u64
         };
         let t = SystemTime::UNIX_EPOCH;
+        let (perm, mtime) = self
+            .metadata
+            .get(&ino)
+            .copied()
+            .unwrap_or((if dir { 0o700 } else { 0o600 }, t));
         Some(FileAttr {
             ino,
             size,
             blocks: size.div_ceil(512),
             atime: t,
-            mtime: t,
+            mtime,
             ctime: t,
             crtime: t,
             kind: if dir {
@@ -267,7 +309,7 @@ impl Home {
             } else {
                 FileType::RegularFile
             },
-            perm: if dir { 0o700 } else { 0o600 },
+            perm,
             nlink: if dir {
                 2
             } else {
@@ -348,7 +390,12 @@ impl Filesystem for Home {
         r: ReplyEmpty,
     ) {
         match self.handles.release(ino) {
-            Ok(()) => r.ok(),
+            Ok(()) => {
+                if !self.files.contains_key(&ino) && !self.handles.detached.contains_key(&ino) {
+                    self.metadata.remove(&ino);
+                }
+                r.ok()
+            }
             Err(e) => r.error(e),
         }
     }
@@ -399,7 +446,7 @@ impl Filesystem for Home {
         gid: Option<u32>,
         size: Option<u64>,
         _: Option<TimeOrNow>,
-        _: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
         _: Option<SystemTime>,
         _: Option<u64>,
         _: Option<SystemTime>,
@@ -408,7 +455,42 @@ impl Filesystem for Home {
         _: Option<u32>,
         r: ReplyAttr,
     ) {
-        if self.prefix(ino).is_some() || mode.is_some() || uid.is_some() || gid.is_some() {
+        if uid.is_some() || gid.is_some() || (size.is_some() && self.prefix(ino).is_some()) {
+            return r.error(libc::EPERM);
+        }
+        if ino > SETTINGS && (mode.is_some() || mtime.is_some()) {
+            let Some(old) = self.attr(ino) else {
+                return r.error(libc::ENOENT);
+            };
+            let perm = mode.map_or(old.perm, |m| (m & 0o700) as u16);
+            let time = match mtime {
+                Some(TimeOrNow::SpecificTime(t)) => t,
+                Some(TimeOrNow::Now) => SystemTime::now(),
+                None if size.is_some() => SystemTime::now(),
+                None => old.mtime,
+            };
+            if self.handles.detached.contains_key(&ino) {
+                if let Some(len) = size {
+                    if let Err(e) = self.update_bytes(ino, len as usize, 0, &[]) {
+                        return r.error(e);
+                    }
+                }
+                self.metadata.insert(ino, (perm, time));
+            } else {
+                let mut files = self.files.clone();
+                if let Some(len) = size {
+                    if len > LIMIT as u64 {
+                        return r.error(libc::ENOSPC);
+                    }
+                    files.get_mut(&ino).unwrap().1.resize(len as usize, 0);
+                }
+                if let Err(e) = self.publish(files, Some((ino, perm, time))) {
+                    return r.error(e);
+                }
+            }
+            return r.attr(&TTL, &self.attr(ino).unwrap());
+        }
+        if mode.is_some() {
             return r.error(libc::EPERM);
         }
         if let Some(len) = size {
@@ -426,7 +508,7 @@ impl Filesystem for Home {
         _: &Request<'_>,
         parent: u64,
         n: &OsStr,
-        _: u32,
+        mode: u32,
         _: u32,
         _: i32,
         r: ReplyCreate,
@@ -437,7 +519,7 @@ impl Filesystem for Home {
         let mut files = self.files.clone();
         let ino = self.next;
         files.insert(ino, (n, vec![]));
-        match self.commit(files) {
+        match self.publish(files, Some((ino, (mode & 0o700) as u16, SystemTime::now()))) {
             Ok(()) => {
                 self.next += 1;
                 self.handles.open(ino);
@@ -446,14 +528,14 @@ impl Filesystem for Home {
             Err(e) => r.error(e),
         }
     }
-    fn mkdir(&mut self, _: &Request<'_>, parent: u64, n: &OsStr, _: u32, _: u32, r: ReplyEntry) {
+    fn mkdir(&mut self, _: &Request<'_>, parent: u64, n: &OsStr, mode: u32, _: u32, r: ReplyEntry) {
         let Ok(path) = self.path(parent, n) else {
             return r.error(libc::EINVAL);
         };
         let mut files = self.files.clone();
         let id = self.next;
         files.insert(id, (format!("{path}/"), vec![]));
-        match self.commit(files) {
+        match self.publish(files, Some((id, (mode & 0o700) as u16, SystemTime::now()))) {
             Ok(()) => {
                 self.next += 1;
                 r.entry(&TTL, &self.attr(id).unwrap(), 0)
@@ -596,6 +678,22 @@ fn main() -> std::io::Result<()> {
     load(&mut files, "")?;
     let next = files.len() as u64 + 3;
     validate(&files).map_err(std::io::Error::from_raw_os_error)?;
+    let mut metadata = BTreeMap::new();
+    for row in fs::read_to_string("/metadata")?.lines() {
+        let invalid = || std::io::Error::other("invalid document metadata");
+        let (path, attrs) = row.split_once(':').ok_or_else(invalid)?;
+        let (mode, ns) = attrs.split_once(':').ok_or_else(invalid)?;
+        let (&id, _) = files
+            .range(4..)
+            .find(|(_, (p, _))| p == path)
+            .ok_or_else(invalid)?;
+        let perm = u16::from_str_radix(mode, 8).map_err(|_| invalid())?;
+        let time =
+            SystemTime::UNIX_EPOCH + Duration::from_nanos(ns.parse().map_err(|_| invalid())?);
+        if perm & !0o700 != 0 || metadata.insert(id, (perm, time)).is_some() {
+            return Err(invalid());
+        }
+    }
     let channel = OpenOptions::new()
         .read(true)
         .write(true)
@@ -608,6 +706,7 @@ fn main() -> std::io::Result<()> {
             sequence: 1,
             failed: false,
             handles: Handles::default(),
+            metadata,
         },
         "/tmp/home",
         &[
@@ -655,6 +754,7 @@ mod tests {
             sequence: 7,
             failed: false,
             handles: Handles::default(),
+            metadata: BTreeMap::new(),
         };
         home.handles.open(4);
         home.handles.detached.insert(4, vec![1, 2, 3]);
