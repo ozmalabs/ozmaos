@@ -350,6 +350,32 @@ class Catalog(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'settings changed'):
                 launch(self.root, self.key, 1, None, None)
 
+    def test_document_deltas_checkpoint_replay_and_restore(self):
+        store = api['document_store']
+        snapshots = []
+        for prior in range(18):
+            data = b'file:' + b'ff' * 2048 + f'{prior:02x}'.encode() + b'ff' * 2048 + b'\n'
+            snapshots.append(data)
+            args = (self.root, self.key, prior, f'{prior:032x}', data)
+            self.assertEqual(int(store(*args)), prior + 1)
+            self.assertEqual(int(store(*args)), prior + 1)
+        blobs = self.root / ('documents-' + self.key) / 'blobs'
+        sizes = sorted(p.stat().st_size for p in blobs.iterdir())
+        self.assertEqual(sizes[-2:], [len(snapshots[0])] * 2)
+        self.assertEqual(len(sizes), 18)
+        self.assertLessEqual(max(sizes[:-2]), 50)
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO documents VALUES (?,18)', (self.key,))
+        history = api['history'](self.root, self.key, 1)
+        for entry, expected in zip(history['entries'], snapshots, strict=True):
+            self.assertEqual(entry['sha256'], hashlib.sha256(expected).hexdigest())
+            self.assertEqual(entry['encoded_bytes'], len(expected))
+        api['restore'](self.root, self.key, 1, 18, 16)
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, 'f' * 32, snapshots[4])
+        self.assertEqual(store(self.root, self.key, 19), snapshots[4])
+        self.assertEqual(store(self.root, self.key, 16), snapshots[15])
+
     def test_document_history_cursor(self):
         for prior in range(65):
             api['document_store'](self.root, self.key, prior, f'{prior:032x}', f'a:{prior:02x}\n'.encode())

@@ -2,6 +2,7 @@
 use ozmad::ozmafs::LocalItemStore;
 use ozmad::qemu_guest_manager::QemuGuestConfig;
 use ozmad::qemu_workload_backend::{reconcile_installation, QemuVmArtifact};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -121,6 +122,67 @@ fn settings(serial: &[u8]) -> Option<&[u8]> {
     Some(bytes)
 }
 
+// Raw snapshots remain readable. A leading NUL cannot start a valid filename.
+const DELTA: &[u8; 8] = b"\0OZDOC01";
+const INTERVAL: u64 = 16;
+const HEADER: usize = 48;
+
+fn encode_change(base: &[u8], next: &[u8]) -> Vec<u8> {
+    let prefix = base.iter().zip(next).take_while(|(a, b)| a == b).count();
+    let suffix = base[prefix..]
+        .iter()
+        .rev()
+        .zip(next[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if prefix + suffix <= HEADER {
+        return next.to_vec();
+    }
+    let mut out = DELTA.to_vec();
+    out.extend_from_slice(&(prefix as u32).to_le_bytes());
+    out.extend_from_slice(&(suffix as u32).to_le_bytes());
+    out.extend_from_slice(&Sha256::digest(next));
+    out.extend_from_slice(&next[prefix..next.len() - suffix]);
+    out
+}
+
+fn apply_change(base: &[u8], record: &[u8]) -> std::io::Result<Vec<u8>> {
+    let invalid = || std::io::Error::other("invalid document delta");
+    if record.len() < HEADER || !record.starts_with(DELTA) {
+        return Err(invalid());
+    }
+    let prefix = u32::from_le_bytes(record[8..12].try_into().unwrap()) as usize;
+    let suffix = u32::from_le_bytes(record[12..16].try_into().unwrap()) as usize;
+    if prefix > base.len()
+        || suffix > base.len() - prefix
+        || record.len() - HEADER > MAX_SNAPSHOT - prefix - suffix
+    {
+        return Err(invalid());
+    }
+    let mut result = base[..prefix].to_vec();
+    result.extend_from_slice(&record[HEADER..]);
+    result.extend_from_slice(&base[base.len() - suffix..]);
+    if Sha256::digest(&result)[..] != record[16..HEADER] || !valid_snapshot(&result) {
+        return Err(invalid());
+    }
+    Ok(result)
+}
+
+fn snapshot_at(store: &LocalItemStore, owner: &str, revision: u64) -> std::io::Result<Vec<u8>> {
+    let record = store
+        .get(owner, "documents", Some(revision))
+        .map_err(store_error)?
+        .bytes;
+    if record.starts_with(DELTA) && revision > 1 && (revision - 1) % INTERVAL != 0 {
+        let base = snapshot_at(store, owner, revision - 1)?;
+        apply_change(&base, &record)
+    } else if valid_snapshot(&record) {
+        Ok(record)
+    } else {
+        Err(std::io::Error::other("invalid document checkpoint"))
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let [op, root, key, version, token] = args.as_slice() {
@@ -136,18 +198,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 LocalItemStore::open(Path::new(root).join(format!("documents-{owner}")))
                     .map_err(store_error)?;
             if request == "history" {
-                let page = store
+                let mut page = store
                     .committed_feed(owner, revision, 64)
                     .map_err(store_error)?;
+                // History identifies logical snapshots, independent of storage encoding.
+                for entry in &mut page.entries {
+                    let bytes = snapshot_at(&store, owner, entry.revision)?;
+                    entry.digest = format!("{:x}", Sha256::digest(&bytes));
+                    entry.bytes = bytes.len() as u64;
+                }
                 serde_json::to_writer(std::io::stdout().lock(), &page)?;
             } else if request == "read" {
-                let value = store
-                    .get(owner, "documents", Some(revision))
-                    .map_err(store_error)?;
-                if !valid_snapshot(&value.bytes) {
-                    return Err("invalid stored documents".into());
-                }
-                std::io::stdout().write_all(&value.bytes)?;
+                std::io::stdout().write_all(&snapshot_at(&store, owner, revision)?)?;
             } else {
                 let mut snapshot = Vec::new();
                 std::io::stdin()
@@ -156,8 +218,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if !valid_snapshot(&snapshot) {
                     return Err("invalid document snapshot".into());
                 }
+                // Use the expected predecessor even on replay or after restore.
+                let record = if revision % INTERVAL == 0 {
+                    snapshot
+                } else {
+                    encode_change(&snapshot_at(&store, owner, revision)?, &snapshot)
+                };
                 let receipt = store
-                    .put(owner, "documents", request, revision, &snapshot)
+                    .put(owner, "documents", request, revision, &record)
                     .map_err(store_error)?;
                 println!("{}", receipt.revision.ok_or("missing committed revision")?);
             }
@@ -233,7 +301,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{settings, valid_snapshot};
+    use super::{apply_change, encode_change, settings, valid_snapshot, HEADER};
+
+    #[test]
+    fn bounded_delta_round_trip_and_damage() {
+        let base = format!("a:{}\n", "ff".repeat(65536)).into_bytes();
+        for replacement in ["00", "", "ff"] {
+            let mut next = base.clone();
+            next.splice(200..202, replacement.bytes());
+            let mut record = encode_change(&base, &next);
+            assert!(record.len() <= HEADER + 2);
+            assert_eq!(apply_change(&base, &record).unwrap(), next);
+            assert!(apply_change(&base, &record[..HEADER - 1]).is_err());
+            record[16] ^= 1;
+            assert!(apply_change(&base, &record).is_err());
+            record[8..12].fill(255);
+            assert!(apply_change(&base, &record).is_err());
+        }
+        assert_eq!(encode_change(&base, b"a:00\n"), b"a:00\n");
+    }
 
     #[test]
     fn document_snapshot_limits() {

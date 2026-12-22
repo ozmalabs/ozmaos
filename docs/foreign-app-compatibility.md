@@ -93,7 +93,7 @@ history after stop recovery. Restoring documents leaves settings alone.
 This development mount has one writer and no external refresh, subdirectories,
 open-unlinked file support, persistent metadata or database compatibility
 guarantee. Large or frequent writes can exhaust the watchdog or retained
-history. The transfer optimization does not reduce the size of stored snapshots.
+history. The host also stores compact changes when they save space, as described below.
 The default snapshot mode described below remains available without
 FUSE.
 
@@ -171,6 +171,25 @@ history after stop. On confirmed stop, recovery replays any pending save
 before applying final edits. A missing stop receipt still retains the slot.
 The channel and storage trust the host account. Direct fixture invocations
 without the catalog do not receive this channel.
+
+### Storage format and upgrades
+
+Rebuild `appimage-guest` before using the updated store. The bridge reads
+existing full snapshots. Once it writes a delta, older bridges cannot read
+that revision. Back up the whole catalog and its stores before upgrading.
+
+Each installation's `documents` item stores a full encoded snapshot at
+revisions 1, 17, 33 and every 16 revisions thereafter. Between checkpoints
+the bridge stores a delta only when smaller than a full snapshot. It retains
+the common prefix and suffix of the immediately preceding published revision
+and stores the replacement bytes and a 48-byte header containing the format,
+lengths and SHA-256 of the reconstructed snapshot. The previous published
+revision stays the base even after selecting an older snapshot for restore.
+
+Reads verify the OzmaFS blobs and reconstruct at most 15 changes. History
+reports the reconstructed digest and encoded size. Keep the whole store:
+deleting a base can make dependent revisions unreadable. The provider still
+retains all revisions and receipts; no automatic pruning is performed.
 
 ### Inspect and restore documents
 
