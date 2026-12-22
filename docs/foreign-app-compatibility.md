@@ -238,13 +238,43 @@ ordinary files suitable for full replacement, never live database files or
 their sidecars. The grant authorizes replacement independently of the owner's
 guest mode bits. The broker preserves permissions and unrelated files.
 
-Each save checks the running recipient token, grant, expiration, owner tree
-version and capacity. Any intervening owner tree change, even to another file,
-can cause a conflict. Revocation blocks new writes immediately. An authorized
-request already recorded durably can finish during recovery. A denial closes
-the write channel; if acknowledgement is missing, inspect owner history before
+Each save checks the running recipient token, grant, expiration, file version
+and capacity. Each grant has its own `file_version`. Changes to the path's
+contents or stored metadata advance it, including deletion and restoration.
+Returning to earlier bytes does not revive an old version. Edits to unrelated
+files leave it unchanged. Revocation blocks new writes and refreshes. An
+authorized request already recorded durably can finish during recovery.
+If acknowledgement is missing, inspect owner history before
 retrying in a fresh launch. The owner and recipient share one catalog guest
 slot. Concurrent guest editing and automatic merge are unsupported.
+
+### Refresh a working copy and inspect sharing activity
+
+A rejected save leaves the working copy available. Preserve any unsaved work
+before refreshing: this command **overwrites the local working copy** with
+the latest authorized contents. It requires a writable grant and BusyBox
+`xxd`, `mktemp` and `stat` in the guest. Run helpers serially.
+
+```sh
+/bin/ozma-share-refresh "$GRANT_ID" || exit 44
+```
+
+After the guest confirms receipt, the broker accepts the refreshed version
+as the base for subsequent saves. Review and reapply desired edits before
+saving. A further owner change can cause another conflict.
+
+On the host, inspect recent activity involving either installation:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" share-log "$ID" "$INSTALL_REVISION"
+```
+
+The catalog retains up to 512 events across installations, newest first.
+Events cover grants, revocations, observed expiration, lifecycle invalidation,
+authorized refresh requests and committed shared changes. They include IDs,
+time and file version, without paths or payloads. A refresh request does not
+prove delivery. This local activity log omits denials and is not tamper-proof.
+Deleting an installation's data removes its events for both parties.
 
 ### Document quotas and usage
 

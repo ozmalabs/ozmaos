@@ -1066,8 +1066,74 @@ class Catalog(unittest.TestCase):
                 save(*args, 2, b'published')
         self.assertEqual(api['history'](self.root, self.key, 1)['latest'], 3)
         self.assertEqual(api['read_documents'](self.root, self.key, 3), {'file': b'published'})
+        events = api['share_log'](self.root, self.key, 1)
+        self.assertEqual([event['action'] for event in events], ['save', 'grant-write'])
         api['restore'](self.root, self.key, 1, 3, 1)
         with self.assertRaisesRegex(ValueError, 'stale owner'):
             save(*args, 3, b'conflict')
         self.assertEqual(api['history'](self.root, self.key, 1)['current'], 1)
         self.assertEqual(api['history'](self.root, self.key, 1)['latest'], 3)
+
+    def test_shared_file_version_tracks_file_not_owner_snapshot(self):
+        recipient = select(self.root, **self.second)['id']
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, '1' * 32,
+                                     b'shared:01\nunrelated:aa\n')
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (recipient, 1, 'a' * 32))
+        grant = api['grant'](self.root, self.key, 1, recipient, 1, 'shared', writable=True)
+        self.assertIsInstance(grant['file_version'], int)
+        args = self.root, recipient, 1, 'a' * 32, grant['grant_id']
+
+        # Advancing the owner snapshot without changing the granted file is safe.
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, '2' * 32,
+                                     b'shared:01\nunrelated:bb\n')
+        version = api['save_shared'](*args, grant['file_version'], b'\x02')
+        self.assertGreater(version, grant['file_version'])
+
+        # A same-file edit conflicts even when the file is subsequently restored
+        # to byte-identical contents (ABA must not revive an old version).
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, '3' * 32,
+                                     b'shared:03\nunrelated:bb\n')
+            api['publish_documents'](db, self.root, self.key, '4' * 32,
+                                     b'shared:02\nunrelated:bb\n')
+        with self.assertRaises((ValueError, RuntimeError)):
+            api['save_shared'](*args, version, b'04')
+
+    def test_refresh_shared_returns_current_file_version_and_allows_retry(self):
+        recipient = select(self.root, **self.second)['id']
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, '1' * 32, b'shared:01\n')
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (recipient, 1, 'b' * 32))
+        grant = api['grant'](self.root, self.key, 1, recipient, 1, 'shared', writable=True)
+        args = self.root, recipient, 1, 'b' * 32, grant['grant_id']
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, '2' * 32, b'shared:02\n')
+        version, data = api['refresh_shared'](*args)
+        self.assertIsInstance(version, int)
+        self.assertEqual(data, b'\x02')
+        next_version = api['save_shared'](*args, version, b'03')
+        self.assertGreater(next_version, version)
+        api['revoke'](self.root, self.key, 1, grant['grant_id'])
+        with self.assertRaises((ValueError, RuntimeError)):
+            api['refresh_shared'](*args)
+        events = api['share_log'](self.root, self.key, 1)
+        self.assertEqual([e['action'] for e in events], ['revoke', 'save', 'refresh', 'grant-write'])
+        self.assertEqual(api['share_log'](self.root, recipient, 1), events)
+
+    def test_share_log_bound_migration_and_purge(self):
+        recipient = select(self.root, **self.second)['id']
+        with api['catalog'](self.root) as db:
+            api['publish_documents'](db, self.root, self.key, 'a' * 32, b'file:aa\n')
+            db.execute('ALTER TABLE grants DROP COLUMN file_version')
+            db.execute('INSERT INTO grants VALUES (?,?,?,?,?,?,?,?)',
+                       ('d' * 32, self.key, 1, recipient, 1, api['share_hash'](self.key, 'file'), None, 1))
+        entry, = api['shares'](self.root, recipient, 1)
+        self.assertEqual(entry['file_version'], 1)
+        with api['catalog'](self.root) as db:
+            for _ in range(514):
+                api['audit_share'](db, 'refresh', entry)
+        self.assertEqual(len(api['share_log'](self.root, recipient, 1)), 512)
+        api['uninstall'](self.root, self.key, 1, delete_data=True)
+        self.assertEqual(api['share_log'](self.root, recipient, 1), [])

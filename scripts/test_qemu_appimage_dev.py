@@ -167,6 +167,10 @@ test "$#" = 2
 for file in "$@"; do
     if test -w "$file"; then
         test "$($bb cat "$file")" = draft
+        printf stale > "$file"
+        if /bin/ozma-share-save "${file##*/}"; then exit 50; fi
+        /bin/ozma-share-refresh "${file##*/}" || exit 51
+        test "$($bb cat "$file")" = newer || exit 52
         printf published > "$file"
         /bin/ozma-share-save "${file##*/}" || exit 48
         printf denied > "$file"
@@ -212,6 +216,10 @@ exit 23
 
             def revoke_after_first(*params):
                 attempts.append(params[-1])
+                if len(attempts) == 1:
+                    with catalog_api['catalog'](root) as db:
+                        catalog_api['publish_documents'](db, root, owner, 'e' * 32,
+                                                         b'edit:6e65776572\nnote:617070726f766564\nprivate:ff\n')
                 result = save(*params)
                 catalog_api['revoke'](root, owner, 1, writer['grant_id'])
                 return result
@@ -219,8 +227,8 @@ exit 23
             with patch.dict(catalog_api['launch'].__globals__, save_shared=revoke_after_first), \
                     self.assertRaisesRegex(RuntimeError, 'exit=23'):
                 catalog_api['launch'](*args, live_mount=True)
-            self.assertEqual(attempts, [b'published', b'denied'])
-            self.assertEqual(catalog_api['read_documents'](root, owner, 2),
+            self.assertEqual(attempts, [b'stale', b'published', b'denied'])
+            self.assertEqual(catalog_api['read_documents'](root, owner, 3),
                              {'edit': b'published', 'note': b'approved', 'private': b'\xff'})
             subprocess.check_output(command + ['revoke', owner, '1', issued['grant_id']])
             self.assertEqual(catalog_api['read_documents'](root, owner, 1)['note'], b'approved')
