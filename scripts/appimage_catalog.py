@@ -38,6 +38,10 @@ def catalog(root):
             id TEXT PRIMARY KEY, version INTEGER NOT NULL,
             value BLOB NOT NULL CHECK(length(value) <= 4096))''')
         db.execute('CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, revision INTEGER NOT NULL)')
+        # Existing catalogs selected the latest materialized OzmaFS revision.
+        db.execute('''CREATE TABLE IF NOT EXISTS document_heads (
+            id TEXT PRIMARY KEY, latest INTEGER NOT NULL, version INTEGER NOT NULL)''')
+        db.execute('INSERT OR IGNORE INTO document_heads SELECT id,revision,revision FROM documents')
         yield db
         db.commit()
     finally:
@@ -106,6 +110,54 @@ def document_revision(db, key):
     return row[0] if row else 0
 
 
+def document_state(db, key):
+    head = db.execute('SELECT latest,version FROM document_heads WHERE id=?', (key,)).fetchone()
+    return dict(current=document_revision(db, key), latest=head[0] if head else 0,
+                version=head[1] if head else 0)
+
+
+def history(root, key, revision, after=0):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        state = document_state(db, key)
+        if not 0 <= after <= state['latest']:
+            raise ValueError('invalid history cursor')
+        entries = []
+        if after < state['latest']:
+            page = json.loads(document_store(root, key, after, 'history'))
+            # A put can survive a crash before catalog publication. Only expose
+            # revisions already committed in SQLite. Each store has one item.
+            for entry in page['entries']:
+                if entry['revision'] > state['latest']:
+                    break
+                if entry['item'] != 'documents' or entry['revision'] != after + 1:
+                    raise RuntimeError('unexpected document history')
+                entries.append(dict(revision=entry['revision'], sha256=entry['digest'],
+                                    encoded_bytes=entry['bytes']))
+                after += 1
+            if not entries:
+                raise RuntimeError('missing document history')
+        return dict(**state, entries=entries, next_cursor=after if after < state['latest'] else None)
+
+
+def restore(root, key, revision, version, target):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        if db.execute('SELECT 1 FROM running WHERE id=?', (key,)).fetchone():
+            raise RuntimeError('installation in use')
+        state = document_state(db, key)
+        if version != state['version']:
+            raise ValueError('stale document version')
+        if not 1 <= target <= state['latest']:
+            raise ValueError('unknown document revision')
+        # Verify the exact blob and snapshot structure before changing selection.
+        read_documents(root, key, target)
+        if target != state['current']:
+            db.execute('UPDATE documents SET revision=? WHERE id=?', (target, key))
+            db.execute('UPDATE document_heads SET version=version+1 WHERE id=?', (key,))
+        return document_state(db, key)
+
+
 def document_store(root, key, revision, token='read', data=b''):
     manager = Path(__file__).resolve().parents[1] / 'target/release/examples/appimage-guest'
     return subprocess.check_output([manager, 'documents', root, key, str(revision), token], input=data)
@@ -155,14 +207,17 @@ def recover(root, expected_token=None):
                     if (not newline or len(trailing) >= 35 * 1024
                             or header != f'documents:{len(snapshot)}'.encode()):
                         raise RuntimeError('invalid stop receipt')
-                    prior = document_revision(db, key)
+                    state = document_state(db, key)
+                    prior = state['current']
                     previous = document_store(root, key, prior) if prior else b''
                     if snapshot != previous:
                         # The same token replays a committed put after SQLite rollback.
-                        new = int(document_store(root, key, prior, token, snapshot))
-                        if new != prior + 1:
+                        new = int(document_store(root, key, state['latest'], token, snapshot))
+                        if new != state['latest'] + 1:
                             raise RuntimeError('unexpected document revision')
                         db.execute('INSERT OR REPLACE INTO documents VALUES (?,?)', (key, new))
+                        db.execute('INSERT OR REPLACE INTO document_heads VALUES (?,?,?)',
+                                   (key, new, state['version'] + 1))
                 db.execute('''INSERT INTO settings VALUES (?,1,?) ON CONFLICT(id)
                               DO UPDATE SET version=version+1,value=excluded.value''', (key, value))
         db.execute('DELETE FROM running WHERE slot=1 AND token=?', (token,))
@@ -183,8 +238,8 @@ def launch(root, key, revision, kernel, busybox):
     with catalog(root) as db:
         row = selected(db, key, revision)
         snapshot = private_settings(db, key)
-        version = document_revision(db, key)
-        files = read_documents(root, key, version)
+        document_selection = document_state(db, key)
+        files = read_documents(root, key, document_selection['current'])
 
     def reserve():
         # Reconcile a lost completion reply before competing for the slot.
@@ -194,7 +249,7 @@ def launch(root, key, revision, kernel, busybox):
         with catalog(root) as db:
             if selected(db, key, revision) != row:
                 raise RuntimeError('installation changed')
-            if private_settings(db, key) != snapshot or document_revision(db, key) != version:
+            if private_settings(db, key) != snapshot or document_state(db, key) != document_selection:
                 raise RuntimeError('settings changed during staging')
             if db.execute('SELECT 1 FROM running').fetchone():
                 raise RuntimeError('catalog guest budget occupied')
@@ -213,11 +268,16 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
-    for action in ('install', 'update', 'rollback', 'run', 'list', 'recover'):
+    for action in ('install', 'update', 'rollback', 'run', 'list', 'recover', 'history', 'restore'):
         cmd = commands.add_parser(action)
-        if action in ('update', 'rollback', 'run'):
+        if action in ('update', 'rollback', 'run', 'history', 'restore'):
             cmd.add_argument('key')
             cmd.add_argument('revision', type=int)
+        if action == 'history':
+            cmd.add_argument('--after', type=int, default=0)
+        if action == 'restore':
+            cmd.add_argument('version', type=int)
+            cmd.add_argument('target', type=int)
         if action in ('install', 'update'):
             cmd.add_argument('source', type=Path)
         if action in ('install', 'update', 'rollback'):
@@ -233,6 +293,10 @@ if __name__ == '__main__':
         with catalog(args['root']) as db:
             print(json.dumps([dict(row) for row in db.execute('''SELECT installs.*, running.slot IS NOT NULL AS held
                 FROM installs LEFT JOIN running USING(id) ORDER BY installs.id''')]))
+    elif action == 'history':
+        print(json.dumps(history(**args)))
+    elif action == 'restore':
+        print(json.dumps(restore(**args)))
     elif action == 'recover':
         print(json.dumps({'status': recover(args['root'])}))
     elif action == 'run':

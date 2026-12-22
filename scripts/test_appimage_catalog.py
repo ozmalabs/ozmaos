@@ -197,3 +197,73 @@ class Catalog(unittest.TestCase):
         select(self.root, key=self.key, revision=1, **self.second)
         select(self.root, key=self.key, revision=2, generation=self.first['generation'], digest=self.first['digest'])
         self.assertEqual(api['read_documents'](self.root, self.key, 1), {'file.bin': b'\x00\xff'})
+
+    def test_restore_preserves_history_and_replays_next_change(self):
+        key = self.key
+        for prior, data in enumerate([b'one:01\n', b'two:02\n']):
+            api['document_store'](self.root, key, prior, str(prior) * 32, data)
+        # A pre-history catalog has only the selected revision.
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO documents VALUES (?,2)', (key,))
+            db.execute('DROP TABLE document_heads')
+            db.execute('INSERT INTO settings VALUES (?,1,?)', (key, b'unchanged'))
+        history = api['history'](self.root, key, 1)
+        self.assertEqual(history['current'], 2)
+        self.assertEqual(history['entries'][0]['sha256'], hashlib.sha256(b'one:01\n').hexdigest())
+        self.assertEqual(api['history'](self.root, key, 1, 1)['entries'], history['entries'][1:])
+        restore = api['restore']
+        with self.assertRaisesRegex(ValueError, 'stale revision'):
+            restore(self.root, key, 2, 2, 1)
+        with self.assertRaisesRegex(ValueError, 'unknown document'):
+            restore(self.root, key, 1, 2, 3)
+        other = select(self.root, **self.first)['id']
+        with self.assertRaisesRegex(ValueError, 'unknown document'):
+            restore(self.root, other, 1, 0, 1)
+        self.assertEqual(restore(self.root, key, 1, 2, 1), dict(current=1, latest=2, version=3))
+        with self.assertRaisesRegex(ValueError, 'stale document'):
+            restore(self.root, key, 1, 2, 2)
+        with api['catalog'](self.root) as db:
+            self.assertEqual(api['private_settings'](db, key), (1, b'unchanged'))
+            token = 'b' * 32
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (key, 1, token))
+        with self.assertRaisesRegex(RuntimeError, 'in use'):
+            restore(self.root, key, 1, 3, 2)
+        data = b'one:03\n'
+        api['document_store'](self.root, key, 2, token, data)
+        self.assertEqual(api['history'](self.root, key, 1)['entries'], history['entries'])
+        receipt = self.root / (token + '.stopped')
+        receipt.write_bytes(f'ozma-appimage-stopped-v1 {key} 1 {token}\nsettings:61\ndocuments:{len(data)}\n'.encode() + data)
+        receipt.chmod(0o600)
+        self.assertEqual(api['recover'](self.root), 'released')
+        self.assertEqual(api['history'](self.root, key, 1)['version'], 4)
+        self.assertEqual(api['read_documents'](self.root, key, 2), {'two': b'\x02'})
+        self.assertEqual(api['read_documents'](self.root, key, 3), {'one': b'\x03'})
+
+    def test_restore_during_staging_invalidates_even_round_trip(self):
+        for prior in range(2):
+            api['document_store'](self.root, self.key, prior, str(prior) * 32, f'a:0{prior}\n'.encode())
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO documents VALUES (?,2)', (self.key,))
+
+        def stale(*args, reserve, **kwargs):
+            api['restore'](self.root, self.key, 1, 2, 1)
+            api['restore'](self.root, self.key, 1, 3, 2)
+            reserve()
+
+        with patch('runpy.run_path', return_value={'run': stale}):
+            with self.assertRaisesRegex(RuntimeError, 'settings changed'):
+                launch(self.root, self.key, 1, None, None)
+
+    def test_document_history_cursor(self):
+        for prior in range(65):
+            api['document_store'](self.root, self.key, prior, f'{prior:032x}', f'a:{prior:02x}\n'.encode())
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO documents VALUES (?,65)', (self.key,))
+        first = api['history'](self.root, self.key, 1)
+        self.assertEqual(len(first['entries']), 64)
+        self.assertEqual(first['next_cursor'], 64)
+        last = api['history'](self.root, self.key, 1, first['next_cursor'])
+        self.assertEqual([entry['revision'] for entry in last['entries']], [65])
+        self.assertIsNone(last['next_cursor'])
+        with self.assertRaisesRegex(ValueError, 'invalid history cursor'):
+            api['history'](self.root, self.key, 1, 66)

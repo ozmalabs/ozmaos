@@ -129,13 +129,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let revision = version.to_str().ok_or("invalid revision")?.parse::<u64>()?;
             let request = token.to_str().ok_or("invalid request")?;
             let valid = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
-            if !valid(owner) || (request != "read" && !valid(request)) {
+            if !valid(owner) || (!matches!(request, "read" | "history") && !valid(request)) {
                 return Err("invalid identity".into());
             }
             let mut store =
                 LocalItemStore::open(Path::new(root).join(format!("documents-{owner}")))
                     .map_err(store_error)?;
-            if request == "read" {
+            if request == "history" {
+                let page = store
+                    .committed_feed(owner, revision, 64)
+                    .map_err(store_error)?;
+                serde_json::to_writer(std::io::stdout().lock(), &page)?;
+            } else if request == "read" {
                 let value = store
                     .get(owner, "documents", Some(revision))
                     .map_err(store_error)?;

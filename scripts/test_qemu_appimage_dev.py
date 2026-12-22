@@ -36,9 +36,11 @@ test "$(/bin/busybox wc -l </proc/net/dev)" = 3
 test -f "$HOME/ozma-state"
 if test -s "$HOME/ozma-state"; then
     test "$(/bin/busybox cat "$HOME/Documents/note.txt")" = hello
-    /bin/busybox rm "$HOME/Documents/note.txt"
-    test "$(/bin/busybox cat "$HOME/ozma-state")" = saved
-    printf restored > "$HOME/ozma-state"
+    case "$(/bin/busybox cat "$HOME/ozma-state")" in
+        saved) /bin/busybox rm "$HOME/Documents/note.txt"; printf restored > "$HOME/ozma-state";;
+        restored) printf edited > "$HOME/Documents/note.txt";;
+        *) exit 42;;
+    esac
 else
     printf hello > "$HOME/Documents/note.txt"
     printf saved > "$HOME/ozma-state"
@@ -125,3 +127,14 @@ fi
                         self.assertEqual(catalog_api['private_settings'](db, installed['id']), (2, b'restored'))
                         self.assertEqual(catalog_api['document_revision'](db, installed['id']), 2)
                         self.assertEqual(catalog_api['read_documents'](catalog, installed['id'], 2), {})
+                    command = ['python3', Path(__file__).with_name('appimage_catalog.py'), catalog]
+                    listing = json.loads(execute(command + ['history', installed['id'], '1'],
+                                                 capture_output=True, check=True).stdout)
+                    self.assertEqual([e['revision'] for e in listing['entries']], [1, 2])
+                    restored = execute(command + ['restore', installed['id'], '1', str(listing['version']), '1'],
+                                       capture_output=True, check=True)
+                    self.assertEqual(json.loads(restored.stdout), {'current': 1, 'latest': 2, 'version': 3})
+                    catalog_api['launch'](catalog, installed['id'], 1, *inputs)
+                    self.assertEqual(catalog_api['read_documents'](catalog, installed['id'], 3),
+                                     {'note.txt': b'edited'})
+                    self.assertEqual(catalog_api['read_documents'](catalog, installed['id'], 2), {})

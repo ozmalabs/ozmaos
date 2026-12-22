@@ -99,11 +99,37 @@ and content. Launch reads only the catalog-selected revision and rechecks it
 before reservation. Legacy receipts without a document section retain the
 current selection. Treat the new catalog and manager as a matched pair.
 
-Executable rollback retains the latest documents. Deletion removes a file
+Executable rollback retains the selected documents. Deletion removes a file
 from the current view, but plaintext history remains. The store also has
 finite history and receipt limits; exhausting them can block recovery. Preserve
 the catalog and store together for investigation. No host filesystem mapping,
 cross-installation sharing, encryption or automatic pruning is provided.
+
+### Inspect and restore documents
+
+Rebuild the release bridge before upgrading an existing catalog. Back up the
+catalog and OzmaFS stores together first. Older catalogs initialize the latest
+revision and selection version from the existing document revision. Do not run
+an older catalog writer after restoring a previous snapshot.
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" history "$ID" "$INSTALL_REVISION"
+python3 scripts/appimage_catalog.py "$CATALOG" restore "$ID" "$INSTALL_REVISION" "$VERSION" "$TARGET"
+```
+
+Use the installation revision from `list`. `history` returns up to 64 committed
+snapshots in ascending order; pass `--after N` with the returned `next_cursor`
+until it is null. Each entry gives a document revision, the SHA-256 of the
+encoded snapshot and its encoded size. `current` is the selected snapshot,
+`latest` the newest catalog-published snapshot, and `version` the concurrency
+guard for restore. Use that `version` and a listed document revision as
+`TARGET`. Revision zero means no snapshot and cannot be restored.
+
+Restore verifies the whole installation-scoped snapshot and switches the next
+launch to it. It leaves the executable and settings unchanged. A running guest,
+stale installation revision or stale document version prevents a switch. A
+changed document set on the next successful run appends after `latest`, keeping
+intervening history available. Restore does not reclaim storage.
 
 ### Slot recovery
 
