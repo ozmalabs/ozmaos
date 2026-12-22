@@ -173,11 +173,11 @@ rename, check the published copy before retrying.
 
 ### Discover and restore SQLite backups
 
-For new helper publications, the catalog automatically keeps the latest eight
+By default, the catalog keeps the latest eight new helper publications as
 copies per installation independently of document retention. These plaintext
 copies in `catalog.sqlite` can outlive deletion of the original file and its
-document history. The oldest copy expires on the ninth publication. Existing
-history is not scanned. Applications still decide when to call the helper.
+document history. Existing history is not scanned. The application may call
+the helper directly or the operator may enable a backup after successful exit.
 
 ```sh
 python3 scripts/appimage_catalog.py "$CATALOG" backups "$ID" "$INSTALL_REVISION"
@@ -199,6 +199,42 @@ an interrupted publication. An unresolved storage error can block catalog
 access until repaired. Use a separate copy of `backup.db` for application
 recovery. The live database and its WAL remain untouched. Never use
 `backup-stage` for recovery.
+
+### Backup policy and pinned recovery points
+
+For automatic backups, build the static x86-64 guest utility from a trusted
+SQLite amalgamation, then choose one existing database directly under
+`$HOME/Documents`. For example, keep the latest four copies of `test.db`:
+
+```sh
+SQLITE_AMALGAMATION=/path/to/sqlite3.c sh scripts/build-appimage-backup.sh
+python3 scripts/appimage_catalog.py "$CATALOG" backups "$ID" "$INSTALL_REVISION"
+python3 scripts/appimage_catalog.py "$CATALOG" backup-policy "$ID" "$INSTALL_REVISION" "$EPOCH" 4 --source test.db
+```
+
+Use the latest `epoch` from `backups` or the preceding policy command. Each
+change advances it. The policy follows the installation across updates and
+rollback. Omit `--source` to disable automatic publication. Pin a point before
+reducing retention if you want to preserve it:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" pin-backup "$ID" "$INSTALL_REVISION" "$EPOCH" "$POINT"
+# Refresh EPOCH before the next command.
+python3 scripts/appimage_catalog.py "$CATALOG" unpin-backup "$ID" "$INSTALL_REVISION" "$EPOCH" "$POINT"
+```
+
+Retention keeps the newest 1–32 publications plus up to eight pinned points
+outside that window. Reducing the limit or unpinning can immediately delete
+copies. Changes require an idle installation. A pin protects only the catalog
+copy; it does not preserve the corresponding document revision.
+
+With a source configured, use `--live-mount`. After each successful AppRun
+exit, the guest runs the helper as UID 65534 with a separate eight-second
+watchdog. The application must close all writers and reserve the helper paths.
+An application error skips the backup. A missing database, quota exhaustion
+or helper error can fail the launch after the application succeeded. Previously
+acknowledged writes remain committed. Check `backups` after any uncertain
+outcome. This trigger does not run on a timer or while the application is idle.
 
 Run `test_qemu_appimage_dev.Guest.test_sqlite_exclusive_wal` with the same
 environment as the rollback test. It checks WAL recovery after abrupt process

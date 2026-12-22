@@ -54,6 +54,10 @@ def catalog(root):
         db.execute('''CREATE TABLE IF NOT EXISTS backups (
             id TEXT NOT NULL, point INTEGER NOT NULL, digest TEXT NOT NULL, data BLOB NOT NULL,
             PRIMARY KEY(id, point))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS backup_policy (
+            id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, keep INTEGER NOT NULL, source TEXT)''')
+        db.execute('''CREATE TABLE IF NOT EXISTS backup_pins (
+            id TEXT NOT NULL, point INTEGER NOT NULL, PRIMARY KEY(id, point))''')
         db.execute('''CREATE TABLE IF NOT EXISTS pending_restore (
             id TEXT PRIMARY KEY, request TEXT NOT NULL, snapshot BLOB NOT NULL)''')
         # A restore put may have survived a catalog rollback. Resolve it before
@@ -300,17 +304,59 @@ def remember_backup(db, key, revision, previous, snapshot):
         return
     digest = hashlib.sha256(data).hexdigest()
     db.execute('INSERT INTO backups VALUES (?,?,?,?)', (key, revision, digest, data))
+    prune_backups(db, key, backup_policy(db, key)['keep'])
+
+
+def backup_policy(db, key):
+    row = db.execute('SELECT epoch,keep,source FROM backup_policy WHERE id=?', (key,)).fetchone()
+    return dict(row) if row else dict(epoch=0, keep=BACKUP_LIMIT, source=None)
+
+
+def prune_backups(db, key, keep):
     db.execute('''DELETE FROM backups WHERE id=? AND point NOT IN
-                  (SELECT point FROM backups WHERE id=? ORDER BY point DESC LIMIT ?)''',
-               (key, key, BACKUP_LIMIT))
+                  (SELECT point FROM backups WHERE id=? ORDER BY point DESC LIMIT ?)
+                  AND point NOT IN (SELECT point FROM backup_pins WHERE id=?)''',
+               (key, key, keep, key))
+
+
+def configure_backups(root, key, revision, epoch, *, keep=None, source=None, point=None, pin=False):
+    with catalog(root) as db:
+        selected(db, key, revision)
+        policy = backup_policy(db, key)
+        if policy['epoch'] != epoch:
+            raise ValueError('stale backup policy')
+        if db.execute('SELECT 1 FROM running WHERE id=?', (key,)).fetchone():
+            raise RuntimeError('installation in use')
+        if point is None:
+            if keep is None or not 1 <= keep <= 32:
+                raise ValueError('invalid backup limit')
+            if source is not None and (not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', source)
+                                       or source.startswith(('backup.db', 'backup-stage'))):
+                raise ValueError('invalid backup source')
+            policy.update(keep=keep, source=source)
+        else:
+            if not db.execute('SELECT 1 FROM backups WHERE id=? AND point=?', (key, point)).fetchone():
+                raise ValueError('unknown backup')
+            if pin:
+                db.execute('INSERT OR IGNORE INTO backup_pins VALUES (?,?)', (key, point))
+                if db.execute('SELECT count(*) FROM backup_pins WHERE id=?', (key,)).fetchone()[0] > 8:
+                    raise ValueError('backup pin limit')
+            else:
+                db.execute('DELETE FROM backup_pins WHERE id=? AND point=?', (key, point))
+        policy['epoch'] += 1
+        db.execute('INSERT OR REPLACE INTO backup_policy VALUES (?,?,?,?)',
+                   (key, policy['epoch'], policy['keep'], policy['source']))
+        prune_backups(db, key, policy['keep'])
+        return policy
 
 
 def backups(root, key, revision):
     with catalog(root) as db:
         selected(db, key, revision)
-        entries = db.execute('''SELECT point, digest AS sha256, length(data) AS bytes
-                                FROM backups WHERE id=? ORDER BY point DESC''', (key,))
-        return dict(version=document_state(db, key)['version'], keep=BACKUP_LIMIT,
+        entries = db.execute('''SELECT point, digest AS sha256, length(data) AS bytes,
+                                point IN (SELECT point FROM backup_pins WHERE id=?) AS pinned
+                                FROM backups WHERE id=? ORDER BY point DESC''', (key, key))
+        return dict(version=document_state(db, key)['version'], **backup_policy(db, key),
                     entries=[dict(row) for row in entries])
 
 
@@ -461,6 +507,9 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
         row = selected(db, key, revision)
         snapshot = private_settings(db, key)
         document_selection = document_state(db, key)
+        backup = backup_policy(db, key)
+        if backup['source'] and not live_mount:
+            raise ValueError('automatic backup requires --live-mount')
         metadata = {}
         files = read_documents(root, key, document_selection['current'], db, metadata)
         if metadata and not live_mount:
@@ -474,6 +523,8 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
         with catalog(root) as db:
             if selected(db, key, revision) != row:
                 raise RuntimeError('installation changed')
+            if backup_policy(db, key) != backup:
+                raise RuntimeError('backup policy changed during staging')
             if private_settings(db, key) != snapshot or document_state(db, key) != document_selection:
                 raise RuntimeError('settings changed during staging')
             if db.execute('SELECT 1 FROM running').fetchone():
@@ -488,20 +539,27 @@ def launch(root, key, revision, kernel, busybox, *, live_mount=False):
     runner(root / (row['generation'] + '.pack'), row['generation'], row['digest'],
            kernel, busybox, installation=key, reserve=reserve, settings=snapshot[1], documents=files,
            checkpoint=lambda data, settings=None: save_live(root, key, revision, token, data, settings),
-           **({'live_mount': True, 'metadata': metadata} if live_mount else {}))
+           **({'live_mount': True, 'metadata': metadata, 'backup_source': backup['source']} if live_mount else {}))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
-    for action in ('install', 'update', 'rollback', 'run', 'list', 'recover', 'history', 'restore', 'retain', 'backups', 'restore-backup'):
+    for action in ('install', 'update', 'rollback', 'run', 'list', 'recover', 'history', 'restore', 'retain', 'backups', 'restore-backup', 'backup-policy', 'pin-backup', 'unpin-backup'):
         cmd = commands.add_parser(action)
-        if action in ('update', 'rollback', 'run', 'history', 'restore', 'retain', 'backups', 'restore-backup'):
+        if action in ('update', 'rollback', 'run', 'history', 'restore', 'retain', 'backups', 'restore-backup', 'backup-policy', 'pin-backup', 'unpin-backup'):
             cmd.add_argument('key')
             cmd.add_argument('revision', type=int)
         if action == 'history':
             cmd.add_argument('--after', type=int, default=0)
+        if action in ('backup-policy', 'pin-backup', 'unpin-backup'):
+            cmd.add_argument('epoch', type=int)
+            if action == 'backup-policy':
+                cmd.add_argument('keep', type=int)
+                cmd.add_argument('--source')
+            else:
+                cmd.add_argument('point', type=int)
         if action == 'retain':
             cmd.add_argument('version', type=int)
             cmd.add_argument('keep', type=int)
@@ -530,6 +588,8 @@ if __name__ == '__main__':
         print(json.dumps(restore(**args)))
     elif action == 'backups':
         print(json.dumps(backups(**args)))
+    elif action in ('backup-policy', 'pin-backup', 'unpin-backup'):
+        print(json.dumps(configure_backups(**args, pin=action == 'pin-backup')))
     elif action == 'restore-backup':
         print(json.dumps(restore_backup(**args)))
     elif action == 'retain':

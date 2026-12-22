@@ -260,6 +260,12 @@ $bb timeout -s KILL 8 $bb su -s /bin/sh -c '
     cd /tmp/home || exit 125
     exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin HOME=/tmp/home TMPDIR=/tmp /image --appimage-extract-and-run
 ' nobody </dev/null >/dev/null 2>&1 || status=$?
+if test "$status" = 0 && test -x /bin/ozma-backup; then
+    $bb timeout -s KILL 8 $bb su -s /bin/sh -c '
+        cd /tmp/home/Documents || exit 125
+        exec /bin/busybox setpriv --nnp /bin/busybox env -i PATH=/bin TMPDIR=/tmp /bin/ozma-backup
+    ' nobody </dev/null >/dev/null 2>&1 || { echo 'ozma-guest: backup failed'; status=124; }
+fi
 if test "$status" = 0 && test -f /settings && test ! -x /bin/appimage-fuse; then
     if encoded=$($bb timeout -s KILL 2 $bb su -s /bin/sh -c '
         set -eu -o pipefail
@@ -295,7 +301,7 @@ $bb poweroff -f
 '''
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None):
     if os.geteuid() == 0:
         raise PermissionError('run QEMU as an unprivileged user')
     with tempfile.TemporaryDirectory() as tmp:
@@ -320,6 +326,12 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             (root / 'bin/appimage-fuse').chmod(0o755)
             (root / 'metadata').write_text(''.join(f'{k}:{v}\n' for k, v in (metadata or {}).items()))
             (root / 'metadata').chmod(0o600)
+            if backup_source:
+                backup = Path(__file__).resolve().parents[1] / 'target/release/ozma-backup'
+                shutil.copyfile(backup, root / 'bin/ozma-backup')
+                (root / 'bin/ozma-backup').chmod(0o755)
+                (root / 'backup-source').write_text(backup_source)
+                (root / 'backup-source').chmod(0o444)
         elif checkpoint is not None:
             if len(documents or {}) > 8 or sum(map(len, (documents or {}).values())) > 16384:
                 raise ValueError('document set requires --live-mount')
@@ -371,6 +383,8 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         if reserve is not None:
             on_stopped()
         markers = [line for line in result.stdout.splitlines() if line.startswith(b'ozma-guest:')]
+        if b'ozma-guest: backup failed' in markers:
+            raise RuntimeError('application exited successfully but automatic SQLite backup failed')
         if markers != [b'ozma-guest: starting', b'ozma-guest: exit=0']:
             raise RuntimeError(f'guest did not report success: {markers[:2]!r}')
 

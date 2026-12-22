@@ -453,6 +453,53 @@ class Catalog(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'occupied'):
             api['retain'](self.root, self.key, 1, 0, 2)
 
+    def test_backup_policy_pins_and_pruning(self):
+        args = (self.root, self.key, 1)
+        configure = api['configure_backups']
+        for name in ['../test.db', 'backup.db', 'backup-stage-journal', 'a/b', 'x' * 65]:
+            with self.assertRaisesRegex(ValueError, 'source'):
+                configure(*args, 0, keep=4, source=name)
+        for count in [0, 33]:
+            with self.assertRaisesRegex(ValueError, 'limit'):
+                configure(*args, 0, keep=count)
+        configure(*args, 0, keep=10, source='test.db')
+        with api['catalog'](self.root) as db:
+            for point in range(1, 11):
+                db.execute('INSERT INTO backups VALUES (?,?,?,?)', (self.key, point, 'digest', b'data'))
+        for point in range(1, 9):
+            configure(*args, point, point=point, pin=True)
+        with self.assertRaisesRegex(ValueError, 'pin limit'):
+            configure(*args, 9, point=9, pin=True)
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            configure(*args, 8, keep=1)
+        configure(*args, 9, keep=1)
+        listing = api['backups'](*args)
+        self.assertIsNone(listing['source'])
+        self.assertEqual([e['point'] for e in listing['entries']], [10,8,7,6,5,4,3,2,1])
+        self.assertEqual(sum(e['pinned'] for e in listing['entries']), 8)
+        configure(*args, 10, point=1, pin=False)
+        self.assertEqual(len(api['backups'](*args)['entries']), 8)
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES (1,?,?,?)', (self.key, 1, 'a' * 32))
+        with self.assertRaisesRegex(RuntimeError, 'in use'):
+            configure(*args, 11, keep=2)
+
+    def test_backup_policy_staging_race(self):
+        args = (self.root, self.key, 1)
+        api['configure_backups'](*args, 0, keep=3, source='test.db')
+        with self.assertRaisesRegex(ValueError, 'live-mount'):
+            launch(*args, None, None)
+
+        def stale(*unused, reserve, backup_source, **kwargs):
+            self.assertEqual(backup_source, 'test.db')
+            api['configure_backups'](*args, 1, keep=3)
+            reserve()
+
+        with patch('runpy.run_path', return_value={'run': stale}):
+            with self.assertRaisesRegex(RuntimeError, 'backup policy changed'):
+                launch(*args, None, None, live_mount=True)
+        self.assertEqual(api['recover'](self.root), 'idle')
+
     def test_independent_backup_window_and_interrupted_restore(self):
         key = self.key
         other = select(self.root, **self.first)['id']

@@ -50,6 +50,10 @@ class Guest(unittest.TestCase):
                 head = catalog_api['history'](root, key, 1)['current']
                 return catalog_api['read_documents'](root, key, head)
 
+            if not wal:
+                subprocess.run(['sh', Path(__file__).with_name('build-appimage-backup.sh')], check=True)
+                command = ['python3', Path(__file__).with_name('appimage_catalog.py'), root]
+                subprocess.check_output(command + ['backup-policy', key, '1', '0', '2', '--source', 'test.db'])
             with self.assertRaisesRegex(RuntimeError, 'exit=91'):
                 catalog_api['launch'](*args, live_mount=True)
             dirty = documents()
@@ -89,10 +93,16 @@ class Guest(unittest.TestCase):
                 return
             self.assertIn(b'uncommitted', dirty['test.db'])
             self.assertIn(b'committed', dirty['test.db-journal'])
+            self.assertNotIn('backup.db', dirty)
             catalog_api['launch'](*args, live_mount=True)
             clean = documents()
-            self.assertEqual(set(clean), {'test.db'})
+            self.assertEqual(set(clean), {'test.db', 'backup.db'})
+            points = catalog_api['backups'](root, key, 1)
+            self.assertEqual(len(points['entries']), 1)
+            self.assertEqual(points['entries'][0]['sha256'], hashlib.sha256(clean['backup.db']).hexdigest())
             with sqlite3.connect(':memory:') as db:
+                db.deserialize(clean['backup.db'])
+                self.assertEqual(db.execute('SELECT value FROM state').fetchall(), [('recovered',)])
                 db.deserialize(clean['test.db'])
                 self.assertEqual(db.execute('PRAGMA integrity_check').fetchall(), [('ok',)])
                 self.assertEqual(db.execute('SELECT value FROM state').fetchall(), [('recovered',)])
