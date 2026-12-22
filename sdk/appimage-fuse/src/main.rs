@@ -19,6 +19,7 @@ struct Home {
     files: Files,
     next: u64,
     channel: File,
+    sequence: u64,
     failed: bool,
 }
 
@@ -35,7 +36,7 @@ fn name(s: &OsStr) -> Result<String, i32> {
     Ok(n.to_owned())
 }
 
-fn encode(files: &Files) -> Result<Vec<u8>, i32> {
+fn validate(files: &Files) -> Result<(), i32> {
     let mut rows = BTreeMap::new();
     let mut total = 0;
     for (_, (n, data)) in files.range(4..) {
@@ -51,12 +52,49 @@ fn encode(files: &Files) -> Result<Vec<u8>, i32> {
     if settings.len() > 4096 {
         return Err(libc::ENOSPC);
     }
-    let mut out = format!("sync\n@{}\n", hex::encode(settings));
-    for (n, data) in rows {
-        out.push_str(&format!("{n}:{}\n", hex::encode(data)));
+    Ok(())
+}
+
+// Each FUSE mutation changes one inode. Rename can also replace its destination.
+fn delta(before: &Files, after: &Files, seq: u64) -> Result<String, i32> {
+    validate(after)?;
+    for (&id, (n, data)) in after {
+        let Some((old_name, old)) = before.get(&id) else {
+            return Ok(format!("{seq}:create:{n}\n"));
+        };
+        if n != old_name {
+            return Ok(format!("{seq}:rename:{old_name}:{n}\n"));
+        }
+        if old == data {
+            continue;
+        }
+        let key = if id == SETTINGS { "@" } else { n.as_str() };
+        // Resize zero-fills extensions, so sparse writes need no gap payload.
+        let mut base = old.clone();
+        base.resize(data.len(), 0);
+        let mut changed = base
+            .iter()
+            .zip(data)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b);
+        let bytes = if let Some((first, _)) = changed.next() {
+            let last = changed.next_back().map_or(first, |(i, _)| i);
+            (first, hex::encode(&data[first..=last]))
+        } else {
+            (0, String::new())
+        };
+        return Ok(format!(
+            "{seq}:patch:{key}:{}:{}:{}\n",
+            data.len(),
+            bytes.0,
+            bytes.1
+        ));
     }
-    out.push_str(".\n");
-    Ok(out.into_bytes())
+    let (_, (n, _)) = before
+        .iter()
+        .find(|(id, _)| !after.contains_key(id))
+        .ok_or(libc::EINVAL)?;
+    Ok(format!("{seq}:delete:{n}\n"))
 }
 
 impl Home {
@@ -67,11 +105,11 @@ impl Home {
         if self.files == files {
             return Ok(());
         }
-        let frame = encode(&files)?;
+        let frame = delta(&self.files, &files, self.sequence)?;
         let mut ack = [0; 10];
         if self
             .channel
-            .write_all(&frame)
+            .write_all(frame.as_bytes())
             .and_then(|_| self.channel.read_exact(&mut ack))
             .is_err()
             || &ack != b"committed\n"
@@ -80,6 +118,7 @@ impl Home {
             return Err(libc::EIO);
         }
         self.files = files;
+        self.sequence += 1;
         Ok(())
     }
     fn find(&self, parent: u64, n: &OsStr) -> Option<u64> {
@@ -330,7 +369,7 @@ fn main() -> std::io::Result<()> {
         files.insert(next, (n, fs::read(entry.path())?));
         next += 1;
     }
-    encode(&files).map_err(std::io::Error::from_raw_os_error)?;
+    validate(&files).map_err(std::io::Error::from_raw_os_error)?;
     let channel = OpenOptions::new()
         .read(true)
         .write(true)
@@ -340,6 +379,7 @@ fn main() -> std::io::Result<()> {
             files,
             next,
             channel,
+            sequence: 1,
             failed: false,
         },
         "/tmp/home",
@@ -358,13 +398,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshot_is_sorted_and_binary_safe() {
-        let files = Files::from([
+    fn tiny_edit_and_rename_do_not_resend_payload() {
+        let mut files = Files::from([
             (SETTINGS, ("ozma-state".into(), vec![255])),
             (4, ("z".into(), vec![])),
-            (5, ("a".into(), vec![0, 10])),
+            (5, ("a".into(), vec![10; LIMIT])),
         ]);
-        assert_eq!(encode(&files).unwrap(), b"sync\n@ff\na:000a\nz:\n.\n");
+        let mut next = files.clone();
+        next.get_mut(&5).unwrap().1[32768] = 255;
+        assert_eq!(
+            delta(&files, &next, 1).unwrap(),
+            "1:patch:a:65536:32768:ff\n"
+        );
+        files.clone_from(&next);
+        files.remove(&4);
+        files.get_mut(&5).unwrap().0 = "z".into();
+        assert_eq!(delta(&next, &files, 2).unwrap(), "2:rename:a:z\n");
     }
 
     #[test]
@@ -376,13 +425,13 @@ mod tests {
         for id in 5..36 {
             files.insert(id, (id.to_string(), vec![]));
         }
-        assert!(encode(&files).is_ok());
+        assert!(validate(&files).is_ok());
         for id in [SETTINGS, 5] {
             files.get_mut(&id).unwrap().1.push(0);
-            assert_eq!(encode(&files), Err(libc::ENOSPC));
+            assert_eq!(validate(&files), Err(libc::ENOSPC));
             files.get_mut(&id).unwrap().1.clear();
         }
         files.insert(36, ("extra".into(), vec![]));
-        assert_eq!(encode(&files), Err(libc::ENOSPC));
+        assert_eq!(validate(&files), Err(libc::ENOSPC));
     }
 }

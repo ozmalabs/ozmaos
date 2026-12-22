@@ -77,8 +77,12 @@ rules below). Use `/tmp` for scratch space. The default runner refuses a
 selected snapshot that exceeds its smaller limits.
 
 Create, write, truncate, rename within Documents and unlink use ordinary file
-operations. Each changed operation sends the whole view over the private serial
-channel. The host records a pending request, publishes changed documents to
+operations. Rebuild the guest helper and update the launcher together: the
+live channel now carries numbered operations. Create, rename and delete send
+names only. Writes send the resulting length, offset and one changed byte
+range; extensions are zero-filled. The host starts from the same staged view
+as the guest, rejects unexpected sequence numbers and validates the resulting
+quotas. It reconstructs the snapshot, records a pending request, publishes changed documents to
 OzmaFS and commits the selection and settings together before replying. The
 guest serves reads from the acknowledged view. A failed application retains
 acknowledged changes. Truncating and then writing can publish an intermediate
@@ -89,7 +93,8 @@ history after stop recovery. Restoring documents leaves settings alone.
 This development mount has one writer and no external refresh, subdirectories,
 open-unlinked file support, persistent metadata or database compatibility
 guarantee. Large or frequent writes can exhaust the watchdog or retained
-history. The default snapshot mode described below remains available without
+history. The transfer optimization does not reduce the size of stored snapshots.
+The default snapshot mode described below remains available without
 FUSE.
 
 ### Per-installation settings (default mode)

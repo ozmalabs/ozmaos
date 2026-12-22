@@ -18,14 +18,36 @@ serve_saves = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py'
 
 class SaveProtocol(unittest.TestCase):
     def test_mount_frames_are_scoped_and_bounded(self):
-        for request in [b'save\n.\n', b'sync\n@a\n.\n', b'sync\n@' + b'ff' * 4097 + b'\n.\n',
-                        b'sync\n@\n' + b''.join(f'a{i}:00\n'.encode() for i in range(33)) + b'.\n']:
+        for request in [b'save\n.\n', b'sync\n@a\n.\n', b'1:patch:@:4097:0:\n',
+                        b'1:create:../bad\n', b'1:delete:@\n', b'1:patch:a:1:0:0\n',
+                        b'1:patch:a:1:1:ff\n', b'1:patch:a:65536:0:\n', b'1:create:extra\n',
+                        b'1:rename:a:../b\n', b'1:rename:a:@\n', b'1:patch:missing:1:0:ff\n',
+                        b'2:delete:a\n', b'1:delete:a']:
             server, client = socket.socketpair()
             with server, client:
                 client.sendall(request)
                 client.shutdown(socket.SHUT_WR)
                 with self.assertRaises(ValueError):
-                    serve_saves(server, lambda *_: self.fail('unexpected write'), True)
+                    files = {'a': b'', **{str(i): b'x' for i in range(31)}}
+                    serve_saves(server, lambda *_: self.fail('unexpected write'), True, files)
+
+    def test_incremental_mount_reconstructs_and_rejects_replay(self):
+        server, client = socket.socketpair()
+        with server, client:
+            client.sendall(b'1:patch:a:5:4:ff\n2:patch:@:1:0:00\n3:rename:a:b\n'
+                           b'4:patch:b:1:0:\n5:delete:b\n5:create:replay\n')
+            client.shutdown(socket.SHUT_WR)
+            calls = []
+            original = {'a': b'x', 'b': b'y'}
+            with self.assertRaisesRegex(ValueError, 'sequence'):
+                serve_saves(server, lambda *args: calls.append(args), True, original, b's')
+            self.assertEqual(original, {'a': b'x', 'b': b'y'})
+            self.assertEqual(calls, [(b'a:78000000ff\nb:79\n', b's'),
+                                     (b'a:78000000ff\nb:79\n', b'\0'),
+                                     (b'b:78000000ff\n', b'\0'), (b'b:78\n', b'\0'), (b'', b'\0')])
+            server.shutdown(socket.SHUT_WR)
+            with client.makefile('rb') as replies:
+                self.assertEqual(replies.read(), b'committed\n' * 5)
 
     def test_invalid_or_unscoped_input_never_commits(self):
         for request in [b'save other\n.\n', b'save\n../other:00\n.\n', b'save\na:0\n.\n',

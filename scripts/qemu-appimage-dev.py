@@ -43,20 +43,66 @@ test "$result" = committed
 '''
 
 
-def serve_saves(conn, checkpoint, live_mount=False):
+def apply_delta(line, sequence, documents, settings):
+    if not line.endswith(b'\n'):
+        raise ValueError('incomplete mutation')
+    fields = line[:-1].decode('ascii').split(':', 5)
+    if len(fields) < 3 or fields[0] != str(sequence):
+        raise ValueError('unexpected mutation sequence')
+    _, op, name, *args = fields
+    files = documents.copy()
+    valid = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}').fullmatch
+    if not valid(name) and not (name == '@' and op == 'patch'):
+        raise ValueError('invalid mutation target')
+    if op == 'create' and not args and name not in files:
+        files[name] = b''
+    elif op == 'delete' and not args and name in files:
+        del files[name]
+    elif op == 'rename' and len(args) == 1 and valid(args[0]) and name in files:
+        files[args[0]] = files.pop(name)
+    elif op == 'patch' and len(args) == 3 and (name == '@' or name in files):
+        length, offset, data = args
+        if not all(re.fullmatch('[0-9]{1,5}', n) for n in (length, offset)):
+            raise ValueError('invalid patch range')
+        length, offset = int(length), int(offset)
+        if (length > (4096 if name == '@' else 65536) or offset + len(data) // 2 > length
+                or len(data) % 2 or not re.fullmatch('[0-9a-f]*', data)):
+            raise ValueError('invalid patch data')
+        base = settings if name == '@' else files[name]
+        value = bytearray(base[:length].ljust(length, b'\0'))
+        value[offset:offset + len(data) // 2] = bytes.fromhex(data)
+        if name == '@':
+            settings = bytes(value)
+        else:
+            files[name] = bytes(value)
+    else:
+        raise ValueError('invalid mutation')
+    if len(files) > 32 or sum(map(len, files.values())) > 65536:
+        raise ValueError('document quota exceeded')
+    return files, settings
+
+
+def serve_saves(conn, checkpoint, live_mount=False, documents=None, settings=b''):
     with conn.makefile('rb') as stream:
+        sequence = 1
         while True:
+            if live_mount:
+                line = stream.readline(2 * 65536 + 128)
+                if not line:
+                    return
+                files, value = apply_delta(line, sequence, documents or {}, settings)
+                snapshot = ''.join(f'{k}:{files[k].hex()}\n' for k in sorted(files)).encode('ascii')
+                checkpoint(snapshot, value)
+                documents, settings = files, value
+                sequence += 1
+                conn.sendall(b'committed\n')
+                continue
             start = stream.readline(6)
             if not start:
                 return
-            if start != (b'sync\n' if live_mount else b'save\n'):
+            if start != b'save\n':
                 raise ValueError('invalid save request')
-            if live_mount:
-                value = stream.readline(8195)
-                if not re.fullmatch(rb'@(?:[0-9a-f]{2}){0,4096}\n', value):
-                    raise ValueError('invalid settings')
-                settings = bytes.fromhex(value[1:-1].decode('ascii'))
-            limit = 65536 if live_mount else 16384
+            limit = 16384
             rows = {}
             size = 0
             while True:
@@ -68,19 +114,16 @@ def serve_saves(conn, checkpoint, live_mount=False):
                     raise ValueError('invalid document')
                 name, data = match.groups()
                 size += len(data)
-                if name in rows or len(rows) >= (32 if live_mount else 8) or len(data) % 2 or size > limit * 2:
+                if name in rows or len(rows) >= 8 or len(data) % 2 or size > limit * 2:
                     raise ValueError('invalid document set')
                 rows[name] = line
             snapshot = b''.join(rows[k] for k in sorted(rows))
-            if live_mount:
-                checkpoint(snapshot, settings)
-            else:
-                checkpoint(snapshot)
+            checkpoint(snapshot)
             conn.sendall(b'committed\n')
 
 
 @contextmanager
-def save_channel(tmp, checkpoint, live_mount=False):
+def save_channel(tmp, checkpoint, live_mount=False, documents=None, settings=None):
     if checkpoint is None:
         yield
         return
@@ -99,7 +142,7 @@ def save_channel(tmp, checkpoint, live_mount=False):
                 with conn:
                     conn.settimeout(65)
                     try:
-                        serve_saves(conn, checkpoint, live_mount)
+                        serve_saves(conn, checkpoint, live_mount, documents, settings)
                     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
                         if live_mount:
                             try:
@@ -251,7 +294,7 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         command = [manager, local_qemu, local_kernel, archive, tmp]
         if installation is not None:
             command.append(installation)
-        with save_channel(tmp, checkpoint, live_mount):
+        with save_channel(tmp, checkpoint, live_mount, documents, settings):
             if reserve is not None:
                 receipt_args, on_stopped = reserve()
                 command.extend(receipt_args)
