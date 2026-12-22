@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -20,6 +21,59 @@ catalog_api = runpy.run_path(str(Path(__file__).with_name('appimage_catalog.py')
 @unittest.skipUnless(all(os.getenv(k) for k in ('APPIMAGE_TEST_RUNTIME', 'OZMA_KERNEL', 'OZMA_BUSYBOX')),
                      'requires trusted x86-64 kernel, static BusyBox and AppImage runtime')
 class Guest(unittest.TestCase):
+    @unittest.skipUnless(os.getenv('OZMA_TEST_CGROUP_ROOT'), 'requires cgroup delegation')
+    def test_health_restart_display_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            tree = work / 'AppDir'
+            tree.mkdir()
+            script = tree / 'AppRun'
+            script.write_text('''#!/bin/sh
+set -eu
+if test -e "$HOME/Documents/saved"; then
+    /bin/ozma-ready
+    /bin/ozma-heartbeat
+    exit 0
+fi
+/bin/busybox head -c 192000 /dev/zero > /tmp/rgb
+/bin/ozma-frame /tmp/rgb
+test "$(/bin/ozma-input)" = 'key down A' || exit 125
+printf saved > "$HOME/Documents/saved"
+/bin/ozma-save
+/bin/ozma-ready
+/bin/ozma-heartbeat
+/bin/ozma-wait-stop
+''')
+            script.chmod(0o755)
+            subprocess.run(['mksquashfs', tree, work / 'fs', '-quiet', '-no-progress', '-processors', '1'], check=True)
+            image = work / 'app'
+            image.write_bytes(Path(os.environ['APPIMAGE_TEST_RUNTIME']).read_bytes() + (work / 'fs').read_bytes())
+            digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            pack = work / 'pack'
+            generation = import_appimage(image, pack, sha256=digest, architecture='x86_64')['generation']
+            root = work / 'catalog'
+            key = catalog_api['select'](root, source=pack, generation=generation, digest=digest)['id']
+            display = work / 'display'
+            display.mkdir(mode=0o700)
+            catalog_api['set_health'](root, key, 1, 0, 1, 2, True)
+            catalog_api['set_restart'](root, key, 1, 0, 1, 1)
+            spawn = subprocess.run
+            def send_input(args, **kwargs):
+                if len(args) > 5 and args[1] == '-I' and Path(args[5]).name == 'appimage-guest':
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                        sender.sendto(b'key down A\n', str(display / 'input.sock'))
+                return spawn(args, **kwargs)
+            with patch('subprocess.run', side_effect=send_input):
+                result = catalog_api['supervise'](root, key, 1, os.environ['OZMA_KERNEL'], os.environ['OZMA_BUSYBOX'],
+                                                  cgroup_root=os.environ['OZMA_TEST_CGROUP_ROOT'], display_dir=display)
+            self.assertEqual((result['attempts'], result['status']), (2, 'success'))
+            self.assertEqual((display / 'frame.ppm').read_bytes(), b'P6\n320 200\n255\n' + bytes(192000))
+            last, first = catalog_api['telemetry_history'](root, key, 1)
+            self.assertTrue(first['health_stop'])
+            self.assertFalse(last['health_stop'])
+            self.assertGreater(first['heartbeat_at'], first['ready_at'])
+            self.assertIn('health-stop', [e['event'] for e in catalog_api['lifecycle_log'](root, key, 1)])
+
     @unittest.skipUnless(os.getenv('OZMA_TEST_CGROUP_ROOT'),
                          'requires delegated cgroup-v2 root for real QEMU integration')
     def test_supervised_restart_after_saved_marker(self):
@@ -66,6 +120,26 @@ exit 42
             self.assertIsNone(history[1]['ready_at'])
             self.assertGreaterEqual(history[0]['ready_at'], history[0]['started_at'])
             self.assertEqual(catalog_api['recover'](root), 'idle')
+            if os.getenv('OZMA_TEST_SERVICE'):
+                import time
+                catalog_api['manage'](root, key, 1, enabled=True)
+                scripts = Path(__file__).resolve().parent
+                proc = subprocess.Popen([scripts.parent / 'target/release/ozmad', '--appimage-service',
+                                         scripts / 'appimage_catalog.py', root, os.environ['OZMA_KERNEL'],
+                                         os.environ['OZMA_BUSYBOX'], delegation])
+                try:
+                    deadline = time.monotonic() + 65
+                    while time.monotonic() < deadline and proc.poll() is None:
+                        state = catalog_api['managed'](root)[0]['state']
+                        if state not in ('queued', 'launching'):
+                            break
+                        time.sleep(0.25)
+                    self.assertEqual(catalog_api['managed'](root)[0]['state'], 'success')
+                finally:
+                    proc.terminate()
+                    proc.wait(timeout=15)
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(len(catalog_api['telemetry_history'](root, key, 1)), 3)
 
     @unittest.skipUnless(os.getenv('OZMA_TEST_CGROUP_ROOT'),
                          'requires delegated cgroup-v2 root for real QEMU integration')

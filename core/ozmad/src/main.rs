@@ -44,6 +44,29 @@ const SUPERVISOR_RESTART_LIMIT: u32 = 5;
 const BASE_BACKOFF_MS: u64 = 250;
 
 fn main() {
+    // Explicit development mode only. Never run a user-supplied launcher as init or root.
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--appimage-service")) {
+        use std::os::unix::process::CommandExt;
+        if unsafe {
+            libc::getpid() == 1 || libc::geteuid() == 0 || libc::getuid() != libc::geteuid()
+        } {
+            eprintln!("AppImage service requires an unprivileged user");
+            std::process::exit(2);
+        }
+        let args: Vec<_> = env::args_os().skip(2).collect();
+        let [script, catalog, kernel, busybox, delegation] = args.as_slice() else {
+            eprintln!("expected CATALOG_SCRIPT CATALOG KERNEL BUSYBOX CGROUP_ROOT");
+            std::process::exit(2);
+        };
+        let error = std::process::Command::new("/usr/bin/python3")
+            .arg(script)
+            .arg(catalog)
+            .arg("serve")
+            .args([kernel, busybox, delegation])
+            .exec();
+        eprintln!("cannot start AppImage service: {error}");
+        std::process::exit(1);
+    }
     if unsafe { libc::getpid() } == 1 && env::var_os("OZMA_TEST_WRAPPER").is_none() {
         if env::var_os("OZMA_SKIP_MOUNTS").is_none() {
             if let Err(error) = mount_early_filesystems() {

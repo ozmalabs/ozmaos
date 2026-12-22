@@ -3,6 +3,7 @@
 import argparse
 import os
 import re
+import runpy
 from pathlib import Path
 import shutil
 import socket
@@ -15,6 +16,8 @@ from contextlib import contextmanager
 
 from ozma_sdk import Package
 from ozma_sdk.ozmapack_appimage import stage_guest_image
+
+graphics = runpy.run_path(str(Path(__file__).with_name('appimage_graphics.py')))
 
 
 class GuestExit(RuntimeError):
@@ -348,8 +351,8 @@ def share_channel(tmp, writable, shared_commit, shared_refresh=None):
 
 
 @contextmanager
-def stop_channel(tmp, requested, ready_notify=None):
-    if requested is None:
+def stop_channel(tmp, requested, ready_notify=None, heartbeat_notify=None):
+    if requested is None and ready_notify is None and heartbeat_notify is None:
         yield
         return
     done = threading.Event()
@@ -369,10 +372,13 @@ def stop_channel(tmp, requested, ready_notify=None):
                     # Read bounded, newline-terminated control messages.
                     ready = b''
                     notified = False
+                    app_ready = False
                     while not done.is_set():
                         try:
                             data = conn.recv(1)
                         except TimeoutError:
+                            if app_ready and requested is not None:
+                                requested()  # Evaluate health even before the cooperative wait.
                             continue
                         except OSError:
                             return
@@ -382,11 +388,21 @@ def stop_channel(tmp, requested, ready_notify=None):
                         if len(ready) > 11:
                             return
                         if ready.endswith(b'\n'):
-                            if ready == b'app-ready\n' and ready_notify is not None:
+                            if ready == b'app-ready\n' and (ready_notify is not None or heartbeat_notify is not None):
                                 try:
                                     if not notified:
-                                        ready_notify()
+                                        if ready_notify is not None:
+                                            ready_notify()
                                         notified = True
+                                    app_ready = True
+                                    conn.sendall(b'accepted\n')
+                                except (RuntimeError, ValueError, sqlite3.Error, OSError):
+                                    return
+                                ready = b''
+                                continue
+                            if ready == b'heartbeat\n' and app_ready and heartbeat_notify is not None:
+                                try:
+                                    heartbeat_notify()
                                     conn.sendall(b'accepted\n')
                                 except (RuntimeError, ValueError, sqlite3.Error, OSError):
                                     return
@@ -395,9 +411,10 @@ def stop_channel(tmp, requested, ready_notify=None):
                             if ready == b'ready\n':
                                 break
                             return
-                        if not (b'app-ready\n'.startswith(ready) or b'ready\n'.startswith(ready)):
+                        if not any(message.startswith(ready) for message in
+                                   (b'app-ready\n', b'ready\n', b'heartbeat\n')):
                             return
-                    while not done.wait(0.1):
+                    while requested is not None and not done.wait(0.1):
                         if requested():
                             try:
                                 conn.sendall(b'stop\n')
@@ -405,7 +422,7 @@ def stop_channel(tmp, requested, ready_notify=None):
                                 return
                             done.wait()
                             return
-                return
+                continue
 
         worker = threading.Thread(target=broker, name='appimage-stop')
         worker.start()
@@ -434,6 +451,15 @@ test "$command" = stop
 '''
 
 
+HEARTBEAT = '''#!/bin/sh
+set -eu
+exec 3<>/dev/ttyS3
+printf 'heartbeat\\n' >&3
+IFS= read -r -t 3 response <&3
+test "$response" = accepted
+'''
+
+
 INIT = '''#!/bin/sh
 set -eu
 bb=/bin/busybox
@@ -445,7 +471,7 @@ if test -x /bin/ozma-save || test -x /bin/appimage-fuse || test -x /bin/ozma-sha
     $bb chmod 600 /dev/ttyS1
     if test -x /bin/ozma-save; then $bb chown 65534:65534 /dev/ttyS1; fi
 fi
-if test -x /bin/ozma-share-save; then
+if test -x /bin/ozma-share-save || test -x /bin/ozma-frame; then
     $bb stty -F /dev/ttyS2 raw -echo 115200 min 0 time 40
     $bb chmod 600 /dev/ttyS2
     $bb chown 65534:65534 /dev/ttyS2
@@ -540,7 +566,9 @@ def staging_parent():
     return parent
 
 
-def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None):
+def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, reserve=None, settings=None, documents=None, checkpoint=None, live_mount=False, metadata=None, backup_source=None, quota=65536, shared=None, writable=None, shared_commit=None, shared_refresh=None, memory_mib=512, vcpus=1, guest_group=None, stop_requested=None, ready_notify=None, heartbeat_notify=None, display_dir=None):
+    if display_dir is not None and writable:
+        raise ValueError('display and writable shares both require ttyS2')
     if type(memory_mib) is not int or memory_mib not in (512, 768, 1024):
         raise ValueError('memory_mib must be 512, 768, or 1024')
     if type(vcpus) is not int or vcpus not in (1, 2):
@@ -577,12 +605,20 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
         (root / 'etc/passwd').write_text('root:x:0:0:root:/:/bin/sh\nnobody:x:65534:65534:nobody:/tmp/home:/bin/sh\n')
         (root / 'etc/group').write_text('root:x:0:\nnogroup:x:65534:\n')
         (root / 'init').write_text(INIT)
+        if display_dir is not None:
+            for helper in ('frame', 'input'):
+                path = root / ('bin/ozma-' + helper)
+                path.write_text(graphics[helper.upper()])
+                path.chmod(0o755)
         if stop_requested is not None:
             (root / 'bin/ozma-wait-stop').write_text(WAIT_STOP)
             (root / 'bin/ozma-wait-stop').chmod(0o755)
-        if ready_notify is not None:
+        if ready_notify is not None or heartbeat_notify is not None:
             (root / 'bin/ozma-ready').write_text(APP_READY)
             (root / 'bin/ozma-ready').chmod(0o755)
+        if heartbeat_notify is not None:
+            (root / 'bin/ozma-heartbeat').write_text(HEARTBEAT)
+            (root / 'bin/ozma-heartbeat').chmod(0o755)
         if live_mount:
             if checkpoint is None or settings is None:
                 raise ValueError('live mount requires catalog')
@@ -655,7 +691,8 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             command[1:1] = ['--memory-mib', str(memory_mib), '--vcpus', str(vcpus)]
         if installation is not None:
             command.append(installation)
-        with save_channel(tmp, checkpoint, live_mount, documents, settings, metadata, quota), share_channel(tmp, writable, shared_commit, shared_refresh):
+        with (save_channel(tmp, checkpoint, live_mount, documents, settings, metadata, quota),
+              share_channel(tmp, writable, shared_commit, shared_refresh), graphics['display_channel'](tmp, display_dir)):
             if reserve is not None:
                 receipt_args, on_stopped = reserve()
                 command.extend(receipt_args)
@@ -664,7 +701,7 @@ def run(pack_path, generation, sha256, kernel, busybox, *, installation=None, re
             if guest_group is not None:
                 leaf, inode = guest_group
                 command[:0] = [sys.executable, '-I', Path(__file__).with_name('appimage_cgroup.py'), leaf, str(inode)]
-            with stop_channel(tmp, stop_requested, ready_notify):
+            with stop_channel(tmp, stop_requested, ready_notify, heartbeat_notify):
                 result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, check=True)
         if reserve is not None:
             on_stopped()

@@ -946,6 +946,92 @@ launches remain available. Policy and suspension follow retained installation
 data; deleting data removes them. A supervisor process that exits during
 backoff does not resume automatically.
 
+### Heartbeats and cooperative health recovery
+
+Read the independent health epoch with `health-policy ID REVISION`. Configure
+the expected heartbeat interval and timeout in seconds while idle:
+
+```sh
+python3 scripts/appimage_catalog.py "$CATALOG" set-health "$ID" "$INSTALL_REVISION" "$HEALTH_EPOCH" 1 3 --restart
+python3 scripts/appimage_catalog.py "$CATALOG" lifecycle-log "$ID" "$INSTALL_REVISION"
+```
+
+Use 1 ≤ interval < timeout ≤ 60, or `0 0` without `--restart` to disable.
+Monitoring requires a delegated cgroup. Call `/bin/ozma-ready` first, then
+`/bin/ozma-heartbeat` periodically from the application loop. Both wait for
+acknowledgements. Calls must be serialized. `/bin/ozma-wait-stop` takes over
+ttyS3 until shutdown; stop sending heartbeats before calling it. `executions`
+reports `starting` until ready, `healthy` following readiness or a heartbeat,
+`degraded` after one interval, `unresponsive` at timeout and `stopping` after
+a request. Times use the host wall clock. An app that never announces readiness
+remains `starting`. These cooperative signals cannot detect every failure.
+
+With `--restart`, a positive restart budget and `supervise`, missing a
+heartbeat after readiness queues a cooperative stop. The app must reach its
+stop helper and exit normally for a health retry. No automated kill occurs.
+An operator stop overrides a health retry. The ordinary watchdog and restart
+limits still apply. The latest 128 lifecycle events per installation include
+reservations, readiness, resumed heartbeats, stop requests, releases and
+retry decisions. They are plaintext operational metadata. `telemetry-history`
+includes the last heartbeat and whether health requested shutdown.
+
+### Development user service and reboot reconciliation
+
+Build `cargo build --locked --release -p ozmad --bin ozmad --example appimage-guest`.
+The non-root `ozmad --appimage-service` entry point replaces itself with the
+catalog supervisor using `/usr/bin/python3`. It does not change PID 1. Use
+an existing delegation or install the example `scripts/ozma-appimage.service`
+as a user unit. For the unit, create `~/.config/ozma/appimage.env` with
+absolute paths for `OZMAD`, `CATALOG_SCRIPT`, `CATALOG`, `KERNEL`, `BUSYBOX`
+and `PYTHONPATH` (SDK Python directory). Supply any existing catalog key and
+pool settings too. The unit's `auto` mode requires an exclusive delegated
+systemd service. It creates a launcher child and enables cpu, memory and pids.
+
+```sh
+systemctl --user enable --now ozma-appimage.service
+python3 scripts/appimage_catalog.py "$CATALOG" enable-service "$ID" "$INSTALL_REVISION" --approve-dev-guest
+python3 scripts/appimage_catalog.py "$CATALOG" managed
+python3 scripts/appimage_catalog.py "$CATALOG" disable-service "$ID" "$INSTALL_REVISION"
+```
+
+Only approve trusted fixtures. Enabling queues a run now and once per future
+user-service boot; add `--live-mount` if required. The service runs one job
+at a time, respects retry suspension, and locks out a second service for the
+catalog. Disabling cancels future runs, not the active guest. Updates, rollback
+and uninstall remove approval. Re-enable to requeue a completed or interrupted
+job on the same boot. On startup only service-owned holds with a matching
+machine ID and a different Linux boot ID qualify for reboot reconciliation.
+Pending checkpoints and existing receipts are processed; old kernel groups
+are never targeted. This assumes a trusted, non-cloned host and local storage.
+Same-boot receiptless failures retain their holds. The unit starts with the
+user manager; unattended pre-login startup is not configured here.
+
+### Local display and operator console
+
+Use Tk on the host. Start the viewer in one terminal and add `--display-dir`
+to a catalog `run` or `supervise` command in another. Use a fresh, private
+directory for each session. Remove it after closing the viewer; the final
+frame remains there as plaintext.
+
+```sh
+mkdir -m 700 "$DISPLAY_DIR"
+python3 scripts/appimage_display.py "$DISPLAY_DIR"
+python3 scripts/appimage_catalog.py "$CATALOG" run "$ID" "$INSTALL_REVISION" "$KERNEL" "$BUSYBOX" --approve-dev-guest --display-dir "$DISPLAY_DIR"
+```
+
+Guest helpers on ttyS2 accept `/bin/ozma-frame FILE` for exactly 320×200
+packed RGB bytes (192,000 bytes) and `/bin/ozma-input` for one queued
+`key down|up KEYSYM`, `mouse X Y MASK` or `none` line. The viewer samples
+the latest frame every 100 ms at 2× scale. Input is best effort. Writable
+shares also require ttyS2 and cannot coexist with this prototype. This is
+a cooperative framebuffer interface, without Wayland, X11 or clipboard support.
+
+`python3 scripts/appimage_manager.py "$CATALOG"` opens a separate local
+console to inspect jobs, health and memory, queue or disable snapshot-mode
+service launches, request stops and grant or revoke document permissions.
+The console uses the same catalog CLI, local account and environment. It
+does not install applications or confer additional privileges.
+
 ### Slot recovery
 
 SQLite serializes selection and reserves a free guest slot after staging.

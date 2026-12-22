@@ -18,6 +18,18 @@ serve_saves = runpy.run_path(str(Path(__file__).with_name('qemu-appimage-dev.py'
 
 
 class SaveProtocol(unittest.TestCase):
+    def test_heartbeat_order_and_repeat(self):
+        channel = serve_saves.__globals__['stop_channel']
+        signals = []
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp, channel(
+                tmp, lambda: True, lambda: signals.append('ready'), lambda: signals.append('beat')), socket.socket(socket.AF_UNIX) as guest:
+            guest.settimeout(2)
+            guest.connect(str(Path(tmp) / 'stop.sock'))
+            with guest.makefile('rb') as stream:
+                guest.sendall(b'app-ready\nheartbeat\nheartbeat\nready\n')
+                self.assertEqual([stream.readline() for _ in range(4)], [b'accepted\n'] * 3 + [b'stop\n'])
+            self.assertEqual(signals, ['ready', 'beat', 'beat'])
+
     def test_readiness_then_stop_and_legacy_stop(self):
         channel = serve_saves.__globals__['stop_channel']
         for reports in (0, 2):
@@ -563,6 +575,7 @@ class Catalog(unittest.TestCase):
         self.assertEqual(set(row), {
             'id', 'revision', 'slot', 'execution_id', 'constrained', 'supervised', 'stats',
             'stop_requested', 'deadline', 'overdue', 'started_at', 'ready_at', 'phase',
+            'health', 'heartbeat_at',
         })
         self.assertEqual((row['id'], row['revision'], row['slot']), (self.key, 1, 1))
         self.assertRegex(row['execution_id'], r'^[0-9a-f]{32}$')
@@ -576,6 +589,8 @@ class Catalog(unittest.TestCase):
         self.assertIsInstance(row['started_at'], (int, float))
         self.assertIsNone(row['ready_at'])
         self.assertEqual(row['phase'], 'running')
+        self.assertEqual(row['health'], 'disabled')
+        self.assertIsNone(row['heartbeat_at'])
         with self.assertRaisesRegex(RuntimeError, 'constrain|cgroup'):
             request_stop(self.root, self.key, 1, row['execution_id'])
 
@@ -677,6 +692,102 @@ class Catalog(unittest.TestCase):
         self.assertEqual((sample['started_at'], sample['ready_at']), (100, 100))
         with self.assertRaisesRegex(RuntimeError, 'released|execution|reservation'):
             ready_notify()
+
+    def test_health_policy_and_execution_heartbeat_states(self):
+        set_health = api['set_health']
+        health_policy = api['health_policy']
+        args = self.root, self.key, 1
+        expected = {'epoch': 0, 'interval': 0, 'timeout': 0, 'restart': False}
+        self.assertEqual(health_policy(*args), expected)
+        self.assertEqual(set_health(*args, 0, 5, 10), {
+            'epoch': 1, 'interval': 5, 'timeout': 10, 'restart': False,
+        })
+        self.assertEqual(health_policy(*args), {
+            'epoch': 1, 'interval': 5, 'timeout': 10, 'restart': False,
+        })
+        for interval, timeout, restart in [(0, 0, True), (0, 10, False), (5, 5, False),
+                                           (5, 61, False), (True, 10, False),
+                                           (5, 10, 1), (1.5, 10, False)]:
+            with self.subTest(interval=interval, timeout=timeout, restart=restart):
+                with self.assertRaises(ValueError):
+                    set_health(*args, 1, interval, timeout, restart)
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            set_health(*args, 0, 5, 10)
+
+        now = [100]
+        held = {}
+
+        def reserve_runner(*unused, installation, reserve, ready_notify, heartbeat_notify, **kwargs):
+            lease, release = reserve()
+            held[installation] = lease, release, ready_notify, heartbeat_notify
+            with patch('time.time', side_effect=lambda: now[0]):
+                row, = api['executions'](self.root)
+                self.assertEqual((row['health'], row['heartbeat_at']), ('starting', None))
+                with self.assertRaisesRegex(RuntimeError, 'ready'):
+                    heartbeat_notify()
+                ready_notify()
+                row, = api['executions'](self.root)
+                self.assertEqual((row['health'], row['heartbeat_at']), ('healthy', 100))
+                now[0] = 105
+                self.assertEqual(api['executions'](self.root)[0]['health'], 'degraded')
+                now[0] = 110
+                self.assertEqual(api['executions'](self.root)[0]['health'], 'unresponsive')
+                heartbeat_notify()
+                row, = api['executions'](self.root)
+                self.assertEqual((row['health'], row['heartbeat_at']), ('healthy', 110))
+                api['request_stop'](self.root, self.key, 1, row['execution_id'])
+                self.assertEqual(api['executions'](self.root)[0]['health'], 'stopping')
+
+        with patch('time.time', return_value=100), patch('runpy.run_path', return_value={'run': reserve_runner}), patch.dict(
+                api['groups'], create=lambda *unused: (self.work, self.work.stat().st_ino), verify=lambda *unused: None):
+            launch(*args, None, None, cgroup_root=self.work)
+
+    def test_operator_stop_overrides_health_retry(self):
+        args = self.root, self.key, 1
+        api['set_health'](*args, 0, 1, 2, True)
+        token, execution = 'd' * 32, 'e' * 32
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES(1,?,?,?)', (self.key, 1, token))
+            db.execute('INSERT INTO guest_groups VALUES(?,?,?)', (token, str(self.work), self.work.stat().st_ino))
+            db.execute('''INSERT INTO execution_control(token,execution_id,supervised,started_at,ready_at,heartbeat_at)
+                          VALUES(?,?,1,10,11,12)''', (token, execution))
+        self.assertTrue(api['stop_pending'](self.root, token, True))
+        with patch.dict(api['groups'], verify=lambda *args: None):
+            api['request_stop'](*args, execution)
+        with api['catalog'](self.root) as db:
+            self.assertEqual(db.execute('SELECT health_stop FROM execution_control').fetchone()[0], 0)
+        self.assertEqual([r['event'] for r in api['lifecycle_log'](*args)], ['stop-requested', 'health-stop'])
+
+    def test_service_boot_queue_and_invalidation(self):
+        args = self.root, self.key, 1
+        api['manage'](*args, enabled=True)
+        step = api['service_step']
+        calls = []
+        def run(*args, **kwargs):
+            calls.append(kwargs['managed_identity'])
+            return dict(status='success')
+        with patch.dict(step.__globals__, supervise=run):
+            for boot in ('first', 'second'):
+                identity = ('host', boot)
+                self.assertTrue(step(self.root, None, None, self.work, identity))
+                self.assertFalse(step(self.root, None, None, self.work, identity))
+        self.assertEqual(calls, [('host', 'first'), ('host', 'second')])
+        self.assertEqual(api['managed'](self.root)[0]['state'], 'success')
+        select(self.root, key=self.key, revision=1, **self.second)
+        self.assertEqual(api['managed'](self.root), [])
+
+    def test_managed_hold_only_reclaimed_after_same_machine_reboot(self):
+        token = 'c' * 32
+        with api['catalog'](self.root) as db:
+            db.execute('INSERT INTO running VALUES(1,?,?,?)', (self.key, 1, token))
+            db.execute('INSERT INTO managed_holds VALUES(?,?,?)', (token, 'host', 'old'))
+        for identity in [('host', 'old'), ('other', 'new')]:
+            api['reconcile_boot'](self.root, identity)
+            self.assertEqual(api['budget'](self.root)['used'], 1)
+        api['reconcile_boot'](self.root, ('host', 'new'))
+        self.assertEqual(api['budget'](self.root)['used'], 0)
+        events = api['lifecycle_log'](self.root, self.key, 1)
+        self.assertEqual([e['event'] for e in events], ['released', 'host-reboot'])
 
     def test_installation_resources_defaults_validation_and_stale_epoch(self):
         resources = api['resources']
