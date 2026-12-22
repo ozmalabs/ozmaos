@@ -177,7 +177,12 @@ and backend proof needed for each state. Keep `uncertain` held; do not treat
 prepared/released as exclusive ownership, or successful mapping negotiation as
 service authorization or delivery.
 
-**0B inspection result:** the inspected Ozma transport adapter is explicitly a
+**Development update:** the [pinned QEMU kernel](../kernel/README.md) builds
+and runs a signed native Ethernet fixture. On `next-20261221` the signed
+upstream QUIC module registers sockets but both bind probes return
+`EOPNOTSUPP`. The transport and trust qualification gate remains blocked.
+
+**Original 0B inspection result:** the inspected Ozma transport adapter is explicitly a
 stub: readiness is false and bind/connect return `NotImplemented`. The current
 `dev/kernel-build/` path targets Linux 6.12.74 for USB gadget modules, not
 linux-next QUIC. No QUIC module source, matching UAPI/TLS helper, QUIC kernel

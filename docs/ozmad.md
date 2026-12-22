@@ -271,6 +271,10 @@ keyboard, video, mouse and audio without a guest restart.
 OzmaOS builds its own linux-next kernel, so Ozma wire is native there rather
 than layered on IP. Kernel QUIC assumes UDP/IP and remains only the IP carrier.
 
+The [development kernel](../kernel/README.md) exercises the private socket
+family and raw Ethernet between two guests. Its test mapping and fixture
+identities do not implement the negotiated production design below.
+
 - **Language and tree:** Rust for Linux, carried out of tree on each
   linux-next rebase. Wire-independent `no_std` code (AEAD, replay windows) is
   shared with `ozma-crypto` where the kernel Rust toolchain allows.
