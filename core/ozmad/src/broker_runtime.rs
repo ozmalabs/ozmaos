@@ -227,8 +227,9 @@ pub fn run_development_status_push(
     path: impl Into<std::path::PathBuf>,
     owner_uid: u32,
     app: &AppSessionContext,
-    mut deliver: impl FnMut(&crate::status_broker::StatusSnapshot) -> Result<(), BrokerFault>,
-) -> Result<(), BrokerFault> {
+    cursor: Option<(u64, u64)>,
+    deliver: impl FnMut(&crate::status_broker::StatusSnapshot) -> Result<(), BrokerFault>,
+) -> Result<(u64, u64), BrokerFault> {
     let path = path.into();
     let policy = crate::kernel_quic_status_source::DevelopmentKernelStatusPolicy::load_root_owned(
         path.clone(),
@@ -239,7 +240,7 @@ pub fn run_development_status_push(
             path, owner_uid,
         )?;
     let binding = <crate::kernel_quic_status_source::DevelopmentKernelStatusPolicy as crate::forced_kernel_status_broker::ForcedKernelStatusPolicy<AppSessionContext>>::binding_for(&policy, app, "org.ozma.indicators/1")?;
-    source.dashboard_push(app, &binding, |snapshot| deliver(snapshot))
+    source.dashboard_push(app, &binding, cursor, deliver)
 }
 
 /// Validate and adapt the development QUIC source selected by a root-owned

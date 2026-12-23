@@ -103,7 +103,7 @@ def status_init(root, role):
     path = directory / "kernel-quic-status.json"
     path.write_text(json.dumps(policy))
     path.chmod(0o600)
-    if role in ("subscription", "push-revoked"):
+    if role in ("subscription", "push-revoked", "renew-revoked"):
         policy["revocation"]["revoked_peer_pins_sha256"] = [pin]
         revoked = root / "fixture-status-revoked"
         revoked.write_text(json.dumps(policy))
@@ -114,8 +114,15 @@ def status_init(root, role):
 export OZMA_QUIC_STATUS_DEBUG=1
 """
         + ("export OZMA_STATUS_EXPECT_NO_REQUEST=1\n" if role == "revoked" else "")
-        + ("export OZMA_STATUS_PUSH=1\n" if role in ("push", "push-revoked") else "")
+        + ("export OZMA_STATUS_PUSH=1\n" if role.startswith(("push", "renew")) else "")
         + ("export OZMA_STATUS_REVOKE_AFTER_PUSH=1\n" if role == "push-revoked" else "")
+        + ("export OZMA_STATUS_RENEW=1\n" if role.startswith("renew") else "")
+        + ("export OZMA_STATUS_STALE=1\n" if role == "renew-stale" else "")
+        + (
+            "export OZMA_STATUS_REVOKE_BETWEEN_SESSIONS=1\n"
+            if role == "renew-revoked"
+            else ""
+        )
         + (
             "export OZMA_STATUS_MAX_REQUESTS=3 OZMA_STATUS_SUBSCRIPTION=1\n"
             if role == "subscription"
@@ -143,6 +150,8 @@ def run(build, staged, busybox, work):
         raise ValueError("subscription requires OZMA_STATUS_PROBE")
     if os.getenv("OZMA_STATUS_PUSH") == "1" and not os.getenv("OZMA_STATUS_PROBE"):
         raise ValueError("push requires OZMA_STATUS_PROBE")
+    if os.getenv("OZMA_STATUS_RENEW") == "1" and not os.getenv("OZMA_STATUS_PROBE"):
+        raise ValueError("renewal requires OZMA_STATUS_PROBE")
     if os.getenv("OZMA_STATUS_PROBE") and os.getenv("OZMA_QUIC_INTEROP") != "1":
         raise ValueError("status tests require OZMA_QUIC_INTEROP=1")
     work.mkdir(mode=0o700)
@@ -269,12 +278,16 @@ def run(build, staged, busybox, work):
                 roles = ["status", "revoked"]
                 if os.getenv("OZMA_STATUS_PUSH") == "1":
                     roles[:0] = ["push-revoked", "push"]
+                if os.getenv("OZMA_STATUS_RENEW") == "1":
+                    roles[:0] = ["renew-revoked", "renew-stale", "renew"]
                 if os.getenv("OZMA_STATUS_SUBSCRIPTION") == "1":
                     roles.insert(0, "subscription")
                 roles.extend(["client", "wrong-pin", "kernel-client", "kernel-server"])
         for role in roles:
             init = INIT.replace("CLIENT", role)
-            if role in ("status", "revoked", "subscription", "push", "push-revoked"):
+            if role in ("status", "revoked", "subscription") or role.startswith(
+                ("push", "renew")
+            ):
                 init = status_init(root, role)
             if role.startswith("kernel-"):
                 server, client = (
@@ -406,6 +419,36 @@ $b poweroff -f
                     "status_peer_push_deliveries=3",
                     "status_peer_client_closed=passed",
                 ]
+            elif role == "renew":
+                required = [
+                    "dashboard delivery 7:19",
+                    "dashboard delivery 7:20",
+                    "dashboard delivery 7:21",
+                    "dashboard delivery 7:22",
+                    "dashboard delivery 7:23",
+                    "dashboard delivery 7:24",
+                    "runtime-kernel-quic-status-push=passed",
+                    "status_peer_renewal_sessions=2",
+                    "status_rc=0",
+                ]
+            elif role == "renew-stale":
+                required = [
+                    "stale renewal cursor denied",
+                    "replayed_cursor=7:21",
+                    "status_peer_renewal_sessions=2",
+                    "status_rc=0",
+                ]
+            elif role == "renew-revoked":
+                required = [
+                    "dashboard delivery 7:19",
+                    "dashboard delivery 7:20",
+                    "dashboard delivery 7:21",
+                    "renewal denied after revocation",
+                    "status_peer_renewal_connection=2",
+                    "revoked_renewal_no_stream=passed",
+                    "kernel_quic_status_stage=authenticated_lease fault=BackendUnavailable",
+                    "status_rc=0",
+                ]
             elif role == "revoked":
                 required = [
                     "status_peer_no_status_request=passed",
@@ -413,7 +456,10 @@ $b poweroff -f
                     "runtime_status_error=",
                     "status_rc=1",
                 ]
-            if any(m not in text for m in required + ["pin-test-complete"]) or any(
+            if role.startswith("renew-") and text.count("dashboard delivery ") != 3:
+                raise RuntimeError(f"unexpected renewal delivery, see {log}")
+            required_markers = required + ["pin-test-complete"]
+            if any(m not in text for m in required_markers) or any(
                 m in text for m in ("WARNING:", "BUG:", "Kernel panic")
             ):
                 raise RuntimeError(f"failed {role}, see {log}")

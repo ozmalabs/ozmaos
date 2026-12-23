@@ -107,6 +107,10 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
+	if os.Getenv("OZMA_STATUS_RENEW") == "1" {
+		serveRenewal(ctx, listener)
+		return
+	}
 	if os.Getenv("OZMA_STATUS_PUSH") == "1" {
 		servePush(ctx, listener, os.Getenv("OZMA_STATUS_REVOKE_AFTER_PUSH") == "1")
 		return
@@ -211,6 +215,62 @@ func main() {
 		}
 		fmt.Println("subscription_revoked_no_stream=passed")
 	}
+}
+
+// Renewal mode accepts exactly two separate authenticated QUIC connections;
+// each connection carries one bounded three-frame push stream.
+func serveRenewal(ctx context.Context, listener *quic.Listener) {
+	for session := 0; session < 2; session++ {
+		connection, err := listener.Accept(ctx)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("status_peer_renewal_connection=%d\n", session+1)
+		if session == 1 && os.Getenv("OZMA_STATUS_REVOKE_BETWEEN_SESSIONS") == "1" {
+			observe, stop := context.WithTimeout(ctx, 3*time.Second)
+			defer stop()
+			if _, err := connection.AcceptStream(observe); err == nil || connection.Context().Err() == nil {
+				log.Fatal("revoked renewal opened a stream or failed to close")
+			}
+			fmt.Println("revoked_renewal_no_stream=passed")
+			return
+		}
+		stream, err := connection.AcceptStream(ctx)
+		if err != nil {
+			log.Fatal(err)
+		}
+		var req request
+		if err := json.NewDecoder(io.LimitReader(stream, 4096)).Decode(&req); err != nil || req.ProtocolVersion != 1 || req.Operation != "status_push" || req.Payload.Profile != "org.ozma.indicators/1" || req.RequestID == "" {
+			log.Fatal("invalid renewed push request")
+		}
+		for i := 0; i < 3; i++ {
+			captured := time.Now().Add(-5 * time.Second).UnixMilli()
+			sequence := 19 + session*3 + i
+			stale := session == 1 && os.Getenv("OZMA_STATUS_STALE") == "1"
+			if stale {
+				sequence = 21
+			}
+			body, _ := json.Marshal(map[string]any{"protocol_version": 1, "request_id": req.RequestID, "result": map[string]any{"profile": req.Payload.Profile, "generation": 7, "sequence": sequence, "captured_at_ms": captured, "flags_v1": []int{1}}})
+			frame := append([]byte{}, byte(len(body)>>24), byte(len(body)>>16), byte(len(body)>>8), byte(len(body)))
+			frame = append(frame, body...)
+			if _, err := stream.Write(frame); err != nil {
+				log.Fatal(err)
+			}
+			if stale {
+				fmt.Println("replayed_cursor=7:21")
+				break
+			}
+			if i < 2 {
+				time.Sleep(200 * time.Millisecond)
+			}
+		}
+		select {
+		case <-connection.Context().Done():
+		case <-ctx.Done():
+			log.Fatal("renewal client did not close")
+		}
+	}
+	fmt.Println("status_peer_renewal_sessions=2")
 }
 
 func servePush(ctx context.Context, listener *quic.Listener, revoke bool) {

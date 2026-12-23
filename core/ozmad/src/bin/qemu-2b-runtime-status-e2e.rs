@@ -47,28 +47,60 @@ fn run() -> Result<(), String> {
         let mut last = None;
         let mut count = 0;
         let revoke = std::env::var("OZMA_STATUS_REVOKE_AFTER_PUSH").as_deref() == Ok("1");
-        let result = run_development_status_push(
-            &policy_path,
-            unsafe { libc::geteuid() },
-            app,
-            |snapshot| {
-                let cursor = (snapshot.generation, snapshot.sequence);
-                if last.is_some_and(|old| cursor <= old) {
-                    return Err(ozmad::broker::BrokerFault::Denied);
-                }
-                last = Some(cursor);
-                count += 1;
-                println!("dashboard delivery {}:{}", cursor.0, cursor.1);
-                if revoke && count == 2 {
-                    if policy_path != Path::new("/etc/ozma/kernel-quic-status.json") {
-                        return Err(ozmad::broker::BrokerFault::Denied);
+        let mut push = |previous| {
+            run_development_status_push(
+                &policy_path,
+                unsafe { libc::geteuid() },
+                app,
+                previous,
+                |snapshot| {
+                    let cursor = (snapshot.generation, snapshot.sequence);
+                    if last.is_some_and(|old| cursor <= old) {
+                        return Err(ozmad::broker::BrokerFault::Unavailable);
                     }
-                    std::fs::rename("/fixture-status-revoked", &policy_path)
-                        .map_err(|_| ozmad::broker::BrokerFault::Unavailable)?;
+                    last = Some(cursor);
+                    count += 1;
+                    println!("dashboard delivery {}:{}", cursor.0, cursor.1);
+                    if revoke && count == 2 {
+                        if policy_path != Path::new("/etc/ozma/kernel-quic-status.json") {
+                            return Err(ozmad::broker::BrokerFault::Denied);
+                        }
+                        std::fs::rename("/fixture-status-revoked", &policy_path)
+                            .map_err(|_| ozmad::broker::BrokerFault::Unavailable)?;
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let mut result = push(None);
+        let between = std::env::var("OZMA_STATUS_REVOKE_BETWEEN_SESSIONS").as_deref() == Ok("1");
+        if std::env::var("OZMA_STATUS_RENEW").as_deref() == Ok("1") {
+            let cursor = result.map_err(|e| format!("first stream failed: {e:?}"))?;
+            if between {
+                if policy_path != Path::new("/etc/ozma/kernel-quic-status.json") {
+                    return Err("unexpected policy path".into());
                 }
-                Ok(())
-            },
-        );
+                std::fs::rename("/fixture-status-revoked", &policy_path)
+                    .map_err(|e| e.to_string())?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            result = push(Some(cursor));
+        }
+        if std::env::var("OZMA_STATUS_STALE").as_deref() == Ok("1") {
+            if count != 3 || !matches!(result, Err(ozmad::broker::BrokerFault::Denied)) {
+                return Err("stale stream accepted".into());
+            }
+            println!("stale renewal cursor denied");
+            return Ok(());
+        }
+        if between {
+            if count != 3 || !matches!(result, Err(ozmad::broker::BrokerFault::BackendUnavailable))
+            {
+                return Err("renewal was not denied after between-session revocation".into());
+            }
+            println!("renewal denied after revocation");
+            return Ok(());
+        }
         if revoke
             && count == 2
             && matches!(result, Err(ozmad::broker::BrokerFault::BackendUnavailable))
@@ -77,8 +109,13 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
         result.map_err(|fault| format!("StatusPush failed: {fault:?}"))?;
-        if count != 3 {
-            return Err("push did not deliver exactly three snapshots".into());
+        let expected = if std::env::var("OZMA_STATUS_RENEW").as_deref() == Ok("1") {
+            6
+        } else {
+            3
+        };
+        if count != expected {
+            return Err(format!("push did not deliver exactly {expected} snapshots"));
         }
         println!("runtime-kernel-quic-status-push=passed");
         return Ok(());

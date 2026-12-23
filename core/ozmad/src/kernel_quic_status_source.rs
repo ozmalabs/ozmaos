@@ -244,8 +244,9 @@ mod development {
             &mut self,
             app: &AppSessionContext,
             binding: &StatusBinding,
+            initial_cursor: Option<(u64, u64)>,
             mut deliver: F,
-        ) -> Result<(), BrokerFault>
+        ) -> Result<(u64, u64), BrokerFault>
         where
             F: FnMut(&StatusSnapshot) -> Result<(), BrokerFault>,
         {
@@ -253,7 +254,7 @@ mod development {
                 .authorize_for_status_read(app, binding)?
                 .ok_or(BrokerFault::BackendUnavailable)?;
             let pending = self.pending.take().ok_or(BrokerFault::BackendUnavailable)?;
-            let mut cursor = None;
+            let mut cursor = initial_cursor;
             for index in 0..3 {
                 let mut current = binding.clone();
                 self.refresh_binding_time(app, &mut current)?;
@@ -341,7 +342,7 @@ mod development {
                     .permit
                     .validate(&peer, &final_binding, after_delivery)?;
             }
-            Ok(())
+            cursor.ok_or(BrokerFault::BackendUnavailable)
         }
     }
 

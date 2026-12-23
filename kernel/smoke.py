@@ -70,6 +70,10 @@ $b poweroff -f
 def capture_kernel(out, sdk, package):
     if os.geteuid() == 0:
         raise PermissionError("use an unprivileged account")
+    if os.getenv("OZMA_STATUS_RENEW") == "1" and not (
+        os.getenv("OZMA_STATUS_PROBE") and os.getenv("OZMA_STATUS_PUSH") == "1"
+    ):
+        raise ValueError("status renewal requires the push probe")
     if (
         os.getenv("OZMA_QUIC_INTEROP")
         or os.getenv("OZMA_STATUS_PROBE")

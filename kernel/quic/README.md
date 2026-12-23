@@ -69,9 +69,31 @@ snapshots on one authenticated bidirectional stream. The client checks the
 request ID, profile, cursor, timestamps, flags, lease, socket and revocation
 before delivery. The second case replaces the policy after delivery two and
 requires an explicit revocation failure and peer-observed closure. The test
-fits inside the existing one-second lease. Continued streaming across lease
-renewals and real dashboard app enrollment are still required.
+fits inside the existing one-second lease.
+
+Set `OZMA_STATUS_RENEW=1` with the push settings to exercise a second
+connection after 1.1 seconds. The source reloads policy, authenticates and
+obtains a fresh lease. It carries the last delivered cursor into the new
+stream. The success case delivers 7:19–7:24. The stale case repeats 7:21
+and must fail before the delivery callback. The revocation case replaces
+the policy between connections and requires lease denial and peer-observed
+closure without a second request stream. The probe uses a synthetic app
+and two bounded streams; continuous production dashboard enrollment remains
+open.
 
 Rebuild the candidate if the kernel configuration changes. New builds
 record the configuration hash in `build-info.txt`; capture checks that hash
 before signing the module for either slot.
+
+For the feature-enabled ozmad library tests, child processes clear their
+environment. Link the test executable with the absolute path to the trusted
+development library directory so those children can also resolve libquic:
+
+```sh
+lib=$(realpath "$OZMA_QUIC_BUILD/build/source/libquic/.libs")
+RUSTFLAGS="-Lnative=$lib -Clink-arg=-Wl,-rpath,$lib" \
+  cargo test --locked -p ozmad --features qemu-smoke,kernel-quic-helper \
+  --lib -- --test-threads=1
+```
+
+Keep this host-specific path out of deployment builds.
