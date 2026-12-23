@@ -68,9 +68,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes musl-tools
       - name: Install musl Rust target
         run: rustup target add x86_64-unknown-linux-musl
+      - name: Fetch pinned controller source for the A4 evidence check
+        run: |
+          curl --fail --silent --show-error --retry 2 --max-time 30 \
+            https://raw.githubusercontent.com/ozmalabs/ozma/b30e9dfae1b92dfd43304b58966c9be373f469a2/ozma-capability-workload/tests/ozmad_o1_dev_endpoint.rs \
+            --output "$RUNNER_TEMP/ozmad_o1_dev_endpoint.rs"
       - name: Run local checks, including optional SQLite host validation
         env:
           OZMA_CHECK_MUSL: '1'
+          OZMA_O1_LEDGER_SOURCE: ${{ runner.temp }}/ozmad_o1_dev_endpoint.rs
         run: scripts/check.sh
 
   sdk-native-tests:

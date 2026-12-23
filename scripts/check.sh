@@ -246,6 +246,7 @@ import os
 import pathlib
 import sys
 from scripts.ledger_evidence_policy import (
+    hosted_source_matches,
     is_workspace_contained_evidence,
     may_skip_missing_absolute_evidence,
 )
@@ -299,6 +300,9 @@ for item in entries:
         if not candidate.is_absolute() and not is_workspace_contained_evidence(candidate, pathlib.Path.cwd()):
             raise SystemExit(f"evidence path escapes workspace for {item['id']}: {evidence_path}")
         if candidate.exists():
+            continue
+        if hosted_source_matches(item['id'], candidate, os.environ.get('OZMA_O1_LEDGER_SOURCE'), ci_mode=ci_mode):
+            print(f"{item['id']}: verified pinned controller test source (no execution claim)")
             continue
         # Absolute report paths point to retained host-local evidence. A clean
         # hosted runner cannot possess another machine's /tmp artifacts; its

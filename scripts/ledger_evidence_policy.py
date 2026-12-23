@@ -1,6 +1,19 @@
 """Policy for retained evidence paths in local and hosted-checkout validation."""
 
+from hashlib import sha256
 from pathlib import Path
+
+O1_SOURCE = Path('/applications/data/projects/ozma-wt/controller-o1-backend/ozma-capability-workload/tests/ozmad_o1_dev_endpoint.rs')
+O1_SHA256 = 'af758298f44dc0d459b28ce936d90af6410467d54770c4215388432fbaeb23a3'
+
+
+def hosted_source_matches(item_id, path, source, *, ci_mode):
+    """Accept only the exact controller test bytes as alternate A4 source evidence."""
+    if not ci_mode or not source or item_id != 'a4-dispatch-to-workload-pilot' or path != O1_SOURCE:
+        return False
+    candidate = Path(source)
+    return (candidate.is_file() and not candidate.is_symlink()
+            and sha256(candidate.read_bytes()).hexdigest() == O1_SHA256)
 
 
 def may_skip_missing_absolute_evidence(path: str | Path, *, ci_mode: bool) -> bool:

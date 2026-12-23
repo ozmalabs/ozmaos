@@ -7,6 +7,28 @@ from scripts.ledger_evidence_policy import (
 
 
 class LedgerEvidencePolicyTests(unittest.TestCase):
+    def test_only_exact_hosted_controller_source_for_a4(self):
+        from hashlib import sha256
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from scripts import ledger_evidence_policy as policy
+
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / 'source.rs'
+            source.write_bytes(b'fixture')
+            item = 'a4-dispatch-to-workload-pilot'
+            path = policy.O1_SOURCE
+            matches = policy.hosted_source_matches
+            self.assertFalse(matches(item, path, source, ci_mode=True))
+            with patch.object(policy, 'O1_SHA256', sha256(b'fixture').hexdigest()):
+                self.assertTrue(matches(item, path, source, ci_mode=True))
+                self.assertFalse(matches(item, path, source, ci_mode=False))
+                self.assertFalse(matches('other', path, source, ci_mode=True))
+                self.assertFalse(matches(item, Path('/other'), source, ci_mode=True))
+                source.unlink()
+                self.assertFalse(matches(item, path, source, ci_mode=True))
+
     def test_hosted_check_may_skip_absent_absolute_report_paths(self):
         self.assertTrue(
             may_skip_missing_absolute_evidence(
