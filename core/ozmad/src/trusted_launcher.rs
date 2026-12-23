@@ -231,6 +231,10 @@ pub struct LaunchAuthorization {
 
 pub trait AppLaunchPolicy {
     fn authorize_launch(&mut self, app_id: &str) -> Result<LaunchAuthorization, BrokerFault>;
+
+    fn account_lease(&self, _app_id: &str) -> Option<crate::account_lease::Requirement> {
+        None
+    }
 }
 
 struct ActiveApp {
@@ -606,10 +610,12 @@ impl TrustedAppLauncher {
         };
         let desktop_session = authorization.context.session.clone();
         let desktop_owner = authorization.context.owner.clone();
-        if let Err(error) =
-            self.sessions
-                .bind_verified(peer, authorization.context, authorization.operations)
-        {
+        if let Err(error) = self.sessions.bind_for_launch(
+            peer,
+            authorization.context,
+            authorization.operations,
+            policy.account_lease(app_id),
+        ) {
             drop(barrier);
             let spawn_result = spawn
                 .join()

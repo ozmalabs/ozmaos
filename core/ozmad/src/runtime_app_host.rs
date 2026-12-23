@@ -392,6 +392,8 @@ struct RuntimeAppCatalog {
 #[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct RuntimeAppCatalogEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_lease: Option<crate::account_lease::Requirement>,
     app_id: String,
     executable: PathBuf,
     executable_sha256: String,
@@ -543,8 +545,15 @@ impl CatalogLaunchPolicy {
 }
 
 impl AppLaunchPolicy for CatalogLaunchPolicy {
+    fn account_lease(&self, app_id: &str) -> Option<crate::account_lease::Requirement> {
+        self.entries.get(app_id)?.account_lease.clone()
+    }
+
     fn authorize_launch(&mut self, app_id: &str) -> Result<LaunchAuthorization, BrokerFault> {
         let entry = self.entries.get(app_id).ok_or(BrokerFault::Denied)?;
+        if let Some(required) = &entry.account_lease {
+            check_account_lease(&entry.owner, required, "launch")?;
+        }
         let digest = decode_digest(&entry.executable_sha256).map_err(|_| BrokerFault::Denied)?;
         let nonce = kernel_nonce().map_err(|_| BrokerFault::Unavailable)?;
         let context = AppSessionContext {
@@ -635,6 +644,7 @@ impl AppLaunchPolicy for CatalogLaunchPolicy {
 
 fn clone_catalog_entry(entry: &RuntimeAppCatalogEntry) -> RuntimeAppCatalogEntry {
     RuntimeAppCatalogEntry {
+        account_lease: entry.account_lease.clone(),
         app_id: entry.app_id.clone(),
         executable: entry.executable.clone(),
         executable_sha256: entry.executable_sha256.clone(),
@@ -657,6 +667,16 @@ fn clone_catalog_entry(entry: &RuntimeAppCatalogEntry) -> RuntimeAppCatalogEntry
 }
 
 fn read_trusted_app_catalog(path: &Path, owner_uid: u32) -> io::Result<Option<RuntimeAppCatalog>> {
+    let Some(bytes) = read_private_policy(path, owner_uid)? else {
+        return Ok(None);
+    };
+    let catalog: RuntimeAppCatalog = serde_json::from_slice(&bytes)
+        .map_err(|_| invalid_catalog("catalog JSON is invalid or contains unknown fields"))?;
+    validate_catalog(&catalog)?;
+    Ok(Some(catalog))
+}
+
+fn read_private_policy(path: &Path, owner_uid: u32) -> io::Result<Option<Vec<u8>>> {
     if !path.is_absolute() {
         return Err(invalid_catalog("catalog path must be absolute"));
     }
@@ -698,7 +718,7 @@ fn read_trusted_app_catalog(path: &Path, owner_uid: u32) -> io::Result<Option<Ru
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     let file = options.open(path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file()
@@ -717,10 +737,88 @@ fn read_trusted_app_catalog(path: &Path, owner_uid: u32) -> io::Result<Option<Ru
     if bytes.len() as u64 > MAX_APP_CATALOG_BYTES {
         return Err(invalid_catalog("catalog exceeds size limit"));
     }
-    let catalog: RuntimeAppCatalog = serde_json::from_slice(&bytes)
-        .map_err(|_| invalid_catalog("catalog JSON is invalid or contains unknown fields"))?;
-    validate_catalog(&catalog)?;
-    Ok(Some(catalog))
+    Ok(Some(bytes))
+}
+
+#[derive(Default)]
+struct LeaseFloor {
+    revision: u64,
+    observed: u64,
+    now: u64,
+}
+
+impl LeaseFloor {
+    fn check(
+        &mut self,
+        path: &Path,
+        account: &str,
+        required: &crate::account_lease::Requirement,
+        operation: &str,
+        clock: impl FnOnce() -> Result<u64, BrokerFault>,
+    ) -> Result<(), BrokerFault> {
+        let bytes = read_private_policy(path, unsafe { libc::geteuid() })
+            .map_err(|_| BrokerFault::Denied)?
+            .ok_or(BrokerFault::Denied)?;
+        // StrictJson also rejects duplicate keys inside the role map.
+        let raw: crate::broker::StrictJson =
+            serde_json::from_slice(&bytes).map_err(|_| BrokerFault::Denied)?;
+        let snapshot: crate::account_lease::Snapshot =
+            serde_json::from_value(raw.0).map_err(|_| BrokerFault::Denied)?;
+        let now = clock()?;
+        if now < self.now
+            || snapshot.revision < self.revision
+            || snapshot.observed_at < self.observed
+        {
+            return Err(BrokerFault::Denied);
+        }
+        snapshot.validate(now)?;
+        self.now = now;
+        self.revision = snapshot.revision;
+        self.observed = snapshot.observed_at;
+        // Permanent reservations still require a live authority. A stalled
+        // publisher must not leave an obsolete assignment usable forever.
+        if now - snapshot.observed_at >= 60_000 {
+            return Err(BrokerFault::Denied);
+        }
+        snapshot.authorize(account, required, operation, now)
+    }
+}
+
+pub(crate) fn check_account_lease(
+    account: &str,
+    required: &crate::account_lease::Requirement,
+    operation: &str,
+) -> Result<(), BrokerFault> {
+    #[cfg(test)]
+    if let Some(result) = TEST_LEASE_SOURCE.with(|source| {
+        source
+            .borrow_mut()
+            .as_mut()
+            .map(|(path, now, floor)| floor.check(path, account, required, operation, || Ok(*now)))
+    }) {
+        return result;
+    }
+    static FLOOR: std::sync::LazyLock<std::sync::Mutex<LeaseFloor>> =
+        std::sync::LazyLock::new(Default::default);
+    FLOOR.lock().map_err(|_| BrokerFault::Denied)?.check(
+        Path::new("/etc/ozma/account-leases-v1.json"),
+        account,
+        required,
+        operation,
+        || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| BrokerFault::Denied)?
+                .as_millis()
+                .try_into()
+                .map_err(|_| BrokerFault::Denied)
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LEASE_SOURCE:std::cell::RefCell<Option<(PathBuf,u64,LeaseFloor)>>=const {std::cell::RefCell::new(None)};
 }
 
 fn validate_catalog(catalog: &RuntimeAppCatalog) -> io::Result<()> {
@@ -961,6 +1059,7 @@ mod tests {
                 },
                 replay_capacity: 16,
                 apps: vec![RuntimeAppCatalogEntry {
+                    account_lease: None,
                     app_id: "org.ozma.test".into(),
                     executable: PathBuf::from("/usr/bin/true"),
                     executable_sha256: hex(&digest),
@@ -1448,6 +1547,82 @@ mod tests {
         let authorization = policy.authorize_launch("org.ozma.test").unwrap();
         assert!(authorization.operations.contains(&Operation::Health));
         assert!(!authorization.operations.contains(&Operation::StatusRead));
+    }
+
+    #[test]
+    fn account_reservation_fences_catalog_and_live_broker() {
+        let dir = private_test_dir("seat-reservation");
+        let path = dir.join("leases.json");
+        let (mut catalog, key) = catalog_fixture();
+        catalog.apps[0].account_lease = Some(crate::account_lease::Requirement {
+            scope: "host".into(),
+            resource: "seat:0".into(),
+            role: "occupant".into(),
+            generation: 2,
+        });
+        let mut policy = CatalogLaunchPolicy::new(
+            catalog,
+            key.verifying_key(),
+            ReplayGuard::with_capacity(8),
+            false,
+            false,
+        );
+        TEST_LEASE_SOURCE
+            .with(|s| *s.borrow_mut() = Some((path.clone(), 100, LeaseFloor::default())));
+        let app = "org.ozma.test";
+        assert!(policy.authorize_launch(app).is_err());
+        let mut snapshot: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/account-leases-v1.json")).unwrap();
+        let save = |value: &Value| fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        save(&snapshot);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let auth = policy.authorize_launch(app).unwrap();
+        let peer = PeerCredentials {
+            pid: std::process::id(),
+            uid: unsafe { libc::getuid() },
+            gid: unsafe { libc::getgid() },
+        };
+        let mut sessions = SessionAuthority::new(SessionRegistry::default());
+        sessions
+            .bind_for_launch(
+                peer,
+                auth.context,
+                auth.operations,
+                policy.account_lease(app),
+            )
+            .unwrap();
+        let request = BrokerRequest {
+            protocol_version: crate::broker::PROTOCOL_VERSION,
+            request_id: "test".into(),
+            operation: Operation::SettingsGet,
+            payload: StrictJson(Value::Null),
+        };
+        assert!(sessions.authorize(peer, &request).is_ok());
+        let original = snapshot.clone();
+        snapshot["leases"][1]["account"] = "owner:local".into();
+        save(&snapshot);
+        assert!(sessions.authorize(peer, &request).is_err());
+        snapshot = original.clone();
+        snapshot["revision"] = 4.into();
+        snapshot["leases"][0]["generation"] = 4.into();
+        save(&snapshot);
+        assert!(sessions.authorize(peer, &request).is_err());
+        save(&original);
+        assert!(sessions.authorize(peer, &request).is_err());
+        let mut floor = LeaseFloor::default();
+        let mut req = policy.account_lease(app).unwrap();
+        assert!(floor
+            .check(&path, "owner:local", &req, "use", || Ok(60100))
+            .is_err());
+        req.resource = "seat:1".into();
+        req.generation = 3;
+        req.role = "auditor".into();
+        let mut floor = LeaseFloor::default();
+        assert!(floor.check(&path, "Y", &req, "read", || Ok(109)).is_ok());
+        assert!(floor.check(&path, "Y", &req, "read", || Ok(110)).is_err());
+        assert!(floor.check(&path, "Y", &req, "read", || Ok(109)).is_err());
+        TEST_LEASE_SOURCE.with(|s| *s.borrow_mut() = None);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

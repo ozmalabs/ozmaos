@@ -1,0 +1,13 @@
+{
+  "kind": "org.ozma.account-leases/1",
+  "scope": "host",
+  "revision": 3,
+  "observedAt": 100,
+  "resources": ["seat:0", "seat:1"],
+  "roles": {"occupant": ["launch", "use"], "auditor": ["read"]},
+  "conflicts": [["auditor", "occupant"]],
+  "leases": [
+    {"account": "owner:local", "resource": "seat:0", "role": "occupant", "generation": 2, "validFrom": 100, "expiresAt": null},
+    {"account": "Y", "resource": "seat:1", "role": "auditor", "generation": 3, "validFrom": 100, "expiresAt": 110}
+  ]
+}

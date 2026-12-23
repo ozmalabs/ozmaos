@@ -5,6 +5,7 @@
 //! that `ozmad` has enabled it or that its guarantees are qualified; callers
 //! must use the declared backend capability contract.
 
+pub mod account_lease;
 pub mod admission;
 pub mod admitted_workload;
 pub mod admitted_workload_service;

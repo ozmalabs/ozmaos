@@ -27,6 +27,8 @@ const MAX_REGISTRY_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_lease: Option<crate::account_lease::Requirement>,
     uid: u32,
     pid_start_time: u64,
     context: AppSessionContext,
@@ -180,6 +182,16 @@ impl SessionAuthority {
         context: AppSessionContext,
         allowed: Vec<Operation>,
     ) -> Result<(), BrokerFault> {
+        self.bind_for_launch(peer, context, allowed, None)
+    }
+
+    pub(crate) fn bind_for_launch(
+        &self,
+        peer: PeerCredentials,
+        context: AppSessionContext,
+        allowed: Vec<Operation>,
+        lease: Option<crate::account_lease::Requirement>,
+    ) -> Result<(), BrokerFault> {
         if self.unavailable.load(Ordering::Acquire) {
             return Err(BrokerFault::Unavailable);
         }
@@ -190,7 +202,7 @@ impl SessionAuthority {
                 return Err(BrokerFault::Unavailable);
             }
         };
-        registry.bind_verified(peer, context, allowed)
+        registry.bind_for_launch(peer, context, allowed, lease)
     }
 
     /// Revoke and durably persist before returning. Any failure poisons every
@@ -520,7 +532,20 @@ impl SessionRegistry {
         context: AppSessionContext,
         allowed: Vec<Operation>,
     ) -> Result<(), BrokerFault> {
+        self.bind_for_launch(peer, context, allowed, None)
+    }
+
+    fn bind_for_launch(
+        &mut self,
+        peer: PeerCredentials,
+        context: AppSessionContext,
+        allowed: Vec<Operation>,
+        account_lease: Option<crate::account_lease::Requirement>,
+    ) -> Result<(), BrokerFault> {
         validate_context(&context)?;
+        if let Some(required) = &account_lease {
+            crate::runtime_app_host::check_account_lease(&context.owner, required, "launch")?;
+        }
         if peer.pid == 0 || allowed.is_empty() {
             return Err(BrokerFault::InvalidRequest);
         }
@@ -539,6 +564,7 @@ impl SessionRegistry {
         candidate.insert(
             peer.pid,
             Binding {
+                account_lease,
                 uid: peer.uid,
                 pid_start_time,
                 context,
@@ -560,6 +586,9 @@ impl SessionRegistry {
                 != binding.pid_start_time
         {
             return Err(BrokerFault::Denied);
+        }
+        if let Some(required) = &binding.account_lease {
+            crate::runtime_app_host::check_account_lease(&binding.context.owner, required, "use")?;
         }
         Ok(())
     }
@@ -922,6 +951,7 @@ mod tests {
             registry.by_pid.insert(
                 pid,
                 Binding {
+                    account_lease: None,
                     uid: 1000,
                     pid_start_time: u64::from(pid),
                     context: binding_context,

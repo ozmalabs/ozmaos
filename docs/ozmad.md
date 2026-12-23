@@ -124,6 +124,42 @@ flow from network boot and writes only verified signed generations.
 
 ## Seats
 
+### Account reservations implemented in the app host
+
+The trusted catalog `/etc/ozma/apps-v1.json` can require an exact SDK account
+lease on an app entry. For example, after granting account X a permanent
+reservation on seat 0 with generation 2, include these fields:
+
+```json
+{
+  "owner": "X",
+  "account_lease": {"scope":"host", "resource":"seat:0", "role":"occupant", "generation":2}
+}
+```
+
+The trusted host supplies the canonical owner. The SDK `AccountLeases`
+authority publishes `/etc/ozma/account-leases-v1.json` privately (0600).
+Publish after changes and refresh at least every 30 seconds. A missing,
+unsafe, malformed, future or 60-second-old projection denies access. A
+permanent reservation still requires fresh evidence. The process tracks
+revision and clock floors; protect the database against rollback at restart.
+Revocation is visible on publication. A failed publisher may leave old access
+until the freshness deadline; withdraw the file immediately on failure.
+
+`ozmad` checks `launch` before manifest admission and again at process binding.
+It persists the generation with the PID binding and checks `use` on broker
+requests in addition to the normal operation grants. Reassignment requires
+updating the catalog generation and relaunching. Unrelated grants leave the
+original binding valid. Entries without `account_lease` retain their existing
+policy, so configure every path that requires the reservation. To verify the
+SDK wire fixture run `PYTHONPATH="$SDK/python" python3 scripts/check_account_leases.py`.
+
+### Device broker target
+
+The checks above cover admission and subsequent broker requests. They do
+not terminate a running process or withdraw open DRM, input or audio FDs.
+The following describes the device broker design.
+
 Seats are brokered by `ozmad`. A seat is a graph record binding display,
 input and audio devices to one session; this is the model Ozma's multi-seat
 planner already uses. `ozmad` opens DRM and evdev devices and passes file
