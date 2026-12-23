@@ -31,6 +31,63 @@ echo pin-test-complete
 $b poweroff -f
 """
 
+CLOCK_ENV_VAR = "OZMA_QUIC_CLOCK"
+CLOCK_GUEST = "guest"
+CLOCK_WALL = "wall"
+DEFAULT_CLOCK = CLOCK_GUEST
+# "icount" is accepted as an alias for the default guest mode because
+# the mode is implemented with QEMU's -icount option; it normalizes
+# to CLOCK_GUEST so callers only ever see the canonical names.
+CLOCK_ALIASES = {
+    CLOCK_GUEST: CLOCK_GUEST,
+    "icount": CLOCK_GUEST,
+    CLOCK_WALL: CLOCK_WALL,
+}
+
+
+def _normalize_clock(value):
+    try:
+        return CLOCK_ALIASES[value]
+    except (KeyError, TypeError):
+        raise ValueError(
+            f"unknown {CLOCK_ENV_VAR} value: {value!r} "
+            f"(expected 'guest', 'icount', or 'wall')"
+        ) from None
+
+
+def select_clock(environ=None):
+    """Return the selected clock mode, defaulting to guest instruction time.
+
+    ``environ`` defaults to ``os.environ``. An unset variable selects
+    the default guest mode; ``wall`` selects host wall time. Any other
+    value is rejected so a mistyped setting fails before QEMU starts
+    instead of silently changing guest timing.
+    """
+    if environ is None:
+        environ = os.environ
+    value = environ.get(CLOCK_ENV_VAR)
+    if value is None:
+        return DEFAULT_CLOCK
+    return _normalize_clock(value)
+
+
+def qemu_clock_args(clock):
+    """Return QEMU clock arguments for ``clock``.
+
+    Guest mode advances guest time with the instruction count so host
+    scheduling stalls cannot consume a one-second authorization
+    mid-instruction. Wall mode omits ``-icount`` so QEMU's virtual
+    (and therefore RTC) clock follows host wall time instead.
+    """
+    if _normalize_clock(clock) == CLOCK_WALL:
+        return ["-rtc", "clock=vm"]
+    return ["-icount", "shift=0,sleep=off", "-rtc", "clock=vm"]
+
+
+def format_role_elapsed(role, clock, elapsed):
+    """Format the per-role report printed after required-marker checks."""
+    return f"{role} passed clock={_normalize_clock(clock)} elapsed={elapsed:.3f}s"
+
 
 def independent(root, build, lib):
     peers = Path(__file__).resolve().parents[2] / "scripts/quic-independent-peer"
@@ -117,6 +174,11 @@ export OZMA_QUIC_STATUS_DEBUG=1
         + ("export OZMA_STATUS_PUSH=1\n" if role.startswith(("push", "renew")) else "")
         + ("export OZMA_STATUS_REVOKE_AFTER_PUSH=1\n" if role == "push-revoked" else "")
         + ("export OZMA_STATUS_RENEW=1\n" if role.startswith("renew") else "")
+        + (
+            "export OZMA_STATUS_LOCAL=1 OZMA_STATUS_EXPIRE_MIDDLE=1\n"
+            if role == "renew-local"
+            else ""
+        )
         + ("export OZMA_STATUS_STALE=1\n" if role == "renew-stale" else "")
         + ("export OZMA_STATUS_EXPIRE_FIRST=1\n" if role == "renew" else "")
         + (
@@ -146,6 +208,10 @@ $b poweroff -f
 
 
 def run(build, staged, busybox, work):
+    # Fail on an unknown clock before building or starting any guest,
+    # and record which timing mode the rest of the run uses.
+    clock = select_clock()
+    print(f"quic_clock={clock}")
     if os.geteuid() == 0:
         raise RuntimeError("unprivileged tests only")
     if os.getenv("OZMA_STATUS_SUBSCRIPTION") == "1" and not os.getenv(
@@ -283,7 +349,7 @@ def run(build, staged, busybox, work):
                 if os.getenv("OZMA_STATUS_PUSH") == "1":
                     roles[:0] = ["push-revoked", "push"]
                 if os.getenv("OZMA_STATUS_RENEW") == "1":
-                    roles[:0] = ["renew-revoked", "renew-stale", "renew"]
+                    roles[:0] = ["renew-local", "renew-revoked", "renew-stale", "renew"]
                 if os.getenv("OZMA_STATUS_SUBSCRIPTION") == "1":
                     roles.insert(0, "subscription")
                 roles.extend(["client", "wrong-pin", "kernel-client", "kernel-server"])
@@ -325,6 +391,7 @@ $b poweroff -f
                     check=True,
                 )
                 archive.seek(0)
+                started = time.monotonic()
                 subprocess.run(
                     [
                         "qemu-system-x86_64",
@@ -335,13 +402,12 @@ $b poweroff -f
                         "none",
                         "-machine",
                         "q35,accel=tcg",
-                        # All peers run on guest loopback. Advance guest time
-                        # with emulation so host scheduling stalls cannot
-                        # consume a one-second authorization mid-instruction.
-                        "-icount",
-                        "shift=0,sleep=off",
-                        "-rtc",
-                        "clock=vm",
+                        # All peers run on guest loopback. In the default
+                        # guest mode, advance guest time with emulation so
+                        # host scheduling stalls cannot consume a one-second
+                        # authorization mid-instruction. Wall mode omits
+                        # -icount; see qemu_clock_args().
+                        *qemu_clock_args(clock),
                         "-cpu",
                         "max",
                         "-m",
@@ -365,6 +431,7 @@ $b poweroff -f
                     timeout=55,
                     check=True,
                 )
+                elapsed = time.monotonic() - started
             text = log.read_text(errors="replace")
             required = (
                 [
@@ -430,6 +497,14 @@ $b poweroff -f
                     "status_peer_push_deliveries=3",
                     "status_peer_client_closed=passed",
                 ]
+            elif role == "renew-local":
+                required = [
+                    "local dashboard admission renewal and withdrawal passed",
+                    "kernel_quic_status_stage=push_resume_expired",
+                    "resumed_after=7:19",
+                    "status_peer_renewal_sessions=2",
+                    "status_rc=0",
+                ]
             elif role == "renew":
                 required = [
                     "kernel_quic_status_stage=push_first_expired",
@@ -469,7 +544,10 @@ $b poweroff -f
                     "runtime_status_error=",
                     "status_rc=1",
                 ]
-            if role.startswith("renew-") and text.count("dashboard delivery ") != 3:
+            if (
+                role in ("renew-revoked", "renew-stale")
+                and text.count("dashboard delivery ") != 3
+            ):
                 raise RuntimeError(f"unexpected renewal delivery, see {log}")
             required_markers = required + ["pin-test-complete"]
             if role in ("status", "revoked", "subscription") or role.startswith(
@@ -479,8 +557,10 @@ $b poweroff -f
             if any(m not in text for m in required_markers) or any(
                 m in text for m in ("WARNING:", "BUG:", "Kernel panic")
             ):
-                raise RuntimeError(f"failed {role}, see {log}")
-            print(role, "passed")
+                raise RuntimeError(
+                    f"failed {role} clock={clock} elapsed={elapsed:.3f}s, see {log}"
+                )
+            print(format_role_elapsed(role, clock, elapsed))
 
 
 if __name__ == "__main__":

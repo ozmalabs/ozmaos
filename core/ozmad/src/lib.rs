@@ -39,6 +39,8 @@ pub mod capability_worker_channel;
 pub mod capability_worker_control;
 pub mod cgroup_v2;
 pub mod controller_peer_policy;
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+pub mod dashboard_subscription;
 pub mod development_selector;
 pub mod document_docx;
 pub mod document_html;

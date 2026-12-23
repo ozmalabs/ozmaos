@@ -44,6 +44,9 @@ fn run() -> Result<(), String> {
             RuntimeContext::App(app) => app.as_ref(),
             _ => unreachable!(),
         };
+        if std::env::var_os("OZMA_STATUS_LOCAL").is_some() {
+            return local_dashboard(&policy_path, app);
+        }
         let mut last = None;
         let mut count = 0;
         let revoke = std::env::var("OZMA_STATUS_REVOKE_AFTER_PUSH").as_deref() == Ok("1");
@@ -174,6 +177,106 @@ fn run() -> Result<(), String> {
     println!("runtime-kernel-quic-status-effects={:?}", handler.effects());
     println!("runtime-context=synthetic-host-authorized-fixture");
     println!("guest-result=passed qualification=none");
+    Ok(())
+}
+
+fn local_dashboard(path: &Path, app: &AppSessionContext) -> Result<(), String> {
+    use ozmad::{
+        app_session::{SessionAuthority, SessionRegistry},
+        broker::{BrokerFault, PeerCredentials},
+        mapping_bootstrap::{ChannelContext, ProfileKey},
+        mapping_bootstrap_broker::MappingReadyRegistry,
+    };
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::net::UnixStream,
+        sync::atomic::AtomicBool,
+        time::Duration,
+    };
+    let peer = PeerCredentials {
+        pid: std::process::id(),
+        uid: unsafe { libc::getuid() },
+        gid: unsafe { libc::getgid() },
+    };
+    let sessions = SessionAuthority::new(SessionRegistry::default());
+    let ready = MappingReadyRegistry::default();
+    let deny = || -> Result<(), String> {
+        let (sock, _client) = UnixStream::pair().map_err(|e| e.to_string())?;
+        if ozmad::dashboard_subscription::serve(
+            sock,
+            path,
+            sessions.clone(),
+            ready.clone(),
+            &AtomicBool::new(false),
+        ) != Err(BrokerFault::Denied)
+        {
+            return Err("unexpected dashboard admission".into());
+        }
+        Ok(())
+    };
+    deny()?;
+    sessions
+        .bind_verified(
+            peer,
+            app.clone(),
+            vec![Operation::StatusRead, Operation::MappingBootstrap],
+        )
+        .map_err(|e| format!("bind: {e:?}"))?;
+    deny()?;
+    let key = ChannelContext {
+        fresh: true,
+        authenticated: true,
+        ordered: true,
+        reliable: true,
+        bidirectional: true,
+        attachment: app.session.clone(),
+        service_instance: "status-peer-development".into(),
+        caller_scope: app.app_instance.clone(),
+    }
+    .binding_key()
+    .map_err(|_| "binding")?;
+    ready
+        .activate(
+            key,
+            ProfileKey::from_descriptor_octets(include_bytes!(
+                "../../../../sdk/c-abi/contracts/status-mapping-descriptor-v1.json"
+            )),
+        )
+        .map_err(|_| "ready")?;
+    let (sock, client) = UnixStream::pair().map_err(|e| e.to_string())?;
+    client
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(client);
+    let authority = sessions.clone();
+    let policy = path.to_owned();
+    let worker = std::thread::spawn(move || {
+        ozmad::dashboard_subscription::serve(
+            sock,
+            &policy,
+            authority,
+            ready,
+            &AtomicBool::new(false),
+        )
+    });
+    for sequence in 19..=24 {
+        let mut line = String::new();
+        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        let frame: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if frame["generation"] != 7
+            || frame["sequence"] != sequence
+            || frame["flags_v1"] != json!([1])
+        {
+            return Err("wrong dashboard frame".into());
+        }
+    }
+    sessions.revoke_pid(peer.pid).map_err(|_| "revoke")?;
+    if worker.join().map_err(|_| "worker panic")? != Err(BrokerFault::Denied)
+        || !reader.fill_buf().map_err(|e| e.to_string())?.is_empty()
+    {
+        return Err("session withdrawal did not close dashboard".into());
+    }
+    println!("local dashboard admission renewal and withdrawal passed");
     Ok(())
 }
 

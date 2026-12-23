@@ -346,6 +346,7 @@ enum ForcedKernelStatusMode {
     Kernel { policy_path: std::path::PathBuf },
     KernelUnavailable { policy_path: std::path::PathBuf },
     KernelMappingTest { policy_path: std::path::PathBuf },
+    KernelSubscription { policy_path: std::path::PathBuf },
 }
 
 fn read_forced_kernel_status_mode(
@@ -440,6 +441,14 @@ fn read_forced_kernel_status_mode(
                 )
             })?,
         }),
+        "kernel-subscription" => Ok(ForcedKernelStatusMode::KernelSubscription {
+            policy_path: config.policy_path.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "kernel-subscription requires a root-owned policy_path",
+                )
+            })?,
+        }),
         "kernel-mapping-test" => Ok(ForcedKernelStatusMode::KernelMappingTest {
             policy_path: config.policy_path.ok_or_else(|| {
                 io::Error::new(
@@ -450,7 +459,7 @@ fn read_forced_kernel_status_mode(
         }),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "forced status mode must be unavailable, kernel, kernel-unavailable, or kernel-mapping-test",
+            "unknown forced status mode",
         )),
     }
 }
@@ -2088,6 +2097,8 @@ fn run_supervisor() -> io::Result<()> {
             let mut mapped_status_handler: Option<
                 Box<dyn ozmad::broker::RequestHandler<ozmad::broker_runtime::RuntimeContext>>,
             > = None;
+            #[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+            let mut subscription = None;
             if let ForcedKernelStatusMode::Kernel { policy_path } = forced_status_mode {
                 // Never retain the ordinary provider while forced mode is
                 // selected; only a successfully composed kernel handler may
@@ -2145,6 +2156,22 @@ fn run_supervisor() -> io::Result<()> {
                 eprintln!(
                     "ozmad-broker: forced kernel status selected; userspace fallback is disabled"
                 );
+            } else if let ForcedKernelStatusMode::KernelSubscription { policy_path } = forced_status_mode {
+                status_handler = None;
+                #[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+                {
+                    let ready = ozmad::mapping_bootstrap_broker::MappingReadyRegistry::default();
+                    let uid = unsafe { libc::geteuid() };
+                    match ozmad::broker_runtime::mapped_status_handler(policy_path.clone(), uid, ready.clone()) {
+                        Ok(handler) => {
+                            mapped_status_handler = Some(Box::new(handler));
+                            subscription = Some((policy_path, ready));
+                        }
+                        Err(error) => eprintln!("ozmad-broker: subscription disabled: {error:?}"),
+                    }
+                }
+                #[cfg(not(all(feature = "kernel-quic-helper", target_os = "linux")))]
+                let _ = policy_path;
             } else if let ForcedKernelStatusMode::KernelMappingTest { policy_path } =
                 forced_status_mode
             {
@@ -2305,6 +2332,16 @@ fn run_supervisor() -> io::Result<()> {
                     return;
                 }
             };
+            #[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+            let subscription_worker = subscription.map(|(path, ready)| {
+                let shutdown = listener_thread_shutdown.clone();
+                let sessions = app_sessions.clone();
+                thread::Builder::new().name("ozmad-dashboard".into()).spawn(move || {
+                    if let Err(error) = ozmad::dashboard_subscription::listen(path, sessions, ready, &shutdown) {
+                        eprintln!("ozmad-broker: dashboard listener unavailable: {error}");
+                    }
+                })
+            });
             let result = ozmad::broker_runtime::run_local_runtime_listener(
                 &listener_thread_shutdown,
                 ozmad::broker_runtime::RuntimeListenerConfig {
@@ -2370,6 +2407,12 @@ fn run_supervisor() -> io::Result<()> {
             if let Err(error) = result {
                 listener_thread_shutdown.store(true, std::sync::atomic::Ordering::Release);
                 let _ = listener_status_tx.send(error.to_string());
+            }
+            #[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+            if let Some(worker) = subscription_worker {
+                if worker.map_or(true, |worker| worker.join().is_err()) {
+                    eprintln!("ozmad-broker: dashboard worker failed");
+                }
             }
             if app_host_worker.join().is_err() {
                 let _ = listener_status_tx.send("app autostart worker panicked".into());

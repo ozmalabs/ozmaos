@@ -253,17 +253,22 @@ mod development {
             F: FnMut(&StatusSnapshot) -> Result<(), BrokerFault>,
         {
             let mut cursor = initial_cursor;
-            // A first response can arrive after expiry. Discard it and the
-            // socket; never retry after a callback or on an authority error.
-            'connect: for attempt in 0..2 {
+            // Only an expired lease may trigger a fresh connection. Resume
+            // after the last successful callback; never repeat a delivery.
+            let mut delivered = 0;
+            'connect: for attempt in 0..3 {
                 let token = self
                     .authorize_for_status_read(app, binding)?
                     .ok_or(BrokerFault::BackendUnavailable)?;
                 let pending = self.pending.take().ok_or(BrokerFault::BackendUnavailable)?;
-                for index in 0..3 {
+                let start = delivered;
+                while delivered < 3 {
                     let mut current = binding.clone();
                     self.refresh_binding_time(app, &mut current)?;
                     self.validate_binding(&current)?;
+                    if pending.lease.ensure_live_at(current.now_ms).is_err() {
+                        continue 'connect;
+                    }
                     token.authorizes_binding(&current, current.now_ms)?;
                     token.authorizes_socket(&pending.socket.file)?;
                     pending.lease.authorizes_status_read(
@@ -280,7 +285,7 @@ mod development {
                     )?;
                     let snapshot = pending
                         .socket
-                        .request_status_push(&current, index == 0, initial_cursor)
+                        .request_status_push(&current, delivered == start, cursor)
                         .inspect_err(|e| debug_stage("push_frame", e))?;
                     let after_io = Self::trusted_now_ms(&mut self.last_clock_ms, current.now_ms)?;
                     let mut checked = binding.clone();
@@ -292,9 +297,15 @@ mod development {
                     {
                         return Err(BrokerFault::Denied);
                     }
-                    if index == 0 && attempt == 0 && pending.lease.ensure_live_at(after_io).is_err()
-                    {
-                        debug_stage("push_first_expired", &BrokerFault::BackendUnavailable);
+                    if attempt < 2 && pending.lease.ensure_live_at(after_io).is_err() {
+                        debug_stage(
+                            if delivered == 0 {
+                                "push_first_expired"
+                            } else {
+                                "push_resume_expired"
+                            },
+                            &BrokerFault::BackendUnavailable,
+                        );
                         continue 'connect;
                     }
                     pending
@@ -329,8 +340,9 @@ mod development {
                     if cursor.is_some_and(|old| next <= old) {
                         return Err(BrokerFault::Denied);
                     }
-                    cursor = Some(next);
                     deliver(&snapshot)?;
+                    cursor = Some(next);
+                    delivered += 1;
                     let after_delivery = Self::trusted_now_ms(&mut self.last_clock_ms, after_io)?;
                     let mut final_binding = binding.clone();
                     final_binding.now_ms = after_delivery;

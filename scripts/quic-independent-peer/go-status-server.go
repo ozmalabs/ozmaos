@@ -214,14 +214,14 @@ func main() {
 	}
 }
 
-// Allow one discarded first response per session. Only the cursor in the
-// request advances the fixture to the second batch.
+// Resume only at a cursor the fixture has already sent.
 func servePush(ctx context.Context, listener *quic.Listener) {
 	renew := os.Getenv("OZMA_STATUS_RENEW") == "1"
 	revoke := os.Getenv("OZMA_STATUS_REVOKE_AFTER_PUSH") == "1"
 	complete := false
 	var attempts [2]int
-	for attempt := 0; attempt <= 4; attempt++ {
+	highest := 18
+	for attempt := 0; attempt <= 6; attempt++ {
 		acceptCtx := ctx
 		if complete {
 			var stop context.CancelFunc
@@ -248,23 +248,33 @@ func servePush(ctx context.Context, listener *quic.Listener) {
 		if err := json.NewDecoder(io.LimitReader(stream, 4096)).Decode(&req); err != nil || req.ProtocolVersion != 1 || req.Operation != "status_push" || req.Payload.Profile != "org.ozma.indicators/1" || req.RequestID == "" {
 			log.Fatal("invalid renewed push request")
 		}
-		session := 0
+		session, start := 0, 0
 		if req.Payload.After != nil {
-			if !renew || *req.Payload.After != [2]uint64{7, 21} || attempts[0] == 0 || os.Getenv("OZMA_STATUS_REVOKE_BETWEEN_SESSIONS") == "1" {
+			after := *req.Payload.After
+			if after[0] != 7 || after[1] < 19 || after[1] > 23 || after[1] > uint64(highest) {
 				log.Fatal("unexpected renewal cursor")
 			}
-			session = 1
+			session, start = int(after[1]-18)/3, int(after[1]-18)%3
+			if session == 1 && (!renew || os.Getenv("OZMA_STATUS_REVOKE_BETWEEN_SESSIONS") == "1") {
+				log.Fatal("unauthorized second batch")
+			}
+			if start > 0 {
+				fmt.Printf("resumed_after=7:%d\n", after[1])
+			}
 		}
 		attempts[session]++
-		if attempts[session] > 2 {
+		if attempts[session] > 3 {
 			log.Fatal("too many requests")
 		}
 		expire := attempt == 0 && os.Getenv("OZMA_STATUS_EXPIRE_FIRST") == "1"
 		if expire {
 			time.Sleep(1100 * time.Millisecond)
 		}
-		sent := 0
-		for i := 0; i < 3; i++ {
+		sent := start
+		for i := start; i < 3; i++ {
+			if attempt == 0 && i == 1 && os.Getenv("OZMA_STATUS_EXPIRE_MIDDLE") == "1" {
+				time.Sleep(1100 * time.Millisecond)
+			}
 			captured := time.Now().Add(-5 * time.Second).UnixMilli()
 			sequence := 19 + session*3 + i
 			stale := session == 1 && os.Getenv("OZMA_STATUS_STALE") == "1"
@@ -281,6 +291,9 @@ func servePush(ctx context.Context, listener *quic.Listener) {
 				log.Fatal(err)
 			}
 			sent++
+			if sequence > highest {
+				highest = sequence
+			}
 			if expire || (revoke && sent == 2) {
 				break
 			}

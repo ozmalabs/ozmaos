@@ -303,6 +303,15 @@ pub fn load_development_mapped_kernel_status_handler(
     path: impl Into<std::path::PathBuf>,
     owner_uid: u32,
 ) -> Result<impl RequestHandler<RuntimeContext>, BrokerFault> {
+    mapped_status_handler(path, owner_uid, Default::default())
+}
+
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+pub fn mapped_status_handler(
+    path: impl Into<std::path::PathBuf>,
+    owner_uid: u32,
+    ready: crate::mapping_bootstrap_broker::MappingReadyRegistry,
+) -> Result<impl RequestHandler<RuntimeContext>, BrokerFault> {
     let path = path.into();
     let source =
         crate::kernel_quic_status_source::DevelopmentKernelQuicStatusSource::load_root_owned(
@@ -317,7 +326,6 @@ pub fn load_development_mapped_kernel_status_handler(
     if profile != "org.ozma.indicators/1" {
         return Err(BrokerFault::Denied);
     }
-    let ready = crate::mapping_bootstrap_broker::MappingReadyRegistry::default();
     let policy = policy.with_mapping_ready_registry(ready.clone());
     let source = source.with_mapping_ready_registry(ready.clone());
     let status = crate::forced_kernel_status_broker::ForcedKernelStatusBrokerService::with_source(

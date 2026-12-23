@@ -76,19 +76,45 @@ connection after 1.1 seconds. The source reloads policy, authenticates and
 obtains a fresh lease. It carries the last delivered cursor into the new
 stream and includes it as `payload.after` on reconnect. The success case
 deliberately delays the first frame past expiry. The client discards that
-frame and socket and retries once with fresh authorization before delivering
-7:19–7:24 across two valid sessions. There is no retry after delivery or
-after a revocation failure. The stale case repeats 7:21
+frame and socket and reauthenticates before delivering 7:19–7:24. A batch
+allows up to three connections. If expiry interrupts a batch before its next
+delivery, the new request resumes after the last successful callback. A
+callback error or revocation ends the operation. The stale case repeats 7:21
 and must fail before the delivery callback. The revocation case replaces
 the policy between connections and requires lease denial and peer-observed
-closure without a second request stream. The probe uses a synthetic app
-and two bounded streams; continuous production dashboard enrollment remains
-open.
+closure without a second request stream. `renew-local` uses a Unix socket
+pair and a fixture registry. It requires denial before binding and before
+READY, forced expiry after 7:19, resumption at 7:20, six ordered snapshots
+in total, then EOF after the PID binding is revoked.
 
-The loopback guests use QEMU `-icount shift=0,sleep=off -rtc clock=vm`.
+### Opt-in dashboard listener
+
+Build ozmad with `kernel-quic-helper`. The root-owned selector
+`/etc/ozma/forced-kernel-status.json` accepts the following development mode:
+
+```json
+{"format":1,"mode":"kernel-subscription","policy_path":"/etc/ozma/kernel-quic-status.json"}
+```
+
+Provision `/run/ozma` with the broker's protected directory permissions.
+The listener requires a fresh `/run/ozma/dashboard.sock` path. A launched app
+needs a recorded artifact digest, StatusRead and MappingBootstrap grants,
+and the matching READY profile from the regular broker. Connect once and
+read newline-delimited JSON without writing. Each line carries `profile`,
+`generation`, `sequence`, `captured_at_ms` and `flags_v1`. Ignore incomplete
+lines on EOF. A dedicated worker serves one consumer at a time; it checks
+the process binding and account permissions before each write, and reopens
+the authenticated QUIC stream after each batch while retaining the cursor.
+Shutdown, backpressure, a changed binding, revoked policy or loss of READY
+ends the subscription. The cursor belongs to the local connection. The
+transport still requires development credentials and fixture revocation.
+
+By default the loopback guests use QEMU `-icount shift=0,sleep=off -rtc clock=vm`.
 The one-second authorization limit and expiry injection run on guest time.
-Wall-clock trials saw intermittent first-frame expiry. These functional
-checks do not qualify real-time latency or deployment under load.
+Set `OZMA_QUIC_CLOCK=wall` to omit instruction counting. The harness reports
+host elapsed time per guest, including boot and teardown. Earlier wall-clock
+trials saw intermittent first-frame expiry. These functional checks do not
+qualify real-time latency or deployment under load.
 
 Rebuild the candidate if the kernel configuration changes. New builds
 record the configuration hash in `build-info.txt`; capture checks that hash
