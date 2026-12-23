@@ -54,4 +54,6 @@ timeout 45 qemu-system-x86_64 -nodefaults -no-user-config -no-reboot -sandbox on
 grep 'evdev duplicate revoked after account lease withdrawal' "$work/guest.log"
 grep 'credential-bound seat handoff passed' "$work/guest.log"
 grep 'seat descriptor survived renewal' "$work/guest.log"
+grep 'seat descriptor revoked on client disconnect' "$work/guest.log"
+grep 'seat descriptor reissued on reconnect' "$work/guest.log"
 if grep -E 'BUG:|WARNING:|Kernel panic' "$work/guest.log"; then exit 1; fi
