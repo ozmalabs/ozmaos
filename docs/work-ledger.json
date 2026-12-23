@@ -3858,8 +3858,8 @@
       "evidence_paths": [
         "scripts/qemu-runtime-admitted-workload-e2e-smoke.sh",
         "docs/evidence/ci-current-e1e641-admitted-e2e/boot-report.json",
-        "docs/evidence/ci-current-e1e641-admitted-e2e/positive.log",
-        "docs/evidence/ci-current-e1e641-admitted-e2e/negative.log",
+        "docs/evidence/ci-current-e1e641-admitted-e2e/positive.log.gz",
+        "docs/evidence/ci-current-e1e641-admitted-e2e/negative.log.gz",
         "docs/project-roadmap.md",
         "docs/evidence/ci-fe263d5-admitted-workload-qemu/runtime-admitted-workload-e2e-report.json",
         "docs/evidence/ci-fe263d5-admitted-workload-qemu/base/provenance.json",

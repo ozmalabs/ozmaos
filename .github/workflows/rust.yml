@@ -68,9 +68,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes musl-tools
       - name: Install musl Rust target
         run: rustup target add x86_64-unknown-linux-musl
+      - name: Fetch pinned controller source for the A4 evidence check
+        run: |
+          curl --fail --silent --show-error --retry 2 --max-time 30 \
+            https://raw.githubusercontent.com/ozmalabs/ozma/b30e9dfae1b92dfd43304b58966c9be373f469a2/ozma-capability-workload/tests/ozmad_o1_dev_endpoint.rs \
+            --output "$RUNNER_TEMP/ozmad_o1_dev_endpoint.rs"
       - name: Run local checks, including optional SQLite host validation
         env:
           OZMA_CHECK_MUSL: '1'
+          OZMA_O1_LEDGER_SOURCE: ${{ runner.temp }}/ozmad_o1_dev_endpoint.rs
         run: scripts/check.sh
 
   sdk-native-tests:
@@ -958,7 +964,8 @@ jobs:
         with:
           cache-directories: target/ozmaos-qemu-cargo-target
       - name: Install isolated StatusRead QEMU inputs
-        run: sudo apt-get update && sudo apt-get install --yes musl-tools busybox-static cpio qemu-system-x86 binutils build-essential libgnutls28-dev
+        # The isolated smoke uses -nographic. Avoid downloading the optional GUI stack.
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools busybox-static cpio qemu-system-x86 qemu-utils seabios ipxe-qemu binutils build-essential libgnutls28-dev
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22.2'
@@ -990,11 +997,21 @@ jobs:
             "$shared/candidate/inputs/busybox" \
             "$output" \
             "$shared/candidate"
+          test -s "$output/runtime-app-broker-e2e-report.json"
       - name: Upload isolated StatusRead case evidence
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: ozmaos-2b-status-read-${{ matrix.case }}
+          path: ${{ runner.temp }}/ozmaos-2b-runtime-app-${{ matrix.case }}/
+          if-no-files-found: error
+          retention-days: 7
+      # A partial attempt must never shadow a successful retry in the matrix download.
+      - name: Retain incomplete StatusRead case diagnostics
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-incomplete-status-read-${{ matrix.case }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ozmaos-2b-runtime-app-${{ matrix.case }}/
           if-no-files-found: warn
           retention-days: 7

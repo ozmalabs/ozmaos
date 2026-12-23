@@ -251,7 +251,7 @@ fn snapshot_at(
             .len();
         record.truncate(size);
     }
-    if record.starts_with(DELTA) && revision > 1 && (revision - 1) % INTERVAL != 0 {
+    if record.starts_with(DELTA) && revision > 1 && !(revision - 1).is_multiple_of(INTERVAL) {
         let base = snapshot_at(store, owner, revision - 1, key)?;
         apply_change(&base, &record)
     } else if valid_snapshot(&record) {
@@ -621,7 +621,8 @@ fn lifecycle(
             "previous_generation":null,"previous_digest":null}),
         );
     }
-    let row: Option<(i64,String,String,Option<String>,Option<String>)> = tx.query_row(
+    type InstallationRow = (i64, String, String, Option<String>, Option<String>);
+    let row: Option<InstallationRow> = tx.query_row(
         "SELECT revision,generation,digest,previous_generation,previous_digest FROM installs WHERE id=?1", [id],
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
     let (rev, current, current_digest, previous, previous_digest) =
