@@ -2261,6 +2261,13 @@ fn run_supervisor() -> io::Result<()> {
                         let _ = app_host.shutdown(Duration::from_secs(2));
                         return;
                     }
+                    let mut input_seats = match ozmad::seat_handoff::InputListener::configured() {
+                        Ok(listener) => listener,
+                        Err(error) => {
+                            eprintln!("ozmad-broker: input handoff disabled: {error}");
+                            None
+                        }
+                    };
                     if let Err(error) = app_host.launch_autostart() {
                         let _ = app_host_status_tx
                             .send(format!("configured app autostart failed: {error}"));
@@ -2268,6 +2275,12 @@ fn run_supervisor() -> io::Result<()> {
                     }
                     let mut next_check = std::time::Instant::now();
                     while !app_host_shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                        if let Some(listener) = input_seats.as_mut() {
+                            if let Err(error) = listener.tick(&mut app_host) {
+                                eprintln!("ozmad-broker: input handoff failed: {error}");
+                                break;
+                            }
+                        }
                         if std::time::Instant::now() >= next_check {
                             if let Err(error) = app_host.reconcile_account_leases(Duration::from_secs(2)) {
                                 eprintln!("ozmad-broker: lease cleanup pending: {error}");

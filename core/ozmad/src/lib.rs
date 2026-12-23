@@ -125,6 +125,7 @@ pub mod resource_observation;
 pub mod runtime_app_host;
 pub mod sdk_discovery_admission;
 pub mod seat_devices;
+pub mod seat_handoff;
 pub mod seed;
 pub mod slot_stager;
 #[cfg(feature = "sqlite-provider")]

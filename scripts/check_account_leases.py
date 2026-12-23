@@ -34,6 +34,14 @@ def main():
             authority.grant("Y", "seat:1", "auditor", ttl_ms=10)
             if json.loads(output.read_bytes()) != json.loads(fixture.read_bytes()):
                 raise RuntimeError("SDK and ozmad account lease contracts differ")
+            authority.renew("seat:1", 3, ttl_ms=20)
+            refreshed = json.loads(output.read_bytes())
+            if (
+                refreshed["revision"] != 4
+                or refreshed["leases"][1]["generation"] != 3
+                or refreshed["leases"][1]["expiresAt"] != 120
+            ):
+                raise RuntimeError("renewal failed to preserve seat generation")
             authority.revoke("seat:0", 2)
             if any(
                 l["resource"] == "seat:0"

@@ -66,6 +66,9 @@ impl Default for SeatDevices {
     }
 }
 impl SeatDevices {
+    pub(crate) fn discard_unused(&mut self, resource: &str) {
+        self.ready.remove(resource);
+    }
     pub fn provision(&mut self, resource: &str, devices: Vec<Device>) -> io::Result<()> {
         if !resource.starts_with("seat:")
             || resource.len() <= 5

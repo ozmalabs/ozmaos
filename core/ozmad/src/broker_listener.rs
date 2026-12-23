@@ -25,7 +25,7 @@ const LINUX_SUN_PATH_MAX: usize = 108;
 
 pub struct BrokerListener {
     listener: UnixListener,
-    _lock_file: File,
+    _lock_file: Option<File>,
     socket_path: PathBuf,
     socket_device: u64,
     socket_inode: u64,
@@ -76,13 +76,26 @@ impl BrokerListener {
     /// A stale owned socket is removed; all other existing path types and
     /// foreign-owned sockets are refused.
     pub fn bind(path: impl AsRef<Path>, client_timeout: Duration) -> io::Result<Self> {
+        Self::bind_inner(path.as_ref(), client_timeout, true)
+    }
+
+    /// Atomic bind only. Refuse existing paths, including stale sockets, on
+    /// input guests where the kernel has no file locking support.
+    pub(crate) fn bind_fresh(path: &Path) -> io::Result<Self> {
+        Self::bind_inner(path, Duration::from_secs(1), false)
+    }
+
+    fn bind_inner(
+        requested_path: &Path,
+        client_timeout: Duration,
+        recover: bool,
+    ) -> io::Result<Self> {
         if client_timeout.is_zero() || client_timeout > MAX_CLIENT_TIMEOUT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "client timeout must be between 1ns and 30s",
             ));
         }
-        let requested_path = path.as_ref();
         let file_name = requested_path.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "socket path has no filename")
         })?;
@@ -98,8 +111,13 @@ impl BrokerListener {
             ));
         }
 
-        let lock_file = acquire_listener_lock(&socket_path)?;
-        remove_stale_owned_socket(&socket_path)?;
+        let lock_file = if recover {
+            let lock = acquire_listener_lock(&socket_path)?;
+            remove_stale_owned_socket(&socket_path)?;
+            Some(lock)
+        } else {
+            None
+        };
         let listener = UnixListener::bind(&socket_path)?;
         let identity = match socket_identity(&socket_path) {
             Ok(identity) => identity,
@@ -130,6 +148,10 @@ impl BrokerListener {
 
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    pub(crate) fn accept_local(&self) -> io::Result<UnixStream> {
+        self.listener.accept().map(|(stream, _)| stream)
     }
 
     /// Serve serially until `shutdown` is set. At most one accepted client is

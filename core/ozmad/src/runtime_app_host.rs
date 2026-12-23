@@ -55,6 +55,34 @@ pub struct RuntimeAppHost<P> {
     autostart_app_ids: Vec<String>,
 }
 
+#[cfg(feature = "qemu-smoke")]
+impl RuntimeAppHost<CatalogLaunchPolicy> {
+    /// Private in-memory registry for the isolated input guest. No launch
+    /// policy, cgroup owner or shared runtime state is attached.
+    pub fn input_guest(
+        context: AppSessionContext,
+        lease: crate::account_lease::Requirement,
+    ) -> io::Result<Self> {
+        let sessions = SessionAuthority::new(SessionRegistry::default());
+        let peer = crate::broker::PeerCredentials {
+            pid: std::process::id(),
+            uid: unsafe { libc::getuid() },
+            gid: unsafe { libc::getgid() },
+        };
+        sessions
+            .bind_for_launch(peer, context, vec![Operation::Health], Some(lease))
+            .map_err(|_| io::ErrorKind::PermissionDenied)?;
+        Ok(Self {
+            launcher: None,
+            policy: None,
+            sessions,
+            autostart_app_ids: Vec::new(),
+            devices: Default::default(),
+            focused: Default::default(),
+        })
+    }
+}
+
 impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
     /// Construct the no-app runtime. No process binding can be minted through
     /// the host and every launch attempt fails closed.
@@ -376,6 +404,13 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
         self.devices.provision(resource, devices)
     }
 
+    pub(crate) fn discard_unused_seat(&mut self, resource: &str) {
+        self.devices.discard_unused(resource);
+    }
+    pub(crate) fn has_seat_focus(&self, peer: crate::broker::PeerCredentials) -> bool {
+        self.focused.values().any(|holder| *holder == peer)
+    }
+
     /// The compositor supplies credentials from the local transport. The
     /// account, session and generation are resolved by the launcher registry.
     pub fn focus_seat(
@@ -393,6 +428,13 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
 
     pub fn unfocus_seat(&mut self, session: &str) -> io::Result<()> {
         self.focused.remove(session);
+        self.devices
+            .reconcile(&self.focused.keys().cloned().collect())
+    }
+
+    /// Undo a failed descriptor transfer even if the binding expired during sendmsg.
+    pub fn withdraw_peer_seat(&mut self, peer: crate::broker::PeerCredentials) -> io::Result<()> {
+        self.focused.retain(|_, holder| *holder != peer);
         self.devices
             .reconcile(&self.focused.keys().cloned().collect())
     }
@@ -729,7 +771,7 @@ fn read_trusted_app_catalog(path: &Path, owner_uid: u32) -> io::Result<Option<Ru
     Ok(Some(catalog))
 }
 
-fn read_private_policy(path: &Path, owner_uid: u32) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_private_policy(path: &Path, owner_uid: u32) -> io::Result<Option<Vec<u8>>> {
     if !path.is_absolute() {
         return Err(invalid_catalog("catalog path must be absolute"));
     }
@@ -1681,6 +1723,25 @@ mod tests {
         let (bound, grant) = sessions.seat_binding(peer).unwrap();
         assert_eq!(bound.owner, "owner:local");
         assert_eq!(grant.generation, 2);
+        let mut host = RuntimeAppHost::<CatalogLaunchPolicy> {
+            launcher: None,
+            policy: None,
+            sessions: sessions.clone(),
+            autostart_app_ids: Vec::new(),
+            focused: Default::default(),
+            devices: SeatDevices::with_revoke(|_| Ok(())),
+        };
+        use std::os::unix::net::UnixStream;
+        host.provision_seat("seat:0", vec![device()]).unwrap();
+        let (server, client) = UnixStream::pair().unwrap();
+        drop(client);
+        assert!(crate::seat_handoff::handoff(&server, &mut host).is_err());
+        assert!(host.focused.is_empty());
+        host.provision_seat("seat:0", vec![device()]).unwrap();
+        let (server, _client) = UnixStream::pair().unwrap();
+        crate::seat_handoff::handoff(&server, &mut host).unwrap();
+        assert_eq!(host.focused.get(&bound.session), Some(&peer));
+        assert!(crate::seat_handoff::handoff(&server, &mut host).is_err());
         assert!(sessions
             .seat_binding(PeerCredentials {
                 uid: peer.uid + 1,
@@ -1696,6 +1757,9 @@ mod tests {
         save(&snapshot);
         devices.reconcile(&focused).unwrap();
         assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 3);
+        host.reconcile_account_leases(Duration::from_secs(1))
+            .unwrap();
+        assert!(host.focused.is_empty());
         assert!(sessions.seat_binding(peer).is_err());
         assert!(sessions.authorize(peer, &request).is_err());
         save(&original);
