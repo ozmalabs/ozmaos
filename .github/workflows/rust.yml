@@ -997,11 +997,21 @@ jobs:
             "$shared/candidate/inputs/busybox" \
             "$output" \
             "$shared/candidate"
+          test -s "$output/runtime-app-broker-e2e-report.json"
       - name: Upload isolated StatusRead case evidence
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: ozmaos-2b-status-read-${{ matrix.case }}
+          path: ${{ runner.temp }}/ozmaos-2b-runtime-app-${{ matrix.case }}/
+          if-no-files-found: error
+          retention-days: 7
+      # A partial attempt must never shadow a successful retry in the matrix download.
+      - name: Retain incomplete StatusRead case diagnostics
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-incomplete-status-read-${{ matrix.case }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ozmaos-2b-runtime-app-${{ matrix.case }}/
           if-no-files-found: warn
           retention-days: 7
