@@ -60,6 +60,22 @@ pub struct SessionAuthority {
 }
 
 impl SessionAuthority {
+    pub(crate) fn seat_binding(
+        &self,
+        peer: PeerCredentials,
+    ) -> Result<(AppSessionContext, crate::account_lease::Requirement), BrokerFault> {
+        if !self.is_available() {
+            return Err(BrokerFault::Denied);
+        }
+        let registry = self.registry.lock().map_err(|_| BrokerFault::Denied)?;
+        registry.preflight_peer(peer)?;
+        let binding = registry.by_pid.get(&peer.pid).ok_or(BrokerFault::Denied)?;
+        Ok((
+            binding.context.clone(),
+            binding.account_lease.clone().ok_or(BrokerFault::Denied)?,
+        ))
+    }
+
     pub fn open_durable(path: impl Into<PathBuf>, owner_uid: u32) -> Result<Self, BrokerFault> {
         SessionRegistry::open_durable(path, owner_uid).map(Self::new)
     }

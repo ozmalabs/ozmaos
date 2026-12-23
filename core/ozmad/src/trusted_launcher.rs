@@ -238,6 +238,7 @@ pub trait AppLaunchPolicy {
 }
 
 struct ActiveApp {
+    account_lease: Option<crate::account_lease::Requirement>,
     app_id: String,
     session: String,
     owner: String,
@@ -610,11 +611,12 @@ impl TrustedAppLauncher {
         };
         let desktop_session = authorization.context.session.clone();
         let desktop_owner = authorization.context.owner.clone();
+        let account_lease = policy.account_lease(app_id);
         if let Err(error) = self.sessions.bind_for_launch(
             peer,
             authorization.context,
             authorization.operations,
-            policy.account_lease(app_id),
+            account_lease.clone(),
         ) {
             drop(barrier);
             let spawn_result = spawn
@@ -695,6 +697,7 @@ impl TrustedAppLauncher {
         self.active.insert(
             pid,
             ActiveApp {
+                account_lease,
                 app_id: spec.app_id,
                 session: desktop_session,
                 owner: desktop_owner,
@@ -704,6 +707,28 @@ impl TrustedAppLauncher {
             },
         );
         Ok(pid)
+    }
+
+    /// Recheck even idle applications. Stop every affected cgroup, retaining
+    /// failed cleanup for another attempt without disturbing unrelated seats.
+    pub fn reconcile_account_leases(&mut self, timeout: Duration) -> io::Result<()> {
+        let revoked: Vec<_> = self
+            .active
+            .iter()
+            .filter_map(|(&pid, app)| {
+                let lease = app.account_lease.as_ref()?;
+                crate::runtime_app_host::check_account_lease(&app.owner, lease, "use")
+                    .is_err()
+                    .then_some(pid)
+            })
+            .collect();
+        let mut result = Ok(());
+        for pid in revoked {
+            if let Err(error) = self.stop(pid, timeout) {
+                result = Err(error);
+            }
+        }
+        result
     }
 
     /// Stop one launched app. Revocation occurs before process cleanup.

@@ -14,8 +14,10 @@ def main():
     )
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
+        output = root / "snapshot.json"
         authority = AccountLeases(
             root / "authority.db",
+            publication_path=output,
             initialize=True,
             resources=["seat:0", "seat:1"],
             roles={"occupant": ["launch", "use"], "auditor": ["read"]},
@@ -25,14 +27,21 @@ def main():
             stopped=lambda: False,
             clock=lambda: 100,
         )
-        authority.grant("owner:local", "seat:0", "occupant")
-        if authority.available() != ["seat:1"]:
-            raise RuntimeError("permanent lease changed another seat")
-        authority.grant("Y", "seat:1", "auditor", ttl_ms=10)
-        output = root / "snapshot.json"
-        authority.publish(output)
-        if json.loads(output.read_bytes()) != json.loads(fixture.read_bytes()):
-            raise RuntimeError("SDK and ozmad account lease contracts differ")
+        with authority.publisher():
+            authority.grant("owner:local", "seat:0", "occupant")
+            if authority.available() != ["seat:1"]:
+                raise RuntimeError("permanent lease changed another seat")
+            authority.grant("Y", "seat:1", "auditor", ttl_ms=10)
+            if json.loads(output.read_bytes()) != json.loads(fixture.read_bytes()):
+                raise RuntimeError("SDK and ozmad account lease contracts differ")
+            authority.revoke("seat:0", 2)
+            if any(
+                l["resource"] == "seat:0"
+                for l in json.loads(output.read_bytes())["leases"]
+            ):
+                raise RuntimeError("revoked seat still published")
+        if output.exists():
+            raise RuntimeError("publisher failed to withdraw snapshot")
 
 
 if __name__ == "__main__":

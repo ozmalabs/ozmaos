@@ -47,6 +47,8 @@ const APP_CATALOG_PATH: &str = "/etc/ozma/apps-v1.json";
 /// requests. `recover` is deliberately explicit and requires trusted local
 /// specifications and a host policy implementation.
 pub struct RuntimeAppHost<P> {
+    devices: crate::seat_devices::SeatDevices,
+    focused: BTreeMap<String, crate::broker::PeerCredentials>,
     launcher: Option<TrustedAppLauncher>,
     policy: Option<P>,
     sessions: SessionAuthority,
@@ -68,6 +70,8 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
     pub fn disabled_with_session_authority(sessions: SessionAuthority) -> Self {
         sessions.disable();
         Self {
+            devices: Default::default(),
+            focused: Default::default(),
             launcher: None,
             policy: None,
             sessions,
@@ -101,6 +105,8 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
             }
         }
         Ok(Self {
+            devices: Default::default(),
+            focused: Default::default(),
             launcher: Some(launcher),
             policy: Some(policy),
             sessions,
@@ -361,6 +367,51 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
         launcher.launch(app_id, policy)
     }
 
+    /// Called only by the trusted device owner with fresh descriptors.
+    pub fn provision_seat(
+        &mut self,
+        resource: &str,
+        devices: Vec<crate::seat_devices::Device>,
+    ) -> io::Result<()> {
+        self.devices.provision(resource, devices)
+    }
+
+    /// The compositor supplies credentials from the local transport. The
+    /// account, session and generation are resolved by the launcher registry.
+    pub fn focus_seat(
+        &mut self,
+        peer: crate::broker::PeerCredentials,
+    ) -> io::Result<Vec<std::os::fd::OwnedFd>> {
+        let (context, required) = self
+            .sessions
+            .seat_binding(peer)
+            .map_err(|_| io::ErrorKind::PermissionDenied)?;
+        let fds = self.devices.grant(&context, &required)?;
+        self.focused.insert(context.session, peer);
+        Ok(fds)
+    }
+
+    pub fn unfocus_seat(&mut self, session: &str) -> io::Result<()> {
+        self.focused.remove(session);
+        self.devices
+            .reconcile(&self.focused.keys().cloned().collect())
+    }
+
+    pub fn reconcile_account_leases(&mut self, timeout: Duration) -> io::Result<()> {
+        self.focused.retain(|session, peer| {
+            self.sessions
+                .seat_binding(*peer)
+                .is_ok_and(|(ctx, _)| ctx.session == *session)
+        });
+        let devices = self
+            .devices
+            .reconcile(&self.focused.keys().cloned().collect());
+        if let Some(launcher) = &mut self.launcher {
+            launcher.reconcile_account_leases(timeout)?;
+        }
+        devices
+    }
+
     pub fn active_pids(&self) -> impl Iterator<Item = u32> + '_ {
         self.launcher
             .iter()
@@ -368,10 +419,12 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
     }
 
     pub fn shutdown(&mut self, timeout: Duration) -> io::Result<()> {
+        self.focused.clear();
+        let devices = self.devices.reconcile(&BTreeSet::new());
         if let Some(launcher) = &mut self.launcher {
             launcher.shutdown(timeout)?;
         }
-        Ok(())
+        devices
     }
 }
 
@@ -1577,6 +1630,32 @@ mod tests {
         save(&snapshot);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let auth = policy.authorize_launch(app).unwrap();
+        use crate::seat_devices::{Device, SeatDevices};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+        let mut devices = SeatDevices::with_revoke(|_| {
+            if ATTEMPTS.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(io::ErrorKind::WouldBlock.into())
+            } else {
+                Ok(())
+            }
+        });
+        let device = || Device::Evdev(std::fs::File::open("/dev/null").unwrap().into());
+        devices.provision("seat:0", vec![device()]).unwrap();
+        let req = policy.account_lease(app).unwrap();
+        let mut wrong = auth.context.clone();
+        wrong.owner = "Y".into();
+        assert!(devices.grant(&wrong, &req).is_err());
+        let focused = BTreeSet::from([auth.context.session.clone()]);
+        let _fds = devices.grant(&auth.context, &req).unwrap();
+        assert!(devices.grant(&auth.context, &req).is_err());
+        devices.reconcile(&focused).unwrap();
+        assert!(devices.reconcile(&BTreeSet::new()).is_err());
+        assert!(devices.provision("seat:0", vec![device()]).is_err());
+        devices.reconcile(&focused).unwrap();
+        assert!(devices.grant(&auth.context, &req).is_err());
+        devices.provision("seat:0", vec![device()]).unwrap();
+        let _second = devices.grant(&auth.context, &req).unwrap();
         let peer = PeerCredentials {
             pid: std::process::id(),
             uid: unsafe { libc::getuid() },
@@ -1599,6 +1678,15 @@ mod tests {
         };
         assert!(sessions.authorize(peer, &request).is_ok());
         let original = snapshot.clone();
+        let (bound, grant) = sessions.seat_binding(peer).unwrap();
+        assert_eq!(bound.owner, "owner:local");
+        assert_eq!(grant.generation, 2);
+        assert!(sessions
+            .seat_binding(PeerCredentials {
+                uid: peer.uid + 1,
+                ..peer
+            })
+            .is_err());
         snapshot["leases"][1]["account"] = "owner:local".into();
         save(&snapshot);
         assert!(sessions.authorize(peer, &request).is_err());
@@ -1606,6 +1694,9 @@ mod tests {
         snapshot["revision"] = 4.into();
         snapshot["leases"][0]["generation"] = 4.into();
         save(&snapshot);
+        devices.reconcile(&focused).unwrap();
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 3);
+        assert!(sessions.seat_binding(peer).is_err());
         assert!(sessions.authorize(peer, &request).is_err());
         save(&original);
         assert!(sessions.authorize(peer, &request).is_err());

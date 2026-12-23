@@ -154,11 +154,26 @@ original binding valid. Entries without `account_lease` retain their existing
 policy, so configure every path that requires the reservation. To verify the
 SDK wire fixture run `PYTHONPATH="$SDK/python" python3 scripts/check_account_leases.py`.
 
-### Device broker target
+### Seat devices and process cleanup
 
-The checks above cover admission and subsequent broker requests. They do
-not terminate a running process or withdraw open DRM, input or audio FDs.
-The following describes the device broker design.
+The runtime checks leased applications every 250 ms while idle. A failed
+check revokes the session and stops its cgroup. Failed cleanup is retried.
+The interval excludes time spent in policy I/O and process teardown.
+The SDK publisher can refresh the snapshot automatically; a host must run
+the publisher with trusted account and management callbacks.
+
+The trusted compositor adapter calls `RuntimeAppHost::provision_seat` with
+fresh evdev files or DRM lease/lessor pairs, then `focus_seat` with local
+peer credentials. The registry supplies the account and lease generation.
+Only an `occupant` binding can receive descriptors. Focus loss through
+`unfocus_seat`, session loss, shutdown and failed lease checks revoke the
+held files. The lessor stays private. Failed revocation quarantines the seat
+until cleanup succeeds; provision fresh files before the next activation.
+Tests cover retry with a mock revoker and `EVIOCREVOKE` on a virtual input
+device in a signed-module guest. Physical inventory discovery, compositor protocol
+integration, audio and hardware verification are still required.
+
+### Device broker target
 
 Seats are brokered by `ozmad`. A seat is a graph record binding display,
 input and audio devices to one session; this is the model Ozma's multi-seat

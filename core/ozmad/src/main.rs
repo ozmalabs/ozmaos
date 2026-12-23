@@ -2266,7 +2266,14 @@ fn run_supervisor() -> io::Result<()> {
                             .send(format!("configured app autostart failed: {error}"));
                         return;
                     }
+                    let mut next_check = std::time::Instant::now();
                     while !app_host_shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                        if std::time::Instant::now() >= next_check {
+                            if let Err(error) = app_host.reconcile_account_leases(Duration::from_secs(2)) {
+                                eprintln!("ozmad-broker: lease cleanup pending: {error}");
+                            }
+                            next_check = std::time::Instant::now() + Duration::from_millis(250);
+                        }
                         thread::sleep(Duration::from_millis(10));
                     }
                     if let Err(error) = app_host.shutdown(Duration::from_secs(2)) {
