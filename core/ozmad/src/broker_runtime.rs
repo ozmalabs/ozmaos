@@ -222,6 +222,26 @@ impl<S> RuntimeForcedKernelStatusSource<S> {
     }
 }
 
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+pub fn run_development_status_push(
+    path: impl Into<std::path::PathBuf>,
+    owner_uid: u32,
+    app: &AppSessionContext,
+    mut deliver: impl FnMut(&crate::status_broker::StatusSnapshot) -> Result<(), BrokerFault>,
+) -> Result<(), BrokerFault> {
+    let path = path.into();
+    let policy = crate::kernel_quic_status_source::DevelopmentKernelStatusPolicy::load_root_owned(
+        path.clone(),
+        owner_uid,
+    )?;
+    let mut source =
+        crate::kernel_quic_status_source::DevelopmentKernelQuicStatusSource::load_root_owned(
+            path, owner_uid,
+        )?;
+    let binding = <crate::kernel_quic_status_source::DevelopmentKernelStatusPolicy as crate::forced_kernel_status_broker::ForcedKernelStatusPolicy<AppSessionContext>>::binding_for(&policy, app, "org.ozma.indicators/1")?;
+    source.dashboard_push(app, &binding, |snapshot| deliver(snapshot))
+}
+
 /// Validate and adapt the development QUIC source selected by a root-owned
 /// policy file. The returned source is intentionally not installed by the
 /// default listener: runtime authority and connection composition must be

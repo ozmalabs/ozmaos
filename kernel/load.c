@@ -4,6 +4,7 @@
 #include <linux/bpf.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -21,6 +22,34 @@ static struct bpf_insn mapping[] = {
 	{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = 0 },
 	{ .code = BPF_JMP | BPF_EXIT },
 };
+
+static int add_peer(char *params, int fd)
+{
+	struct {
+		unsigned char key[32], peer[32], local[32];
+		int codec;
+		char name[16];
+	} request = { .codec = fd, .name = "eth1" };
+	int control = open("/dev/ozma-attach", O_WRONLY | O_CLOEXEC);
+	int result = 1;
+	if (control < 0) { perror("open attachment control"); return 1; }
+	unsigned char *fields[] = {request.key, request.local, request.peer};
+	const char *names[] = {"secret=", "local_node=", "peer_node="};
+	for (int i = 0; i < 3; i++) {
+		char *field = strsep(&params, " \n");
+		if (!field || strncmp(field, names[i], strlen(names[i]))) goto done;
+		field += strlen(names[i]);
+		if (strlen(field) != 64 || strspn(field, "0123456789abcdef") != 64) goto done;
+		for (int j = 0; j < 32; j++)
+			if (sscanf(field + j*2, "%2hhx", &fields[i][j]) != 1) goto done;
+	}
+	result = write(control, &request, sizeof(request)) != sizeof(request);
+	if (result) perror("attach eth1");
+done:
+	explicit_bzero(&request, sizeof(request));
+	close(control);
+	return result;
+}
 
 int main(int argc, char **argv)
 {
@@ -45,12 +74,19 @@ int main(int argc, char **argv)
 		fputs(log, stderr);
 		return 1;
 	}
-	int input = open("/attachment", O_RDONLY);
+	int extra = getenv("OZMA_SECOND_PEER") != NULL;
+	const char *path = extra ? "/second/attachment" : "/attachment";
+	int input = open(path, O_RDONLY | O_NOFOLLOW);
 	int module = open("/ozma.ko", O_RDONLY);
-	if (input < 0 || module < 0 || read(input, params, 280) <= 0 || unlink("/attachment"))
+	if (input < 0 || module < 0 || read(input, params, 280) <= 0 || unlink(path))
 		return 1;
+	if (extra) {
+		int status = add_peer(params, fd);
+		explicit_bzero(params, sizeof(params));
+		return status;
+	}
 	size_t end = strcspn(params, "\n");
-	snprintf(params + end, sizeof(params) - end, " codec_fd=%d", fd);
+	snprintf(params + end, sizeof(params) - end, " codec_fd=%d%s", fd, getenv("OZMA_REQUIRE_OPS") ? " require_ops=1" : "");
 	int result = syscall(SYS_finit_module, module, params, 0);
 	explicit_bzero(params, sizeof(params));
 	if (result)

@@ -120,6 +120,7 @@ source_tree_sha256=$SOURCE_TREE_SHA256
 kernel_source=$LINUX
 kernel_build_output=$KBUILD
 kernel_release=$REL
+kernel_config_sha256=$(sha256sum "$KBUILD/.config" | cut -d' ' -f1)
 module_vermagic=$VM
 build_command=kernel/quic/build.sh "$SOURCE" "$LINUX" "$KBUILD" "$OUT"
 tls_helper_symbol=quic_client_authenticated_handshake

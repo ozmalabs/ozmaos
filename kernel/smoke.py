@@ -2,6 +2,7 @@
 """Boot a staged OzmaPack kernel twice on a private Ethernet segment."""
 
 import argparse
+import hashlib
 import os
 import shutil
 import socket
@@ -30,6 +31,10 @@ if $b insmod /bad.ko; then exit 1; fi
 echo 'tampered module refused'
 $b insmod /quic.ko
 /loader mapping > /mapping
+if test -f /ops-loader; then
+    $b cat /ops-digests >> /mapping
+    export OZMA_REQUIRE_OPS=1
+fi
 for epoch in 1 2; do
 exec 3<>/dev/vport0p$epoch
 echo "bootstrap ready $epoch"
@@ -39,7 +44,17 @@ owner=$!
 while ! test -f /active; do $b kill -0 "$owner"; $b sleep 0.1; done
 test "$($b cat /active)" = "$((epoch - 1))"
 echo 'TLS attachment admitted'
+if test -f /ops-loader; then
+    /ops-loader /$((1024 / ($($b cat /active) + 1))).bpf.o &
+    ops=$!
+    while ! test -f /ops-ready; do $b kill -0 "$ops"; $b sleep 0.05; done
+fi
 /guest ROLE "$epoch"
+if test -f /ops-loader; then
+    echo done >/ops-stop
+    wait "$ops"
+    $b rm /ops-ready /ops-stop
+fi
 wait "$owner" || { test ROLE = 2 && test "$epoch" = 2; }
 $b sleep 0.2
 $b rmmod ozma
@@ -59,6 +74,7 @@ def capture_kernel(out, sdk, package):
         os.getenv("OZMA_QUIC_INTEROP")
         or os.getenv("OZMA_STATUS_PROBE")
         or os.getenv("OZMA_STATUS_SUBSCRIPTION")
+        or os.getenv("OZMA_STATUS_PUSH")
     ) and not os.getenv("OZMA_QUIC_BUILD"):
         raise ValueError("external QUIC checks require OZMA_QUIC_BUILD")
     prepare((out / "source").resolve(strict=True), check_only=True)
@@ -77,8 +93,29 @@ def capture_kernel(out, sdk, package):
         "attachment": out / "attachment",
         "probe_module": out / "quic.ko",
     }
+    if os.getenv("OZMA_STRUCT_OPS") == "1":
+        paths.update(
+            ops_loader=out / "ops-loader",
+            ops_standard=out / "1024.bpf.o",
+            ops_compact=out / "512.bpf.o",
+        )
     if os.getenv("OZMA_QUIC_BUILD"):
         artifacts = Path(os.environ["OZMA_QUIC_BUILD"]) / "artifacts"
+        info = dict(
+            line.split("=", 1)
+            for line in (artifacts.parent / "build-info.txt").read_text().splitlines()
+            if "=" in line
+        )
+        expected = info.get("kernel_config_sha256")
+        if not expected:
+            # Older local builds record the original output directory.
+            expected = hashlib.sha256(
+                (Path(info["kernel_build_output"]) / ".config").read_bytes()
+            ).hexdigest()
+        if expected != hashlib.sha256(paths["config"].read_bytes()).hexdigest():
+            raise ValueError(
+                "rebuild QUIC against the selected kernel configuration before signing"
+            )
         # Only sign an explicitly supplied, locally reviewed candidate.
         signed = out / "candidate-quic.ko"
         shutil.copyfile(artifacts / "quic.unsigned.ko", signed)
@@ -126,6 +163,10 @@ def run(out, sdk, busybox, work):
 def boot(out, staged, busybox, work):
     if os.geteuid() == 0:
         raise PermissionError("use an unprivileged account")
+    if os.getenv("OZMA_MULTI_PEER") == "1":
+        from peers import run as check_peers
+
+        check_peers(staged, busybox, work / "peers")
     if (staged / "quic.ko").exists():
         from quic.pinned import run as qualify
 
@@ -164,6 +205,18 @@ def boot(out, staged, busybox, work):
             check=True,
         )
         vcan = ""
+        ops = (staged / "ops_loader").is_file()
+        digests = b""
+        if os.getenv("OZMA_STRUCT_OPS") == "1" and not ops:
+            raise ValueError("missing signed struct_ops artifact set")
+        if ops:
+            shutil.copy(staged / "ops_loader", root / "ops-loader")
+            (root / "ops-loader").chmod(0o700)
+            for name, limit in (("ops_standard", 1024), ("ops_compact", 512)):
+                data = (staged / name).read_bytes()
+                (root / f"{limit}.bpf.o").write_bytes(data)
+                digests += hashlib.sha256(data).digest()
+            (root / "ops-digests").write_bytes(digests)
         if os.getenv("OZMA_VCAN_TEST"):
             shutil.copy(os.environ["OZMA_VCAN_TEST"], root / "vcan")
             vcan = "$b ip link add vcan0 type vcan\n$b ip link set vcan0 up\n/vcan"
@@ -174,7 +227,7 @@ def boot(out, staged, busybox, work):
             local_loader = Path(build) / "local-loader"
             subprocess.run(["cc", HERE / "load.c", "-o", local_loader], check=True)
             enrollment = enroll(
-                identities, subprocess.check_output([local_loader, "mapping"])
+                identities, subprocess.check_output([local_loader, "mapping"]) + digests
             )
         channels = []
         processes = []
@@ -393,6 +446,7 @@ def boot(out, staged, busybox, work):
             ):
                 if (
                     marker not in text
+                    or (ops and text.count("struct_ops released") != 2)
                     or (vcan and "SocketCAN FD min/max records verified" not in text)
                     or "ozma fixture: rejected auth=1 sequence=1 mapping=1" not in text
                     or "ozma fixture: rejected auth=2 sequence=1 mapping=1" not in text

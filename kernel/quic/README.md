@@ -61,5 +61,17 @@ The one-second lease starts after authentication; the broker refreshes its
 trusted clock before validating the token and again after I/O. After the
 third response the guest replaces its disposable policy with a revoked pin.
 The fourth handshake must fail lease issuance without opening a request
-stream. This exercises repeated reads and cancellation on revocation; a
-persistent push subscription and app enrollment remain separate work.
+stream.
+
+`OZMA_STATUS_PUSH=1` adds two single-stream cases alongside the existing
+roles. A single `status_push` request receives three length-prefixed JSON
+snapshots on one authenticated bidirectional stream. The client checks the
+request ID, profile, cursor, timestamps, flags, lease, socket and revocation
+before delivery. The second case replaces the policy after delivery two and
+requires an explicit revocation failure and peer-observed closure. The test
+fits inside the existing one-second lease. Continued streaming across lease
+renewals and real dashboard app enrollment are still required.
+
+Rebuild the candidate if the kernel configuration changes. New builds
+record the configuration hash in `build-info.txt`; capture checks that hash
+before signing the module for either slot.

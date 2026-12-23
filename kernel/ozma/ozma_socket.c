@@ -28,6 +28,26 @@ struct ozma_sock {
 static DEFINE_MUTEX(ozma_bind_lock);
 static LIST_HEAD(ozma_bound_sockets);
 
+void ozma_purge_peer(const u8 *node)
+{
+	struct ozma_sock *os;
+	mutex_lock(&ozma_bind_lock);
+	list_for_each_entry(os, &ozma_bound_sockets, bindings) {
+		struct sk_buff_head *queue = &os->sk.sk_receive_queue;
+		struct sk_buff *skb, *tmp;
+		spin_lock_bh(&queue->lock);
+		skb_queue_walk_safe(queue, skb, tmp) {
+			const struct sockaddr_ozma *src = (void *)skb->cb;
+			if (!memcmp(node, src->node, 32)) {
+				__skb_unlink(skb, queue);
+				kfree_skb(skb);
+			}
+		}
+		spin_unlock_bh(&queue->lock);
+	}
+	mutex_unlock(&ozma_bind_lock);
+}
+
 void ozma_revoke_sockets(void)
 {
 	struct ozma_sock *os;
@@ -148,7 +168,7 @@ static int ozma_recvmsg(struct socket *sock, struct msghdr *msg, size_t len,
 	pkt = skb_recv_datagram(sk, flags, &err);
 	if (!pkt)
 		return err;
-	if (!ozma_active()) {
+	if (!ozma_peer_active((void *)pkt->cb)) {
 		skb_free_datagram(sk, pkt);
 		return -EKEYREVOKED;
 	}
@@ -286,7 +306,10 @@ int ozma_deliver(const struct sockaddr_ozma *src,
 
 static int __init ozma_init(void)
 {
-	int err = proto_register(&ozma_proto, 0);
+	int err = ozma_codec_init();
+	if (err)
+		return err;
+	err = proto_register(&ozma_proto, 0);
 	if (err)
 		return err;
 	err = ozma_wire_start();

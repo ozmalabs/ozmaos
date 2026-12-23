@@ -298,7 +298,7 @@ fn supervise(
     let mut byte = [0];
     loop {
         check_policy(a, local, peer, codec)?;
-        if std::path::Path::new("/retire").try_exists()? {
+        if std::path::Path::new("retire").try_exists()? {
             return Ok(());
         }
         match conn.reader().read(&mut byte) {
@@ -410,10 +410,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let supervised = env::var_os("OZMA_SUPERVISE").is_some();
     let profiles = if supervised {
-        if codec.len() != 128 {
+        let ops = env::var_os("OZMA_REQUIRE_OPS").is_some();
+        if codec.len() != if ops { 192 } else { 128 } {
             return Err("unexpected local mapping bundle".into());
         }
-        vec![fingerprint(&codec[..64]), fingerprint(&codec[64..])]
+        let mut keys = Vec::new();
+        for index in 0..2 {
+            let mut descriptor = codec[index * 64..index * 64 + 64].to_vec();
+            if ops {
+                let digest = fingerprint(&fs::read(format!("/{}.bpf.o", 1024 >> index))?);
+                if digest != codec[128 + 32 * index..160 + 32 * index] {
+                    return Err("untrusted struct_ops program".into());
+                }
+                descriptor.extend_from_slice(&digest);
+            }
+            keys.push(fingerprint(&descriptor));
+        }
+        keys
     } else {
         vec![fingerprint(&codec)]
     };
@@ -473,7 +486,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(out);
     drop(secret);
     if supervised {
-        if a.output != std::path::Path::new("/attachment") {
+        let directory = if env::var_os("OZMA_SECOND_PEER").is_some() {
+            "/second"
+        } else {
+            "/"
+        };
+        if a.output != std::path::Path::new(directory).join("attachment")
+            || env::current_dir()? != std::path::Path::new(directory)
+        {
             return Err("unexpected parameter path".into());
         }
         let index = profiles
@@ -491,8 +511,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         unsafe {
             libc::alarm(55);
         }
-        fs::write("/active.new", format!("{index}\n"))?;
-        fs::rename("/active.new", "/active")?;
+        fs::write("active.new", format!("{index}\n"))?;
+        fs::rename("active.new", "active")?;
         let result = supervise(&a, &mut conn, local_id, peer_id, &codec);
         conn.send_close_notify();
         while conn.wants_write() {

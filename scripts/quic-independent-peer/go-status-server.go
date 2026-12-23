@@ -107,6 +107,10 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
+	if os.Getenv("OZMA_STATUS_PUSH") == "1" {
+		servePush(ctx, listener, os.Getenv("OZMA_STATUS_REVOKE_AFTER_PUSH") == "1")
+		return
+	}
 	flagsV1 := []int{1}
 	if configured := os.Getenv("OZMA_STATUS_FLAGS_V1"); configured != "" {
 		flag, parseErr := strconv.Atoi(configured)
@@ -206,6 +210,50 @@ func main() {
 			log.Fatal("unexpected fourth status request")
 		}
 		fmt.Println("subscription_revoked_no_stream=passed")
+	}
+}
+
+func servePush(ctx context.Context, listener *quic.Listener, revoke bool) {
+	connection, err := listener.Accept(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	stream, err := connection.AcceptStream(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	var req request
+	if err := json.NewDecoder(io.LimitReader(stream, 4096)).Decode(&req); err != nil || req.ProtocolVersion != 1 || req.Operation != "status_push" || req.Payload.Profile != "org.ozma.indicators/1" {
+		log.Fatal("invalid push request")
+	}
+	if req.RequestID == "" {
+		log.Fatal("missing push request ID")
+	}
+	for i := 0; i < 3; i++ {
+		if i > 0 {
+			time.Sleep(200 * time.Millisecond)
+		}
+		captured := time.Now().Add(-5 * time.Second).UnixMilli()
+		body, _ := json.Marshal(map[string]any{"protocol_version": 1, "request_id": req.RequestID, "result": map[string]any{"profile": req.Payload.Profile, "generation": 7, "sequence": 19 + i, "captured_at_ms": captured, "flags_v1": []int{1}}})
+		frame := append([]byte{}, byte(len(body)>>24), byte(len(body)>>16), byte(len(body)>>8), byte(len(body)))
+		frame = append(frame, body...)
+		if _, err := stream.Write(frame); err != nil {
+			log.Fatal(err)
+		}
+		if revoke && i == 1 {
+			break
+		}
+	}
+	if revoke {
+		fmt.Println("status_peer_push_deliveries=2")
+	} else {
+		fmt.Println("status_peer_push_deliveries=3")
+	}
+	select {
+	case <-connection.Context().Done():
+		fmt.Println("status_peer_client_closed=passed")
+	case <-ctx.Done():
+		log.Fatal("push client did not close")
 	}
 }
 

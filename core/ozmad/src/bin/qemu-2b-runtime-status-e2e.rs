@@ -5,7 +5,9 @@
 
 use ozmad::app_session::AppSessionContext;
 use ozmad::broker::{BrokerRequest, Operation, RequestHandler, StrictJson, PROTOCOL_VERSION};
-use ozmad::broker_runtime::{load_development_kernel_status_components, RuntimeContext};
+use ozmad::broker_runtime::{
+    load_development_kernel_status_components, run_development_status_push, RuntimeContext,
+};
 use ozmad::forced_kernel_status_broker::ForcedKernelStatusBrokerService;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -37,6 +39,50 @@ fn run() -> Result<(), String> {
         session_log_limits: None,
         settings: None,
     }));
+    if std::env::var("OZMA_STATUS_PUSH").as_deref() == Ok("1") {
+        let app = match &context {
+            RuntimeContext::App(app) => app.as_ref(),
+            _ => unreachable!(),
+        };
+        let mut last = None;
+        let mut count = 0;
+        let revoke = std::env::var("OZMA_STATUS_REVOKE_AFTER_PUSH").as_deref() == Ok("1");
+        let result = run_development_status_push(
+            &policy_path,
+            unsafe { libc::geteuid() },
+            app,
+            |snapshot| {
+                let cursor = (snapshot.generation, snapshot.sequence);
+                if last.is_some_and(|old| cursor <= old) {
+                    return Err(ozmad::broker::BrokerFault::Denied);
+                }
+                last = Some(cursor);
+                count += 1;
+                println!("dashboard delivery {}:{}", cursor.0, cursor.1);
+                if revoke && count == 2 {
+                    if policy_path != Path::new("/etc/ozma/kernel-quic-status.json") {
+                        return Err(ozmad::broker::BrokerFault::Denied);
+                    }
+                    std::fs::rename("/fixture-status-revoked", &policy_path)
+                        .map_err(|_| ozmad::broker::BrokerFault::Unavailable)?;
+                }
+                Ok(())
+            },
+        );
+        if revoke
+            && count == 2
+            && matches!(result, Err(ozmad::broker::BrokerFault::BackendUnavailable))
+        {
+            println!("push cancelled after revocation");
+            return Ok(());
+        }
+        result.map_err(|fault| format!("StatusPush failed: {fault:?}"))?;
+        if count != 3 {
+            return Err("push did not deliver exactly three snapshots".into());
+        }
+        println!("runtime-kernel-quic-status-push=passed");
+        return Ok(());
+    }
     let request = BrokerRequest {
         protocol_version: PROTOCOL_VERSION,
         request_id: "qemu-2b-runtime-status".into(),

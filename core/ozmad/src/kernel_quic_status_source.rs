@@ -237,6 +237,112 @@ mod development {
             self.mapping_ready = Some(registry);
             self
         }
+
+        /// Run the development dashboard push transaction on one authenticated
+        /// QUIC connection and one bidirectional request stream.
+        pub fn dashboard_push<F>(
+            &mut self,
+            app: &AppSessionContext,
+            binding: &StatusBinding,
+            mut deliver: F,
+        ) -> Result<(), BrokerFault>
+        where
+            F: FnMut(&StatusSnapshot) -> Result<(), BrokerFault>,
+        {
+            let token = self
+                .authorize_for_status_read(app, binding)?
+                .ok_or(BrokerFault::BackendUnavailable)?;
+            let pending = self.pending.take().ok_or(BrokerFault::BackendUnavailable)?;
+            let mut cursor = None;
+            for index in 0..3 {
+                let mut current = binding.clone();
+                self.refresh_binding_time(app, &mut current)?;
+                self.validate_binding(&current)?;
+                token.authorizes_binding(&current, current.now_ms)?;
+                token.authorizes_socket(&pending.socket.file)?;
+                pending.lease.authorizes_status_read(
+                    &pending.socket.file,
+                    app,
+                    &current,
+                    current.now_ms,
+                )?;
+                pending.lease.ensure_live_at(current.now_ms)?;
+                pending.permit.validate(
+                    &pending.lease.peer_spki_sha256(),
+                    &current,
+                    current.now_ms,
+                )?;
+                let snapshot = pending.socket.request_status_push(&current, index == 0)?;
+                let after_io = Self::trusted_now_ms(&mut self.last_clock_ms, current.now_ms)?;
+                let mut checked = binding.clone();
+                checked.now_ms = after_io;
+                self.validate_binding(&checked)?;
+                if snapshot.captured_at_ms > after_io || after_io - snapshot.captured_at_ms > 30_000
+                {
+                    return Err(BrokerFault::Denied);
+                }
+                pending.lease.authorizes_status_read(
+                    &pending.socket.file,
+                    app,
+                    &checked,
+                    after_io,
+                )?;
+                let revocation_at = self.connector.check_peer_revocation(
+                    &pending.lease.peer_spki_sha256(),
+                    &checked,
+                    after_io,
+                )?;
+                if revocation_at > after_io
+                    || after_io.saturating_sub(revocation_at) > checked.max_revocation_age_ms
+                {
+                    return Err(BrokerFault::BackendUnavailable);
+                }
+                pending
+                    .permit
+                    .validate(&pending.lease.peer_spki_sha256(), &checked, after_io)?;
+                if snapshot.profile != checked.profile
+                    || snapshot.generation == 0
+                    || snapshot.sequence == 0
+                    || snapshot.flags_v1.len() != 1
+                {
+                    return Err(BrokerFault::Denied);
+                }
+                crate::status_wire_model::FlagsV1::decode(snapshot.flags_v1[0])
+                    .map_err(|_| BrokerFault::Denied)?;
+                let next = (snapshot.generation, snapshot.sequence);
+                if cursor.is_some_and(|old| next <= old) {
+                    return Err(BrokerFault::Denied);
+                }
+                cursor = Some(next);
+                deliver(&snapshot)?;
+                let after_delivery = Self::trusted_now_ms(&mut self.last_clock_ms, after_io)?;
+                let mut final_binding = binding.clone();
+                final_binding.now_ms = after_delivery;
+                self.validate_binding(&final_binding)?;
+                pending.lease.ensure_live_at(after_delivery)?;
+                pending.lease.authorizes_status_read(
+                    &pending.socket.file,
+                    app,
+                    &final_binding,
+                    after_delivery,
+                )?;
+                let peer = pending.lease.peer_spki_sha256();
+                let checked_at = self
+                    .connector
+                    .check_peer_revocation(&peer, &final_binding, after_delivery)
+                    .inspect_err(|e| debug_stage("push_revocation", e))?;
+                if checked_at > after_delivery
+                    || after_delivery.saturating_sub(checked_at)
+                        > final_binding.max_revocation_age_ms
+                {
+                    return Err(BrokerFault::BackendUnavailable);
+                }
+                pending
+                    .permit
+                    .validate(&peer, &final_binding, after_delivery)?;
+            }
+            Ok(())
+        }
     }
 
     /// Development-only policy derived from the same root-owned file as the
@@ -799,6 +905,90 @@ mod development {
                 flags_v1: value.flags_v1,
             })
         }
+
+        fn request_status_push(
+            &self,
+            binding: &StatusBinding,
+            first: bool,
+        ) -> Result<StatusSnapshot, BrokerFault> {
+            let mut hash = Sha256::new();
+            hash.update(b"OZMAOS-STATUS-PUSH\0v1\0");
+            hash.update(binding.attachment_id.as_bytes());
+            hash.update(binding.caller_id.as_bytes());
+            let request_id = format!("{:x}", hash.finalize());
+            if first {
+                let request = serde_json::to_vec(&StatusRequest {
+                    protocol_version: 1,
+                    request_id: &request_id,
+                    operation: "status_push",
+                    payload: StatusRequestPayload {
+                        profile: &binding.profile,
+                    },
+                })
+                .map_err(|_| BrokerFault::Unavailable)?;
+                let sent = unsafe {
+                    quic_sendmsg(
+                        self.file.as_raw_fd(),
+                        request.as_ptr().cast(),
+                        request.len(),
+                        self.stream_id,
+                        MSG_QUIC_STREAM_NEW | MSG_QUIC_STREAM_FIN,
+                    )
+                };
+                if sent != request.len() as isize {
+                    return Err(BrokerFault::BackendUnavailable);
+                }
+            }
+            let mut prefix = [0u8; 4];
+            read_exact_quic(&self.file, self.stream_id, &mut prefix)?;
+            let length = u32::from_be_bytes(prefix) as usize;
+            if length == 0 || length > MAX_RESPONSE_BYTES {
+                return Err(BrokerFault::ResourceExhausted);
+            }
+            let mut bytes = vec![0; length];
+            read_exact_quic(&self.file, self.stream_id, &mut bytes)?;
+            let response: StatusResponse =
+                serde_json::from_slice(&bytes).map_err(|_| BrokerFault::InvalidRequest)?;
+            let value = response.result;
+            if response.protocol_version != 1
+                || response.request_id != request_id
+                || value.profile != binding.profile
+                || value.generation == 0
+                || value.sequence == 0
+                || value.flags_v1.len() != 1
+            {
+                return Err(BrokerFault::Denied);
+            }
+            Ok(StatusSnapshot {
+                profile: value.profile,
+                generation: value.generation,
+                sequence: value.sequence,
+                captured_at_ms: value.captured_at_ms,
+                flags_v1: value.flags_v1,
+            })
+        }
+    }
+
+    fn read_exact_quic(file: &File, expected: i64, out: &mut [u8]) -> Result<(), BrokerFault> {
+        let mut done = 0;
+        while done < out.len() {
+            let mut sid = expected;
+            let mut flags = 0;
+            let n = unsafe {
+                quic_recvmsg(
+                    file.as_raw_fd(),
+                    out[done..].as_mut_ptr().cast(),
+                    out.len() - done,
+                    &mut sid,
+                    &mut flags,
+                )
+            };
+            if n <= 0 || sid != expected || flags & MSG_QUIC_DATAGRAM != 0 {
+                return Err(BrokerFault::BackendUnavailable);
+            }
+            done += n as usize;
+        }
+        Ok(())
     }
 
     struct DevelopmentFixtureRevocationAuthority {

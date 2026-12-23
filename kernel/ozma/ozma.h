@@ -3,7 +3,23 @@
 #define OZMA_DEV_H
 #include <linux/socket.h>
 #include <linux/types.h>
+#define OZMA_ATTACH_NAME 16
+/* Native-endian fixed-size write payload for /dev/ozma-attach. */
+struct ozma_attach_request {
+	__u8 key[32];
+	__u8 peer_node[32];
+	__u8 local_node[32];
+	__s32 codec_fd;
+	char name[OZMA_ATTACH_NAME];
+};
 #define OZMA_MAX_PAYLOAD 1024
+#ifdef CONFIG_DEBUG_INFO_BTF_MODULES
+int ozma_codec_init(void);
+int ozma_codec_check(bool encode, u32 len, u64 seq);
+#else
+static inline int ozma_codec_init(void) { return 0; }
+static inline int ozma_codec_check(bool encode, u32 len, u64 seq) { return 0; }
+#endif
 struct sockaddr_ozma {
     __kernel_sa_family_t family;
     __be16 service;
@@ -11,6 +27,8 @@ struct sockaddr_ozma {
 };
 int ozma_wire_start(void);
 bool ozma_active(void);
+bool ozma_peer_active(const struct sockaddr_ozma *addr);
+void ozma_purge_peer(const u8 *node);
 void ozma_revoke_sockets(void);
 void ozma_wire_stop(void);
 int ozma_wire_xmit(const struct sockaddr_ozma *src,const struct sockaddr_ozma *dst,const u8 *data,size_t len);

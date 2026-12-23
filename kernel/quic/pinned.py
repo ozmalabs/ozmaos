@@ -103,7 +103,7 @@ def status_init(root, role):
     path = directory / "kernel-quic-status.json"
     path.write_text(json.dumps(policy))
     path.chmod(0o600)
-    if role == "subscription":
+    if role in ("subscription", "push-revoked"):
         policy["revocation"]["revoked_peer_pins_sha256"] = [pin]
         revoked = root / "fixture-status-revoked"
         revoked.write_text(json.dumps(policy))
@@ -114,6 +114,8 @@ def status_init(root, role):
 export OZMA_QUIC_STATUS_DEBUG=1
 """
         + ("export OZMA_STATUS_EXPECT_NO_REQUEST=1\n" if role == "revoked" else "")
+        + ("export OZMA_STATUS_PUSH=1\n" if role in ("push", "push-revoked") else "")
+        + ("export OZMA_STATUS_REVOKE_AFTER_PUSH=1\n" if role == "push-revoked" else "")
         + (
             "export OZMA_STATUS_MAX_REQUESTS=3 OZMA_STATUS_SUBSCRIPTION=1\n"
             if role == "subscription"
@@ -139,6 +141,8 @@ def run(build, staged, busybox, work):
         "OZMA_STATUS_PROBE"
     ):
         raise ValueError("subscription requires OZMA_STATUS_PROBE")
+    if os.getenv("OZMA_STATUS_PUSH") == "1" and not os.getenv("OZMA_STATUS_PROBE"):
+        raise ValueError("push requires OZMA_STATUS_PROBE")
     if os.getenv("OZMA_STATUS_PROBE") and os.getenv("OZMA_QUIC_INTEROP") != "1":
         raise ValueError("status tests require OZMA_QUIC_INTEROP=1")
     work.mkdir(mode=0o700)
@@ -263,12 +267,14 @@ def run(build, staged, busybox, work):
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy(path, dest)
                 roles = ["status", "revoked"]
+                if os.getenv("OZMA_STATUS_PUSH") == "1":
+                    roles[:0] = ["push-revoked", "push"]
                 if os.getenv("OZMA_STATUS_SUBSCRIPTION") == "1":
                     roles.insert(0, "subscription")
                 roles.extend(["client", "wrong-pin", "kernel-client", "kernel-server"])
         for role in roles:
             init = INIT.replace("CLIENT", role)
-            if role in ("status", "revoked", "subscription"):
+            if role in ("status", "revoked", "subscription", "push", "push-revoked"):
                 init = status_init(root, role)
             if role.startswith("kernel-"):
                 server, client = (
@@ -372,6 +378,33 @@ $b poweroff -f
                     "runtime-kernel-quic-status-read=passed",
                     "status_peer_request_validated=passed",
                     "status_rc=0",
+                ]
+            elif role == "push-revoked":
+                if (
+                    "dashboard delivery 7:21" in text
+                    or text.count("dashboard delivery ") != 2
+                ):
+                    raise RuntimeError(
+                        f"unexpected delivery after revocation, see {log}"
+                    )
+                required = [
+                    "dashboard delivery 7:19",
+                    "dashboard delivery 7:20",
+                    "push cancelled after revocation",
+                    "kernel_quic_status_stage=push_revocation fault=BackendUnavailable",
+                    "status_rc=0",
+                    "status_peer_push_deliveries=2",
+                    "status_peer_client_closed=passed",
+                ]
+            elif role == "push":
+                required = [
+                    "dashboard delivery 7:19",
+                    "dashboard delivery 7:20",
+                    "dashboard delivery 7:21",
+                    "runtime-kernel-quic-status-push=passed",
+                    "status_rc=0",
+                    "status_peer_push_deliveries=3",
+                    "status_peer_client_closed=passed",
                 ]
             elif role == "revoked":
                 required = [

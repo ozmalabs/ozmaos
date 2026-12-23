@@ -5,6 +5,7 @@
 #include <linux/filter.h>
 #include <linux/hex.h>
 #include <linux/if_arp.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/pid.h>
 #include <linux/sched/signal.h>
@@ -15,7 +16,8 @@
 #define HEADER 80
 #define TAG CHACHA20POLY1305_AUTHTAG_SIZE
 #define TYPE cpu_to_be16(0x88b5)
-extern bool ozma_encode(u8 *out, u8 local, u64 serial, __be16 src, __be16 dst, const u8 *nodes);
+extern bool ozma_encode(u8 *out, u8 local, u64 serial, __be16 src, __be16 dst,
+			const u8 *nodes);
 extern u64 ozma_accept(const u8 *input, u8 peer, u64 last, const u8 *nodes);
 
 static char secret[65], local_node[65], peer_node[65];
@@ -24,134 +26,194 @@ module_param_string(local_node, local_node, sizeof(local_node), 0);
 module_param_string(peer_node, peer_node, sizeof(peer_node), 0);
 static int codec_fd = -1;
 module_param(codec_fd, int, 0);
-static struct bpf_prog *codec;
-static struct pid *owner;
-static u8 nodes[2][32];
-static u8 key[32], local_id, peer_mac[ETH_ALEN] = { 2, 0, 0, 0, 0, 0 };
-static atomic64_t serial = ATOMIC64_INIT(0);
-static u64 last;
-static unsigned int rejected_auth, rejected_sequence, rejected_mapping;
-static struct sk_buff_head pending;
-static struct packet_type handler;
+
+struct ozma_route {
+	struct net_device *dev;
+	struct bpf_prog *codec;
+	struct pid *owner;
+	u8 nodes[2][32], key[32], local_id;
+	u8 peer_mac[ETH_ALEN];
+	atomic64_t serial;
+	u64 last;
+	unsigned int rejected_auth, rejected_sequence, rejected_mapping;
+	struct sk_buff_head pending;
+	struct packet_type handler;
+	struct work_struct rx;
+	struct delayed_work watch;
+	bool live, revoked;
+	unsigned long expires;
+};
+static struct ozma_route routes[2];
 static DEFINE_MUTEX(attachment_lock);
-static bool revoked;
-static unsigned long expires;
 
-/* The TLS supervisor spawns the loader. Pin its pid object across PID reuse. */
-bool ozma_active(void)
+static bool route_active(struct ozma_route *r)
 {
-	struct task_struct *task;
 	bool live;
-
-	if (READ_ONCE(revoked) || time_after_eq(jiffies, expires))
+	struct task_struct *task;
+	if (!smp_load_acquire(&r->live) || READ_ONCE(r->revoked) ||
+	    time_after_eq(jiffies, r->expires))
 		return false;
 	rcu_read_lock();
-	task = pid_task(owner, PIDTYPE_PID);
+	task = pid_task(r->owner, PIDTYPE_PID);
 	live = task && !(READ_ONCE(task->flags) & PF_EXITING);
 	rcu_read_unlock();
 	return live;
 }
 
-static void watch_owner(struct work_struct *work);
-static DECLARE_DELAYED_WORK(watch, watch_owner);
+bool ozma_active(void)
+{
+	return route_active(routes) || route_active(routes + 1);
+}
+
+bool ozma_peer_active(const struct sockaddr_ozma *addr)
+{
+	for (int i = 0; i < 2; i++) {
+		struct ozma_route *r = &routes[i];
+		if (route_active(r) &&
+		    !memcmp(addr->node, r->nodes[2 - r->local_id], 32))
+			return true;
+	}
+	return false;
+}
+
+static void retire_route(struct ozma_route *r)
+{
+	if (!r->live || r->revoked)
+		return;
+	WRITE_ONCE(r->revoked, true);
+	memzero_explicit(r->key, sizeof(r->key));
+	skb_queue_purge(&r->pending);
+	if (!ozma_active()) {
+		ozma_revoke_sockets();
+		pr_info("ozma: attachment revoked and queues cleared\n");
+	} else
+		ozma_purge_peer(r->nodes[2 - r->local_id]);
+}
 
 static void watch_owner(struct work_struct *work)
 {
-	if (ozma_active()) {
-		schedule_delayed_work(&watch, msecs_to_jiffies(50));
-		return;
-	}
+	struct ozma_route *r =
+		container_of(to_delayed_work(work), struct ozma_route, watch);
 	mutex_lock(&attachment_lock);
-	WRITE_ONCE(revoked, true);
-	memzero_explicit(key, sizeof(key));
-	ozma_revoke_sockets();
+	if (route_active(r))
+		schedule_delayed_work(&r->watch, msecs_to_jiffies(50));
+	else
+		retire_route(r);
 	mutex_unlock(&attachment_lock);
-	pr_info("ozma: attachment revoked and queues cleared\n");
 }
 
 int ozma_local(const struct sockaddr_ozma *addr)
 {
-	return ozma_active() && addr->service == htons(8000 + local_id) && !memcmp(addr->node, nodes[local_id - 1], 32);
+	int i, found = 0;
+	mutex_lock(&attachment_lock);
+	for (i = 0; i < 2; i++)
+		if (routes[i].live && !routes[i].revoked &&
+		    addr->service == htons(8000 + routes[i].local_id) &&
+		    !memcmp(addr->node, routes[i].nodes[routes[i].local_id - 1],
+			    32)) {
+			found = 1;
+			break;
+		}
+	mutex_unlock(&attachment_lock);
+	return found;
 }
 
-static int xmit(const struct sockaddr_ozma *src, const struct sockaddr_ozma *dst,
-		   const u8 *data, size_t len)
+static int xmit(struct ozma_route *r, const struct sockaddr_ozma *src,
+		const struct sockaddr_ozma *dst, const u8 *data, size_t len)
 {
-	struct net_device *dev = handler.dev;
+	struct net_device *dev = r->dev;
 	struct sk_buff *skb;
 	u8 *h;
 	s64 n;
 	int status;
-
-	if (dst->service != htons(8003 - local_id) || memcmp(dst->node, nodes[2 - local_id], 32))
+	if (dst->service != htons(8003 - r->local_id) ||
+	    memcmp(dst->node, r->nodes[2 - r->local_id], 32))
 		return -EHOSTUNREACH;
 	if (!netif_running(dev))
 		return -ENETDOWN;
-	skb = alloc_skb(LL_RESERVED_SPACE(dev) + HEADER + len + TAG, GFP_KERNEL);
+	if (ozma_codec_check(true, len, 0))
+		return -EPROTO;
+	skb = alloc_skb(LL_RESERVED_SPACE(dev) + HEADER + len + TAG,
+			GFP_KERNEL);
 	if (!skb)
 		return -ENOMEM;
 	skb_reserve(skb, LL_RESERVED_SPACE(dev));
 	h = skb_put(skb, HEADER + len + TAG);
-	n = atomic64_fetch_add_unless(&serial, 1, S64_MAX);
-	if (n == S64_MAX || !ozma_encode(h, local_id, n + 1, src->service, dst->service, nodes[0])) {
+	n = atomic64_fetch_add_unless(&r->serial, 1, S64_MAX);
+	if (n == S64_MAX || !ozma_encode(h, r->local_id, n + 1, src->service,
+					 dst->service, r->nodes[0])) {
 		kfree_skb(skb);
 		return -EOVERFLOW;
 	}
-	chacha20poly1305_encrypt(h + HEADER, data, len, h, HEADER, get_unaligned_be64(h + 72), key);
+	chacha20poly1305_encrypt(h + HEADER, data, len, h, HEADER,
+				 get_unaligned_be64(h + 72), r->key);
 	skb->dev = dev;
 	skb->protocol = TYPE;
 	skb_reset_network_header(skb);
-	if (bpf_prog_run_save_cb(codec, skb) != skb->len) {
+	if (bpf_prog_run_save_cb(r->codec, skb) != skb->len) {
 		kfree_skb(skb);
 		return -EPROTO;
 	}
-	if (dev_hard_header(skb, dev, ntohs(TYPE), peer_mac, NULL, skb->len) < 0) {
+	if (dev_hard_header(skb, dev, ntohs(TYPE), r->peer_mac, NULL,
+			    skb->len) < 0) {
 		kfree_skb(skb);
 		return -EINVAL;
 	}
-	/* net_xmit_eval is a macro which may evaluate its argument twice. */
 	status = dev_queue_xmit(skb);
 	return net_xmit_eval(status) ? -ENOBUFS : 0;
 }
 
-int ozma_wire_xmit(const struct sockaddr_ozma *src, const struct sockaddr_ozma *dst,
-		   const u8 *data, size_t len)
+int ozma_wire_xmit(const struct sockaddr_ozma *src,
+		   const struct sockaddr_ozma *dst, const u8 *data, size_t len)
 {
-	int err;
+	int i, err = -EHOSTUNREACH;
 	mutex_lock(&attachment_lock);
-	err = ozma_active() ? xmit(src, dst, data, len) : -EKEYREVOKED;
+	for (i = 0; i < 2; i++) {
+		struct ozma_route *r = &routes[i];
+		if (r->live && dst->service == htons(8003 - r->local_id) &&
+		    !memcmp(dst->node, r->nodes[2 - r->local_id], 32)) {
+			err = route_active(r) ? xmit(r, src, dst, data, len) :
+						-EKEYREVOKED;
+			break;
+		}
+	}
 	mutex_unlock(&attachment_lock);
 	return err;
 }
 
 static void receive(struct work_struct *work)
 {
+	struct ozma_route *r = container_of(work, struct ozma_route, rx);
 	struct sk_buff *skb;
-	struct sockaddr_ozma src = { .family = AF_OZMA }, dst = { .family = AF_OZMA };
+	struct sockaddr_ozma src = { .family = AF_OZMA },
+			     dst = { .family = AF_OZMA };
 	u8 data[OZMA_MAX_PAYLOAD];
-
-	while ((skb = skb_dequeue(&pending))) {
+	while ((skb = skb_dequeue(&r->pending))) {
 		const u8 *h = skb->data;
 		u64 seq;
-
 		mutex_lock(&attachment_lock);
-		if (!ozma_active())
+		if (!route_active(r))
 			goto drop;
-		if (bpf_prog_run_save_cb(codec, skb) != skb->len) {
-			rejected_mapping++;
-			goto drop;
-		}
-		if (!chacha20poly1305_decrypt(data, h + HEADER, skb->len - HEADER,
-					     h, HEADER, get_unaligned_be64(h + 72), key)) {
-			rejected_auth++;
+		if (bpf_prog_run_save_cb(r->codec, skb) != skb->len) {
+			r->rejected_mapping++;
 			goto drop;
 		}
-		seq = ozma_accept(h, 3 - local_id, last, nodes[0]);
+		if (!chacha20poly1305_decrypt(
+			    data, h + HEADER, skb->len - HEADER, h, HEADER,
+			    get_unaligned_be64(h + 72), r->key)) {
+			r->rejected_auth++;
+			goto drop;
+		}
+		seq = ozma_accept(h, 3 - r->local_id, r->last, r->nodes[0]);
 		if (!seq) {
-			rejected_sequence++;
+			r->rejected_sequence++;
 			goto drop;
 		}
-		last = seq;
+		if (ozma_codec_check(false, skb->len - HEADER - TAG, seq)) {
+			r->rejected_mapping++;
+			goto drop;
+		}
+		r->last = seq;
 		memcpy(src.node, h + 4, 32);
 		memcpy(dst.node, h + 36, 32);
 		memcpy(&src.service, h + 68, 2);
@@ -162,91 +224,199 @@ drop:
 		kfree_skb(skb);
 	}
 }
-static DECLARE_WORK(rx, receive);
 
 static int enqueue(struct sk_buff *skb, struct net_device *dev,
 		   struct packet_type *pt, struct net_device *orig)
 {
+	struct ozma_route *r = container_of(pt, struct ozma_route, handler);
 	struct sk_buff *copy;
-
-	if (!ozma_active() || skb->pkt_type != PACKET_HOST || !ether_addr_equal(eth_hdr(skb)->h_source, peer_mac) ||
-	    skb->len < HEADER + TAG || skb->len > HEADER + TAG + OZMA_MAX_PAYLOAD)
+	if (!route_active(r) || skb->pkt_type != PACKET_HOST ||
+	    !ether_addr_equal(eth_hdr(skb)->h_source, r->peer_mac) ||
+	    skb->len < HEADER + TAG ||
+	    skb->len > HEADER + TAG + OZMA_MAX_PAYLOAD)
 		goto done;
 	copy = skb_copy(skb, GFP_ATOMIC);
 	if (!copy)
 		goto done;
-	spin_lock(&pending.lock);
-	if (pending.qlen < 64) {
-		__skb_queue_tail(&pending, copy);
+	spin_lock(&r->pending.lock);
+	if (r->pending.qlen < 64) {
+		__skb_queue_tail(&r->pending, copy);
 		copy = NULL;
-		schedule_work(&rx);
+		schedule_work(&r->rx);
 	}
-	spin_unlock(&pending.lock);
+	spin_unlock(&r->pending.lock);
 	kfree_skb(copy);
 done:
 	consume_skb(skb);
 	return NET_RX_SUCCESS;
 }
 
+static int setup_route(struct ozma_route *r, const char *ifname, const u8 *key,
+		       const u8 *local, const u8 *peer, int fd,
+		       struct pid *owner)
+{
+	int err;
+	r->dev = dev_get_by_name(&init_net, ifname);
+	if (!r->dev || r->dev->type != ARPHRD_ETHER ||
+	    memcmp(r->dev->dev_addr, (u8[]){ 2, 0, 0, 0, 0, 0 }, 5) ||
+	    (r->dev->dev_addr[5] != 1 && r->dev->dev_addr[5] != 2)) {
+		err = -ENODEV;
+		goto fail_dev;
+	}
+	r->local_id = r->dev->dev_addr[5];
+	if (r != routes && r->local_id != routes[0].local_id) {
+		err = -EINVAL;
+		goto fail_dev;
+	}
+	memcpy(r->key, key, 32);
+	memcpy(r->nodes[r->local_id - 1], local, 32);
+	memcpy(r->nodes[2 - r->local_id], peer, 32);
+	if (!memchr_inv(key, 0, 32) || !memchr_inv(local, 0, 32) ||
+	    !memchr_inv(peer, 0, 32) || !memcmp(local, peer, 32) || fd < 0) {
+		err = -EINVAL;
+		goto fail_dev;
+	}
+	r->codec = bpf_prog_get_type(fd, BPF_PROG_TYPE_SOCKET_FILTER);
+	if (IS_ERR(r->codec)) {
+		err = PTR_ERR(r->codec);
+		r->codec = NULL;
+		goto fail_dev;
+	}
+	r->owner = get_pid(owner);
+	r->peer_mac[0] = 2;
+	r->peer_mac[5] = 3 - r->local_id;
+	r->expires = jiffies + 60 * HZ;
+	skb_queue_head_init(&r->pending);
+	INIT_WORK(&r->rx, receive);
+	INIT_DELAYED_WORK(&r->watch, watch_owner);
+	r->handler.dev = r->dev;
+	r->handler.type = TYPE;
+	r->handler.func = enqueue;
+	smp_store_release(&r->live, true);
+	dev_add_pack(&r->handler);
+	schedule_delayed_work(&r->watch, msecs_to_jiffies(50));
+	return 0;
+fail_dev:
+	if (r->codec)
+		bpf_prog_put(r->codec);
+	if (r->dev) {
+		dev_put(r->dev);
+		r->dev = NULL;
+	}
+	memzero_explicit(r->key, sizeof(r->key));
+	return err;
+}
+
+static ssize_t attach_write(struct file *file, const char __user *buf,
+			    size_t count, loff_t *ppos)
+{
+	struct ozma_attach_request req;
+	struct pid *parent;
+	struct ozma_route *r = &routes[1];
+	int err;
+	if (count != sizeof(req))
+		return -EINVAL;
+	if (!capable(CAP_NET_ADMIN) ||
+	    !ns_capable(&init_user_ns, CAP_NET_ADMIN))
+		return -EPERM;
+	if (copy_from_user(&req, buf, sizeof(req))) {
+		memzero_explicit(&req, sizeof(req));
+		return -EFAULT;
+	}
+	rcu_read_lock();
+	parent = get_pid(task_pid(rcu_dereference(current->real_parent)));
+	rcu_read_unlock();
+	mutex_lock(&attachment_lock);
+	if (!route_active(routes) || routes[1].live || pid_nr(parent) <= 1 ||
+	    strncmp(req.name, "eth1", sizeof(req.name)) ||
+	    memcmp(req.local_node, routes[0].nodes[routes[0].local_id - 1],
+		   32) ||
+	    !memcmp(req.peer_node, routes[0].nodes[2 - routes[0].local_id],
+		    32) ||
+	    !memcmp(req.key, routes[0].key, 32))
+		err = -EACCES;
+	else if (routes[0].dev && !strcmp(routes[0].dev->name, req.name))
+		err = -EEXIST;
+	else
+		err = setup_route(r, req.name, req.key, req.local_node,
+				  req.peer_node, req.codec_fd, parent);
+	mutex_unlock(&attachment_lock);
+	put_pid(parent);
+	memzero_explicit(&req, sizeof(req));
+	return err ? (ssize_t)err : (ssize_t)count;
+}
+static const struct file_operations attach_fops = { .owner = THIS_MODULE,
+						    .write = attach_write,
+						    .llseek = noop_llseek };
+static struct miscdevice attach_misc = { .minor = MISC_DYNAMIC_MINOR,
+					 .name = "ozma-attach",
+					 .fops = &attach_fops,
+					 .mode = 0600 };
+static bool registered;
+
 int ozma_wire_start(void)
 {
-	struct net_device *dev;
-	int bad = strlen(secret) != 64 || hex2bin(key, secret, sizeof(key));
-
+	u8 key[32], local[32], peer[32];
+	struct task_struct *parent;
+	struct pid *owner;
+	int err;
+	err = strlen(secret) != 64 || hex2bin(key, secret, sizeof(key));
 	memzero_explicit(secret, sizeof(secret));
-	if (bad || !memchr_inv(key, 0, sizeof(key)))
+	if (err || !memchr_inv(key, 0, sizeof(key))) {
+		memzero_explicit(key, 32);
 		return -EINVAL;
-	dev = dev_get_by_name(&init_net, "eth0");
-	if (!dev || dev->type != ARPHRD_ETHER || memcmp(dev->dev_addr, peer_mac, 5) ||
-	    (dev->dev_addr[5] != 1 && dev->dev_addr[5] != 2)) {
-		if (dev)
-			dev_put(dev);
-		return -ENODEV;
 	}
-	local_id = dev->dev_addr[5];
 	if (strlen(local_node) != 64 || strlen(peer_node) != 64 ||
-	    hex2bin(nodes[local_id - 1], local_node, 32) || hex2bin(nodes[2 - local_id], peer_node, 32) ||
-	    !memchr_inv(nodes[0], 0, 32) || !memchr_inv(nodes[1], 0, 32) ||
-	    !memcmp(nodes[0], nodes[1], 32) || codec_fd < 0) {
-		dev_put(dev);
+	    hex2bin(local, local_node, 32) || hex2bin(peer, peer_node, 32)) {
+		memzero_explicit(key, 32);
 		return -EINVAL;
 	}
-	codec = bpf_prog_get_type(codec_fd, BPF_PROG_TYPE_SOCKET_FILTER);
-	if (IS_ERR(codec)) {
-		dev_put(dev);
-		return PTR_ERR(codec);
-	}
-	peer_mac[5] = 3 - local_id;
 	rcu_read_lock();
-	owner = get_pid(task_pid(rcu_dereference(current->real_parent)));
+	parent = rcu_dereference(current->real_parent);
+	owner = get_pid(task_pid(parent));
 	rcu_read_unlock();
-	/* A loader orphaned before initialization cannot delegate to PID 1. */
 	if (pid_nr(owner) <= 1) {
 		put_pid(owner);
-		bpf_prog_put(codec);
-		dev_put(dev);
-		memzero_explicit(key, sizeof(key));
+		memzero_explicit(key, 32);
 		return -EKEYREVOKED;
 	}
-	expires = jiffies + 60 * HZ;
-	skb_queue_head_init(&pending);
-	handler.dev = dev;
-	handler.type = TYPE;
-	handler.func = enqueue;
-	dev_add_pack(&handler);
-	schedule_delayed_work(&watch, msecs_to_jiffies(50));
+	err = setup_route(&routes[0], "eth0", key, local, peer, codec_fd,
+			  owner);
+	put_pid(owner);
+	memzero_explicit(key, 32);
+	if (err)
+		return err;
+	err = misc_register(&attach_misc);
+	registered = !err;
+	if (err) {
+		ozma_wire_stop();
+		return err;
+	}
 	return 0;
 }
 
 void ozma_wire_stop(void)
 {
-	cancel_delayed_work_sync(&watch);
-	dev_remove_pack(&handler);
-	cancel_work_sync(&rx);
-	pr_info("ozma fixture: rejected auth=%u sequence=%u mapping=%u\n", rejected_auth, rejected_sequence, rejected_mapping);
-	bpf_prog_put(codec);
-	put_pid(owner);
-	skb_queue_purge(&pending);
-	dev_put(handler.dev);
-	memzero_explicit(key, sizeof(key));
+	int i;
+	if (registered)
+		misc_deregister(&attach_misc);
+	for (i = 0; i < 2; i++)
+		if (routes[i].live)
+			cancel_delayed_work_sync(&routes[i].watch);
+	for (i = 0; i < 2; i++) {
+		struct ozma_route *r = &routes[i];
+		if (!r->live)
+			continue;
+		dev_remove_pack(&r->handler);
+		cancel_work_sync(&r->rx);
+		pr_info("ozma fixture: rejected auth=%u sequence=%u mapping=%u\n",
+			r->rejected_auth, r->rejected_sequence,
+			r->rejected_mapping);
+		bpf_prog_put(r->codec);
+		put_pid(r->owner);
+		skb_queue_purge(&r->pending);
+		dev_put(r->dev);
+		memzero_explicit(r->key, sizeof(r->key));
+		r->live = false;
+	}
 }

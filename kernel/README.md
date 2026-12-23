@@ -19,6 +19,8 @@ example. The tested Rust environment was rustc 1.100.1 with rust-src, bindgen-cl
 ```sh
 export SDK=/absolute/path/to/ozma-sdk BUSYBOX=/absolute/path/to/static/busybox
 export PYTHONPATH="$SDK/python"
+# Optional kernel message profile and concurrent routing qualification:
+export OZMA_BTF=1 OZMA_STRUCT_OPS=1 OZMA_MULTI_PEER=1
 work=$(mktemp -d)
 git clone --depth=1 --branch next-20261221 https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git "$work/linux"
 kernel/build.sh "$work/linux" "$work/out"
@@ -31,6 +33,7 @@ cc -Wall -Werror -I"$SDK/include" kernel/serial.c "$SDK/native/device.c" -lutil 
 cc -static -Wall -Werror -I"$SDK/include" kernel/vcan.c "$SDK/native/canfd.c" -o "$work/vcan"
 export OZMA_SERIAL_RELAY="$work/serial" OZMA_VCAN_TEST="$work/vcan"
 kernel/build.sh "$work/linux" "$work/second"
+bash kernel/seat-smoke.sh "$work/out" "$BUSYBOX" "$work/seat"
 # Optionally set OZMA_QUIC_BUILD as described in quic/README.md before trials.
 python3 kernel/trials.py "$work/out" "$work/second" "$SDK" "$BUSYBOX" "$work/trials"
 ```
@@ -108,11 +111,40 @@ saved first-session datagram before accepting fresh traffic. Peer 2 then
 revokes peer 1. This test uses one peer per module and interrupts service
 during renewal.
 
+### Concurrent peer and BTF profiles
+
+`OZMA_MULTI_PEER=1` adds three isolated guests. Two TLS supervisors authorize
+different certificate identities on eth0 and eth1. The first installs the
+module, and the second loader submits its own key, nodes and verified filter
+FD through `/dev/ozma-attach` (0600, initial-user-namespace CAP_NET_ADMIN).
+The local node and service must match. The two nonces, replay windows, keys,
+receive queues and lifetimes are independent. A single bound hub socket
+exchanges messages with both peers. After the first retires, sends to that
+peer fail and the second still replies. The last retirement wakes receivers.
+The fixture has two fixed slots and requires reload to recycle a retired slot.
+
+`OZMA_BTF=1` adds DWARF/BTF to the kernel and modules. It requires `SDK`,
+pahole (tested 1.25), clang with BPF support, and static libelf, zlib and
+zstd. The loader links the kernel build's libbpf. Rebuild external QUIC
+against this configuration; release-string equality alone is insufficient.
+`OZMA_STRUCT_OPS=1` packages the loader and both BPF objects together with
+the native bundle. The two-session test binds their digests to enrollment
+and mapping selection. It requires a live struct_ops link before traffic,
+calls encode and decode with SDK v1 context layouts and queries the maximum
+frame through `ozma_flow_param`. The compact program denies 513 bytes.
+The concurrent route test separately exercises per-route socket filters.
+The message profile keeps framing, AEAD and delivery in the native module;
+it has no opaque payload access, stream reassembly, retention or timers.
+
+`seat-smoke.sh` compiles a signed evdev module from the same pin and boots
+an isolated virtual input device. It uses SDK-published grant and revocation
+files with an ozmad probe. No host input descriptor is opened.
+
 ## Remaining gates
 
 1. Integrate live enrollment, durable revocation, channel lifetime and key
-   renewal with the running daemon. Implement the negotiated SDK BPF codec
-   ABI (`struct_ops` and kfuncs). The local socket filter is a format check.
+   renewal with the running daemon. Complete the remaining SDK codec kfuncs,
+   descriptor verification, per-route struct_ops and stream semantics.
 2. Qualify the external source and its TLS helper for mesh policy. At this
    pin `net/quic/socket.c` returns `-EOPNOTSUPP` for bind, connect, sendmsg
    and recvmsg. Both IPv4 socket types reproduced the bind failure. The
