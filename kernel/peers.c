@@ -39,7 +39,7 @@ int main(int argc, char **argv)
 {
 	CHECK(argc == 2 || argc == 3);
 	int role = atoi(argv[1]), fd = ozma_socket();
-	struct timeval timeout = { .tv_sec = 12 };
+	struct timeval timeout = { .tv_sec = 25 };
 	struct sockaddr_ozma local = address("/nodes", 0, role ? 8002 : 8001);
 	struct sockaddr_ozma peer = address("/nodes", 1, role ? 8001 : 8002);
 	CHECK(fd >= 0 && !ozma_bind(fd, &local));

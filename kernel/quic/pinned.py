@@ -118,6 +118,7 @@ export OZMA_QUIC_STATUS_DEBUG=1
         + ("export OZMA_STATUS_REVOKE_AFTER_PUSH=1\n" if role == "push-revoked" else "")
         + ("export OZMA_STATUS_RENEW=1\n" if role.startswith("renew") else "")
         + ("export OZMA_STATUS_STALE=1\n" if role == "renew-stale" else "")
+        + ("export OZMA_STATUS_EXPIRE_FIRST=1\n" if role == "renew" else "")
         + (
             "export OZMA_STATUS_REVOKE_BETWEEN_SESSIONS=1\n"
             if role == "renew-revoked"
@@ -128,13 +129,16 @@ export OZMA_QUIC_STATUS_DEBUG=1
             if role == "subscription"
             else ""
         )
-        + """/go-status-server &
+        + """/go-status-server >/status-peer.log 2>&1 &
 pid=$!
 $b sleep 2
 rc=0
 /status-probe || rc=$?
 echo status_rc=$rc
-wait "$pid"
+peer_rc=0
+wait "$pid" || peer_rc=$?
+$b cat /status-peer.log
+echo status_peer_rc=$peer_rc
 echo pin-test-complete
 $b poweroff -f
 """
@@ -331,6 +335,13 @@ $b poweroff -f
                         "none",
                         "-machine",
                         "q35,accel=tcg",
+                        # All peers run on guest loopback. Advance guest time
+                        # with emulation so host scheduling stalls cannot
+                        # consume a one-second authorization mid-instruction.
+                        "-icount",
+                        "shift=0,sleep=off",
+                        "-rtc",
+                        "clock=vm",
                         "-cpu",
                         "max",
                         "-m",
@@ -421,6 +432,8 @@ $b poweroff -f
                 ]
             elif role == "renew":
                 required = [
+                    "kernel_quic_status_stage=push_first_expired",
+                    "status_peer_renewal_connection=3",
                     "dashboard delivery 7:19",
                     "dashboard delivery 7:20",
                     "dashboard delivery 7:21",
@@ -459,6 +472,10 @@ $b poweroff -f
             if role.startswith("renew-") and text.count("dashboard delivery ") != 3:
                 raise RuntimeError(f"unexpected renewal delivery, see {log}")
             required_markers = required + ["pin-test-complete"]
+            if role in ("status", "revoked", "subscription") or role.startswith(
+                ("push", "renew")
+            ):
+                required_markers.append("status_peer_rc=0")
             if any(m not in text for m in required_markers) or any(
                 m in text for m in ("WARNING:", "BUG:", "Kernel panic")
             ):

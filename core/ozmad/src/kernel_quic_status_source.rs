@@ -217,6 +217,8 @@ mod development {
     #[derive(Serialize)]
     struct StatusRequestPayload<'a> {
         profile: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        after: Option<(u64, u64)>,
     }
 
     pub struct DevelopmentKernelQuicStatusSource {
@@ -250,99 +252,114 @@ mod development {
         where
             F: FnMut(&StatusSnapshot) -> Result<(), BrokerFault>,
         {
-            let token = self
-                .authorize_for_status_read(app, binding)?
-                .ok_or(BrokerFault::BackendUnavailable)?;
-            let pending = self.pending.take().ok_or(BrokerFault::BackendUnavailable)?;
             let mut cursor = initial_cursor;
-            for index in 0..3 {
-                let mut current = binding.clone();
-                self.refresh_binding_time(app, &mut current)?;
-                self.validate_binding(&current)?;
-                token.authorizes_binding(&current, current.now_ms)?;
-                token.authorizes_socket(&pending.socket.file)?;
-                pending.lease.authorizes_status_read(
-                    &pending.socket.file,
-                    app,
-                    &current,
-                    current.now_ms,
-                )?;
-                pending.lease.ensure_live_at(current.now_ms)?;
-                pending.permit.validate(
-                    &pending.lease.peer_spki_sha256(),
-                    &current,
-                    current.now_ms,
-                )?;
-                let snapshot = pending.socket.request_status_push(&current, index == 0)?;
-                let after_io = Self::trusted_now_ms(&mut self.last_clock_ms, current.now_ms)?;
-                let mut checked = binding.clone();
-                checked.now_ms = after_io;
-                self.validate_binding(&checked)?;
-                if snapshot.captured_at_ms > after_io || after_io - snapshot.captured_at_ms > 30_000
-                {
-                    return Err(BrokerFault::Denied);
+            // A first response can arrive after expiry. Discard it and the
+            // socket; never retry after a callback or on an authority error.
+            'connect: for attempt in 0..2 {
+                let token = self
+                    .authorize_for_status_read(app, binding)?
+                    .ok_or(BrokerFault::BackendUnavailable)?;
+                let pending = self.pending.take().ok_or(BrokerFault::BackendUnavailable)?;
+                for index in 0..3 {
+                    let mut current = binding.clone();
+                    self.refresh_binding_time(app, &mut current)?;
+                    self.validate_binding(&current)?;
+                    token.authorizes_binding(&current, current.now_ms)?;
+                    token.authorizes_socket(&pending.socket.file)?;
+                    pending.lease.authorizes_status_read(
+                        &pending.socket.file,
+                        app,
+                        &current,
+                        current.now_ms,
+                    )?;
+                    pending.lease.ensure_live_at(current.now_ms)?;
+                    pending.permit.validate(
+                        &pending.lease.peer_spki_sha256(),
+                        &current,
+                        current.now_ms,
+                    )?;
+                    let snapshot = pending
+                        .socket
+                        .request_status_push(&current, index == 0, initial_cursor)
+                        .inspect_err(|e| debug_stage("push_frame", e))?;
+                    let after_io = Self::trusted_now_ms(&mut self.last_clock_ms, current.now_ms)?;
+                    let mut checked = binding.clone();
+                    checked.now_ms = after_io;
+                    debug_snapshot_time(snapshot.captured_at_ms, after_io);
+                    self.validate_binding(&checked)?;
+                    if snapshot.captured_at_ms > after_io
+                        || after_io - snapshot.captured_at_ms > 30_000
+                    {
+                        return Err(BrokerFault::Denied);
+                    }
+                    if index == 0 && attempt == 0 && pending.lease.ensure_live_at(after_io).is_err()
+                    {
+                        debug_stage("push_first_expired", &BrokerFault::BackendUnavailable);
+                        continue 'connect;
+                    }
+                    pending
+                        .lease
+                        .authorizes_status_read(&pending.socket.file, app, &checked, after_io)
+                        .inspect_err(|e| debug_stage("push_lease_after_io", e))?;
+                    let revocation_at = self.connector.check_peer_revocation(
+                        &pending.lease.peer_spki_sha256(),
+                        &checked,
+                        after_io,
+                    )?;
+                    if revocation_at > after_io
+                        || after_io.saturating_sub(revocation_at) > checked.max_revocation_age_ms
+                    {
+                        return Err(BrokerFault::BackendUnavailable);
+                    }
+                    pending.permit.validate(
+                        &pending.lease.peer_spki_sha256(),
+                        &checked,
+                        after_io,
+                    )?;
+                    if snapshot.profile != checked.profile
+                        || snapshot.generation == 0
+                        || snapshot.sequence == 0
+                        || snapshot.flags_v1.len() != 1
+                    {
+                        return Err(BrokerFault::Denied);
+                    }
+                    crate::status_wire_model::FlagsV1::decode(snapshot.flags_v1[0])
+                        .map_err(|_| BrokerFault::Denied)?;
+                    let next = (snapshot.generation, snapshot.sequence);
+                    if cursor.is_some_and(|old| next <= old) {
+                        return Err(BrokerFault::Denied);
+                    }
+                    cursor = Some(next);
+                    deliver(&snapshot)?;
+                    let after_delivery = Self::trusted_now_ms(&mut self.last_clock_ms, after_io)?;
+                    let mut final_binding = binding.clone();
+                    final_binding.now_ms = after_delivery;
+                    self.validate_binding(&final_binding)?;
+                    pending.lease.ensure_live_at(after_delivery)?;
+                    pending.lease.authorizes_status_read(
+                        &pending.socket.file,
+                        app,
+                        &final_binding,
+                        after_delivery,
+                    )?;
+                    let peer = pending.lease.peer_spki_sha256();
+                    let checked_at = self
+                        .connector
+                        .check_peer_revocation(&peer, &final_binding, after_delivery)
+                        .inspect_err(|e| debug_stage("push_revocation", e))?;
+                    if checked_at > after_delivery
+                        || after_delivery.saturating_sub(checked_at)
+                            > final_binding.max_revocation_age_ms
+                    {
+                        return Err(BrokerFault::BackendUnavailable);
+                    }
+                    pending
+                        .permit
+                        .validate(&peer, &final_binding, after_delivery)?;
                 }
-                pending.lease.authorizes_status_read(
-                    &pending.socket.file,
-                    app,
-                    &checked,
-                    after_io,
-                )?;
-                let revocation_at = self.connector.check_peer_revocation(
-                    &pending.lease.peer_spki_sha256(),
-                    &checked,
-                    after_io,
-                )?;
-                if revocation_at > after_io
-                    || after_io.saturating_sub(revocation_at) > checked.max_revocation_age_ms
-                {
-                    return Err(BrokerFault::BackendUnavailable);
-                }
-                pending
-                    .permit
-                    .validate(&pending.lease.peer_spki_sha256(), &checked, after_io)?;
-                if snapshot.profile != checked.profile
-                    || snapshot.generation == 0
-                    || snapshot.sequence == 0
-                    || snapshot.flags_v1.len() != 1
-                {
-                    return Err(BrokerFault::Denied);
-                }
-                crate::status_wire_model::FlagsV1::decode(snapshot.flags_v1[0])
-                    .map_err(|_| BrokerFault::Denied)?;
-                let next = (snapshot.generation, snapshot.sequence);
-                if cursor.is_some_and(|old| next <= old) {
-                    return Err(BrokerFault::Denied);
-                }
-                cursor = Some(next);
-                deliver(&snapshot)?;
-                let after_delivery = Self::trusted_now_ms(&mut self.last_clock_ms, after_io)?;
-                let mut final_binding = binding.clone();
-                final_binding.now_ms = after_delivery;
-                self.validate_binding(&final_binding)?;
-                pending.lease.ensure_live_at(after_delivery)?;
-                pending.lease.authorizes_status_read(
-                    &pending.socket.file,
-                    app,
-                    &final_binding,
-                    after_delivery,
-                )?;
-                let peer = pending.lease.peer_spki_sha256();
-                let checked_at = self
-                    .connector
-                    .check_peer_revocation(&peer, &final_binding, after_delivery)
-                    .inspect_err(|e| debug_stage("push_revocation", e))?;
-                if checked_at > after_delivery
-                    || after_delivery.saturating_sub(checked_at)
-                        > final_binding.max_revocation_age_ms
-                {
-                    return Err(BrokerFault::BackendUnavailable);
-                }
-                pending
-                    .permit
-                    .validate(&peer, &final_binding, after_delivery)?;
+                return cursor.ok_or(BrokerFault::BackendUnavailable);
             }
-            cursor.ok_or(BrokerFault::BackendUnavailable)
+            Err(BrokerFault::BackendUnavailable)
         }
     }
 
@@ -838,6 +855,7 @@ mod development {
                 request_id: &request_id,
                 operation: "status_read",
                 payload: StatusRequestPayload {
+                    after: None,
                     profile: &binding.profile,
                 },
             })
@@ -911,6 +929,7 @@ mod development {
             &self,
             binding: &StatusBinding,
             first: bool,
+            after: Option<(u64, u64)>,
         ) -> Result<StatusSnapshot, BrokerFault> {
             let mut hash = Sha256::new();
             hash.update(b"OZMAOS-STATUS-PUSH\0v1\0");
@@ -923,6 +942,7 @@ mod development {
                     request_id: &request_id,
                     operation: "status_push",
                     payload: StatusRequestPayload {
+                        after,
                         profile: &binding.profile,
                     },
                 })
@@ -937,6 +957,7 @@ mod development {
                     )
                 };
                 if sent != request.len() as isize {
+                    debug_system_error("push_send");
                     return Err(BrokerFault::BackendUnavailable);
                 }
             }
@@ -985,6 +1006,9 @@ mod development {
                 )
             };
             if n <= 0 || sid != expected || flags & MSG_QUIC_DATAGRAM != 0 {
+                if n < 0 {
+                    debug_system_error("push_recv");
+                }
                 return Err(BrokerFault::BackendUnavailable);
             }
             done += n as usize;

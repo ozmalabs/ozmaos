@@ -35,7 +35,8 @@ type request struct {
 	RequestID       string `json:"request_id"`
 	Operation       string `json:"operation"`
 	Payload         struct {
-		Profile string `json:"profile"`
+		Profile string     `json:"profile"`
+		After   *[2]uint64 `json:"after,omitempty"`
 	} `json:"payload"`
 }
 
@@ -107,12 +108,8 @@ func main() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	if os.Getenv("OZMA_STATUS_RENEW") == "1" {
-		serveRenewal(ctx, listener)
-		return
-	}
 	if os.Getenv("OZMA_STATUS_PUSH") == "1" {
-		servePush(ctx, listener, os.Getenv("OZMA_STATUS_REVOKE_AFTER_PUSH") == "1")
+		servePush(ctx, listener)
 		return
 	}
 	flagsV1 := []int{1}
@@ -217,25 +214,33 @@ func main() {
 	}
 }
 
-// Renewal mode accepts exactly two separate authenticated QUIC connections;
-// each connection carries one bounded three-frame push stream.
-func serveRenewal(ctx context.Context, listener *quic.Listener) {
-	for session := 0; session < 2; session++ {
-		connection, err := listener.Accept(ctx)
+// Allow one discarded first response per session. Only the cursor in the
+// request advances the fixture to the second batch.
+func servePush(ctx context.Context, listener *quic.Listener) {
+	renew := os.Getenv("OZMA_STATUS_RENEW") == "1"
+	revoke := os.Getenv("OZMA_STATUS_REVOKE_AFTER_PUSH") == "1"
+	complete := false
+	var attempts [2]int
+	for attempt := 0; attempt <= 4; attempt++ {
+		acceptCtx := ctx
+		if complete {
+			var stop context.CancelFunc
+			acceptCtx, stop = context.WithTimeout(ctx, 2*time.Second)
+			defer stop()
+		}
+		connection, err := listener.Accept(acceptCtx)
+		if err != nil && complete && acceptCtx.Err() != nil && ctx.Err() == nil {
+			return
+		}
 		if err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("status_peer_renewal_connection=%d\n", session+1)
-		if session == 1 && os.Getenv("OZMA_STATUS_REVOKE_BETWEEN_SESSIONS") == "1" {
-			observe, stop := context.WithTimeout(ctx, 3*time.Second)
-			defer stop()
-			if _, err := connection.AcceptStream(observe); err == nil || connection.Context().Err() == nil {
-				log.Fatal("revoked renewal opened a stream or failed to close")
-			}
+		fmt.Printf("status_peer_renewal_connection=%d\n", attempt+1)
+		stream, err := connection.AcceptStream(ctx)
+		if err != nil && attempts[0] > 0 && os.Getenv("OZMA_STATUS_REVOKE_BETWEEN_SESSIONS") == "1" && connection.Context().Err() != nil && ctx.Err() == nil {
 			fmt.Println("revoked_renewal_no_stream=passed")
 			return
 		}
-		stream, err := connection.AcceptStream(ctx)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -243,6 +248,22 @@ func serveRenewal(ctx context.Context, listener *quic.Listener) {
 		if err := json.NewDecoder(io.LimitReader(stream, 4096)).Decode(&req); err != nil || req.ProtocolVersion != 1 || req.Operation != "status_push" || req.Payload.Profile != "org.ozma.indicators/1" || req.RequestID == "" {
 			log.Fatal("invalid renewed push request")
 		}
+		session := 0
+		if req.Payload.After != nil {
+			if !renew || *req.Payload.After != [2]uint64{7, 21} || attempts[0] == 0 || os.Getenv("OZMA_STATUS_REVOKE_BETWEEN_SESSIONS") == "1" {
+				log.Fatal("unexpected renewal cursor")
+			}
+			session = 1
+		}
+		attempts[session]++
+		if attempts[session] > 2 {
+			log.Fatal("too many requests")
+		}
+		expire := attempt == 0 && os.Getenv("OZMA_STATUS_EXPIRE_FIRST") == "1"
+		if expire {
+			time.Sleep(1100 * time.Millisecond)
+		}
+		sent := 0
 		for i := 0; i < 3; i++ {
 			captured := time.Now().Add(-5 * time.Second).UnixMilli()
 			sequence := 19 + session*3 + i
@@ -254,14 +275,21 @@ func serveRenewal(ctx context.Context, listener *quic.Listener) {
 			frame := append([]byte{}, byte(len(body)>>24), byte(len(body)>>16), byte(len(body)>>8), byte(len(body)))
 			frame = append(frame, body...)
 			if _, err := stream.Write(frame); err != nil {
+				if connection.Context().Err() != nil {
+					break
+				}
 				log.Fatal(err)
+			}
+			sent++
+			if expire || (revoke && sent == 2) {
+				break
 			}
 			if stale {
 				fmt.Println("replayed_cursor=7:21")
 				break
 			}
 			if i < 2 {
-				time.Sleep(200 * time.Millisecond)
+				time.Sleep(75 * time.Millisecond)
 			}
 		}
 		select {
@@ -269,52 +297,15 @@ func serveRenewal(ctx context.Context, listener *quic.Listener) {
 		case <-ctx.Done():
 			log.Fatal("renewal client did not close")
 		}
-	}
-	fmt.Println("status_peer_renewal_sessions=2")
-}
-
-func servePush(ctx context.Context, listener *quic.Listener, revoke bool) {
-	connection, err := listener.Accept(ctx)
-	if err != nil {
-		log.Fatal(err)
-	}
-	stream, err := connection.AcceptStream(ctx)
-	if err != nil {
-		log.Fatal(err)
-	}
-	var req request
-	if err := json.NewDecoder(io.LimitReader(stream, 4096)).Decode(&req); err != nil || req.ProtocolVersion != 1 || req.Operation != "status_push" || req.Payload.Profile != "org.ozma.indicators/1" {
-		log.Fatal("invalid push request")
-	}
-	if req.RequestID == "" {
-		log.Fatal("missing push request ID")
-	}
-	for i := 0; i < 3; i++ {
-		if i > 0 {
-			time.Sleep(200 * time.Millisecond)
-		}
-		captured := time.Now().Add(-5 * time.Second).UnixMilli()
-		body, _ := json.Marshal(map[string]any{"protocol_version": 1, "request_id": req.RequestID, "result": map[string]any{"profile": req.Payload.Profile, "generation": 7, "sequence": 19 + i, "captured_at_ms": captured, "flags_v1": []int{1}}})
-		frame := append([]byte{}, byte(len(body)>>24), byte(len(body)>>16), byte(len(body)>>8), byte(len(body)))
-		frame = append(frame, body...)
-		if _, err := stream.Write(frame); err != nil {
-			log.Fatal(err)
-		}
-		if revoke && i == 1 {
-			break
+		complete = !renew || session == 1
+		if !renew {
+			fmt.Printf("status_peer_push_deliveries=%d\n", sent)
+			fmt.Println("status_peer_client_closed=passed")
+		} else if session == 1 {
+			fmt.Println("status_peer_renewal_sessions=2")
 		}
 	}
-	if revoke {
-		fmt.Println("status_peer_push_deliveries=2")
-	} else {
-		fmt.Println("status_peer_push_deliveries=3")
-	}
-	select {
-	case <-connection.Context().Done():
-		fmt.Println("status_peer_client_closed=passed")
-	case <-ctx.Done():
-		log.Fatal("push client did not close")
-	}
+	log.Fatal("renewal never completed")
 }
 
 type bootstrapRecord struct {

@@ -191,7 +191,8 @@ func TestMappedConnectionNegotiatesThenServesStatusOnSameConnection(t *testing.T
 		RequestID:       "same-connection-status",
 		Operation:       "status_read",
 		Payload: struct {
-			Profile string `json:"profile"`
+			Profile string     `json:"profile"`
+			After   *[2]uint64 `json:"after,omitempty"`
 		}{Profile: "org.ozma.indicators/1"},
 	})
 	if err != nil {
