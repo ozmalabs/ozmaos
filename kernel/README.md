@@ -78,8 +78,10 @@ one ping/pong over virtio-net. A private socketpair relay forwards only the
 experimental EtherType and injects a wrong mapping, corrupt tag and replay
 in each direction. A local eBPF socket filter checks the mapping prefix on
 both paths. The kernel checks authentication and sequence separately. The
-SDK then sends an acknowledged record. The relay drops its first transmission
-and its first ACK. The receiver delivers once and acknowledges a duplicate.
+SDK then sends an ordered 4097-byte transfer, an empty transfer and a final
+record. The relay drops the first fragment and its first ACK. The receiver
+acknowledges a duplicate without appending it twice. Both negotiated profiles
+use the same SDK fragmentation format and a total transfer deadline.
 `OZMA_SERIAL_RELAY` additionally round-trips sealed bytes through a raw PTY
 before forwarding. `OZMA_VCAN_TEST` runs a separate minimum/maximum record
 test on two SocketCAN descriptors on guest vcan0. Both executables are trusted
@@ -139,7 +141,11 @@ individual socket filters. The verifier tracks acquired payload, plaintext,
 body and sealed handles. BPF appends the complete message, requests sealing
 and emission, and selects whole-message delivery after authentication. The
 kernel retains keys and constructs the wire header. Calls are serialized;
-the profile has no stream reassembly, retention, custom framing or timers.
+the profile has no kernel stream reassembly, retention or custom framing.
+The route pins its link generation on first use. Successful encodes schedule
+one replaceable delayed-work timer per route. The BPF timer callback checks
+the local role and MTU and cancels the timer. Delays round to kernel ticks.
+The guest requires a completed callback in both enrollment epochs.
 
 `seat-smoke.sh` compiles a signed evdev module from the same pin and boots
 an isolated virtual input device. It uses SDK-published grant and revocation

@@ -11,6 +11,7 @@
 
 static DEFINE_MUTEX(codec_lock);
 static struct ozma_message_ops *profiles[2];
+static u64 generations[2];
 static bool required;
 module_param_named(require_ops, required, bool, 0);
 
@@ -36,7 +37,9 @@ static struct {
 	struct ozma_body body;
 	struct ozma_sealed sealed;
 	const u8 *data;
-	u32 len, used, limit;
+	u32 len, used, limit, consumed, delay;
+	bool timer_changed;
+	struct ozma_codec_route *route;
 	u8 bytes[OZMA_MAX_PAYLOAD];
 	ozma_seal_fn seal;
 	void *state;
@@ -56,7 +59,7 @@ __bpf_kfunc struct ozma_payload *ozma_get_payload(void)
 }
 __bpf_kfunc struct ozma_plain *ozma_get_plain(void)
 {
-	return owner() && !call.seal ? &call.plain : NULL;
+	return owner() && call.data && !call.seal ? &call.plain : NULL;
 }
 __bpf_kfunc void ozma_put_payload(struct ozma_payload *p)
 {
@@ -83,7 +86,7 @@ __bpf_kfunc int ozma_payload_read(struct ozma_payload *p, u32 off, void *dst,
 __bpf_kfunc int ozma_plain_read(struct ozma_plain *p, u32 off, void *dst,
 				u32 dst__sz)
 {
-	if (!owner() || call.seal || p != &call.plain)
+	if (!owner() || !call.data || call.seal || p != &call.plain)
 		return OZMA_EPERM;
 	return read_bytes(off, dst, dst__sz);
 }
@@ -99,7 +102,7 @@ __bpf_kfunc int ozma_body_write(struct ozma_body *b, const void *src,
 {
 	if (!owner() || b != &call.body || call.phase != BUILDING)
 		return OZMA_EPERM;
-	if (src__sz > sizeof(call.bytes) - call.used)
+	if (src__sz > call.limit - call.used)
 		return OZMA_ENOSPC;
 	memcpy(call.bytes + call.used, src, src__sz);
 	call.used += src__sz;
@@ -151,19 +154,53 @@ __bpf_kfunc void ozma_sealed_drop(struct ozma_sealed *s)
 __bpf_kfunc int ozma_deliver(struct ozma_plain *p, u32 off, u32 len,
 			     const struct ozma_deliver_to *to)
 {
-	if (!owner() || call.seal || p != &call.plain || call.phase != START ||
-	    off || len != call.len || to->mode != OZMA_MODE_MESSAGE ||
-	    to->stream_off || to->stream || to->fin)
+	if (!owner() || !call.data || call.seal || p != &call.plain ||
+	    call.phase != START || off || len != call.len ||
+	    to->mode != OZMA_MODE_MESSAGE || to->stream_off || to->stream ||
+	    to->fin)
 		return OZMA_EPERM;
 	call.phase = DONE;
 	return OZMA_OK;
 }
 
+__bpf_kfunc int ozma_payload_consume(struct ozma_payload *p, u32 len)
+{
+	if (!owner() || !call.seal || p != &call.payload)
+		return OZMA_EPERM;
+	if (len < call.consumed || (len && len != call.len))
+		return OZMA_EINVAL;
+	call.consumed = len;
+	return OZMA_OK;
+}
+__bpf_kfunc int ozma_flush_after(u32 delay)
+{
+	if (!owner() || !call.route->arm)
+		return OZMA_EPERM;
+	call.timer_changed = true;
+	call.delay = delay;
+	return OZMA_OK;
+}
 __bpf_kfunc int ozma_flow_param(u16 flow, u32 key, u64 *value)
 {
 	if (!owner() || flow || !value)
 		return OZMA_EINVAL;
 	switch (key) {
+	case OZMA_P_MTU:
+		*value = call.route->mtu;
+		break;
+	case OZMA_P_ROLE:
+		*value = call.route->role;
+		break;
+	case OZMA_P_FLOWS:
+	case OZMA_P_REVISION:
+		*value = 1;
+		break;
+	case OZMA_P_LARGEST_ACKED:
+		*value = U64_MAX;
+		break;
+	case OZMA_P_REASSEMBLY_FREE:
+		*value = 0;
+		break;
 	case OZMA_P_HEADER_BYTES:
 		*value = 80;
 		break;
@@ -180,6 +217,8 @@ __bpf_kfunc int ozma_flow_param(u16 flow, u32 key, u64 *value)
 }
 BTF_KFUNCS_START(ozma_funcs)
 BTF_ID_FLAGS(func, ozma_flow_param)
+BTF_ID_FLAGS(func, ozma_payload_consume)
+BTF_ID_FLAGS(func, ozma_flush_after)
 BTF_ID_FLAGS(func, ozma_get_payload, KF_ACQUIRE | KF_RET_NULL)
 BTF_ID_FLAGS(func, ozma_get_plain, KF_ACQUIRE | KF_RET_NULL)
 BTF_ID_FLAGS(func, ozma_put_payload, KF_RELEASE)
@@ -218,8 +257,12 @@ static int install(void *data, struct bpf_link *link)
 	mutex_lock(&codec_lock);
 	if (profiles[idx])
 		err = -EBUSY;
-	else
+	else if (generations[idx] == U64_MAX)
+		err = -EOVERFLOW;
+	else {
+		generations[idx]++;
 		profiles[idx] = ops;
+	}
 	mutex_unlock(&codec_lock);
 	return err;
 }
@@ -231,10 +274,12 @@ static void uninstall(void *data, struct bpf_link *link)
 			profiles[i] = NULL;
 	mutex_unlock(&codec_lock);
 }
-int ozma_codec_run(bool compact, const u8 *data, u32 len, u64 seq,
-		   ozma_seal_fn seal, void *state)
+int ozma_codec_run(struct ozma_codec_route *route, const u8 *data, u32 len,
+		   u64 seq, ozma_seal_fn seal, void *state)
 {
 	struct ozma_message_ops *active;
+	bool compact = route->compact;
+	struct ozma_flush_ctx timer = { .event = OZMA_EV_TIMER };
 	struct ozma_encode_ctx out = { .payload = &call.payload,
 				       .len = len,
 				       .mode = OZMA_MODE_MESSAGE };
@@ -244,16 +289,25 @@ int ozma_codec_run(bool compact, const u8 *data, u32 len, u64 seq,
 	int err = required ? -EPROTO : 0;
 	mutex_lock(&codec_lock);
 	active = profiles[compact];
-	if (active) {
+	if (route->profile &&
+	    (!active || route->profile != generations[compact])) {
+		err = -EKEYREVOKED;
+	} else if (active) {
+		route->profile = generations[compact];
+		call.route = route;
 		call.limit = active->limit;
 		call.data = data;
 		call.len = len;
 		call.seal = seal;
 		call.state = state;
 		WRITE_ONCE(call.task, current);
-		err = seal ? active->encode(&out) : active->decode(&in);
+		err = !data ? active->flush(&timer) :
+		      seal  ? active->encode(&out) :
+			      active->decode(&in);
 		WRITE_ONCE(call.task, NULL);
-		err = (err || call.phase != DONE) ? -EPROTO : 0;
+		err = (err || (data && call.phase != DONE)) ? -EPROTO : 0;
+		if (!err && call.timer_changed)
+			route->arm(route, call.delay);
 		memzero_explicit(&call, sizeof(call));
 	} else if (!required && seal)
 		err = seal(state, data, len);

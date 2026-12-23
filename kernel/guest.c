@@ -6,7 +6,13 @@
 #include <ozma/native_socket.h>
 #include <ozma/native_reliable.h>
 
-#define CHECK(x) do { if (!(x)) { perror(#x); exit(1); } } while (0)
+#define CHECK(x)                    \
+	do {                        \
+		if (!(x)) {         \
+			perror(#x); \
+			exit(1);    \
+		}                   \
+	} while (0)
 
 int main(int argc, char **argv)
 {
@@ -14,7 +20,8 @@ int main(int argc, char **argv)
 	uint8_t node[32];
 	struct sockaddr_ozma local, remote, source;
 	struct timeval timeout = { .tv_sec = 15 };
-	struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(4433) };
+	struct sockaddr_in addr = { .sin_family = AF_INET,
+				    .sin_port = htons(4433) };
 	char payload[16];
 
 	CHECK(argc == 3);
@@ -23,7 +30,8 @@ int main(int argc, char **argv)
 	for (int i = 0; i < 2; i++) {
 		fd = socket(AF_INET, i ? SOCK_DGRAM : SOCK_STREAM, 261);
 		CHECK(fd >= 0);
-		CHECK(bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 && errno == EOPNOTSUPP);
+		CHECK(bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 &&
+		      errno == EOPNOTSUPP);
 		close(fd);
 	}
 	puts("QUIC BLOCKED: bind EOPNOTSUPP for stream and datagram");
@@ -42,13 +50,16 @@ int main(int argc, char **argv)
 	CHECK(ozma_bind(fd, &wrong) < 0 && errno == EADDRNOTAVAIL);
 	CHECK(!ozma_bind(fd, &local));
 	if (!strcmp(argv[2], "2")) {
-		char oversized[513] = {0};
-		CHECK(ozma_send(fd, &remote, oversized, sizeof(oversized)) < 0 && errno == EPROTO);
+		char oversized[513] = { 0 };
+		CHECK(ozma_send(fd, &remote, oversized, sizeof(oversized)) <
+			      0 &&
+		      errno == EPROTO);
 	}
 	CHECK(ozma_bind(other, &local) < 0 && errno == EADDRINUSE);
 	close(other);
 	CHECK(ozma_send(fd, &local, "no", 2) < 0 && errno == EHOSTUNREACH);
-	CHECK(!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+	CHECK(!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+			  sizeof(timeout)));
 	printf("native socket ready %s\n", argv[2]);
 	fflush(stdout);
 	{
@@ -62,13 +73,27 @@ int main(int argc, char **argv)
 	}
 	struct ozma_reliable session;
 	CHECK(!ozma_reliable_init(&session, fd, &remote, 250, 1000));
+	static unsigned char transfer[4097];
 	if (role == 1) {
+		for (size_t i = 0; i < sizeof(transfer); i++)
+			transfer[i] = (unsigned char)(i * 31 + 7);
+		CHECK(!ozma_transfer_send(&session, transfer, sizeof(transfer),
+					  8000));
+		CHECK(!ozma_transfer_send(&session, NULL, 0, 8000));
 		CHECK(!ozma_reliable_send(&session, "receipt", 7, 8000));
 	} else {
-		CHECK(ozma_reliable_receive(&session, payload, sizeof(payload), 8000) == 7);
+		CHECK(ozma_transfer_receive(&session, transfer,
+					    sizeof(transfer),
+					    8000) == sizeof(transfer));
+		for (size_t i = 0; i < sizeof(transfer); i++)
+			CHECK(transfer[i] == (unsigned char)(i * 31 + 7));
+		CHECK(ozma_transfer_receive(&session, NULL, 0, 8000) == 0);
+		CHECK(ozma_reliable_receive(&session, payload, sizeof(payload),
+					    8000) == 7);
 		CHECK(!memcmp(payload, "receipt", 7));
 		CHECK(!ozma_reliable_linger(&session, 1000));
 	}
+	puts("ordered transfer verified");
 	puts("record delivery verified");
 	if (role == 2 && !strcmp(argv[2], "1")) {
 		FILE *retire = fopen("/retire", "wx");
@@ -76,10 +101,12 @@ int main(int argc, char **argv)
 	} else if (role == 2) {
 		FILE *revoked = fopen("/revoked", "w");
 		CHECK(revoked);
-		for (int i = 0; i < 32; i++) fprintf(revoked, "%02x", remote.node[i]);
+		for (int i = 0; i < 32; i++)
+			fprintf(revoked, "%02x", remote.node[i]);
 		CHECK(!fclose(revoked));
 	}
-	CHECK(ozma_recv(fd, &source, payload, sizeof(payload)) < 0 && errno == EKEYREVOKED);
+	CHECK(ozma_recv(fd, &source, payload, sizeof(payload)) < 0 &&
+	      errno == EKEYREVOKED);
 	CHECK(ozma_send(fd, &remote, "late", 4) < 0 && errno == EKEYREVOKED);
 	CHECK(ozma_socket() < 0 && errno == EKEYREVOKED);
 	puts("active socket revoked");

@@ -14,18 +14,26 @@ struct ozma_attach_request {
 	__u32 compact;
 };
 #define OZMA_MAX_PAYLOAD 1024
+struct ozma_codec_route {
+	bool compact;
+	u8 role;
+	u32 mtu;
+	u64 profile;
+	void (*arm)(struct ozma_codec_route *, u32 delay);
+};
 typedef int (*ozma_seal_fn)(void *state, const u8 *data, u32 len);
 #ifdef CONFIG_DEBUG_INFO_BTF_MODULES
 int ozma_codec_init(void);
-int ozma_codec_run(bool compact, const u8 *data, u32 len, u64 seq,
-		   ozma_seal_fn seal, void *state);
+int ozma_codec_run(struct ozma_codec_route *route, const u8 *data, u32 len,
+		   u64 seq, ozma_seal_fn seal, void *state);
 #else
 static inline int ozma_codec_init(void)
 {
 	return 0;
 }
-static inline int ozma_codec_run(bool compact, const u8 *data, u32 len, u64 seq,
-				 ozma_seal_fn seal, void *state)
+static inline int ozma_codec_run(struct ozma_codec_route *route, const u8 *data,
+				 u32 len, u64 seq, ozma_seal_fn seal,
+				 void *state)
 {
 	return seal ? seal(state, data, len) : 0;
 }

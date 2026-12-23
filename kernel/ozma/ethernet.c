@@ -43,7 +43,12 @@ struct ozma_route {
 	struct packet_type handler;
 	struct work_struct rx;
 	struct delayed_work watch;
-	bool live, revoked, compact;
+	bool live, revoked;
+	struct ozma_codec_route mapping;
+	struct delayed_work timer;
+	unsigned long deadline;
+	bool armed;
+	u32 flushes;
 	unsigned long expires;
 	u64 epoch;
 };
@@ -99,6 +104,8 @@ static void retire_route(struct ozma_route *r)
 	if (!r->live || r->revoked)
 		return;
 	WRITE_ONCE(r->revoked, true);
+	r->armed = false;
+	cancel_delayed_work(&r->timer);
 	memzero_explicit(r->key, sizeof(r->key));
 	skb_queue_purge(&r->pending);
 	if (!ozma_active()) {
@@ -106,6 +113,41 @@ static void retire_route(struct ozma_route *r)
 		pr_info("ozma: attachment revoked and queues cleared\n");
 	} else
 		ozma_purge_peer(r->nodes[2 - r->local_id]);
+}
+
+static void arm_timer(struct ozma_codec_route *mapping, u32 usecs)
+{
+	struct ozma_route *r =
+		container_of(mapping, struct ozma_route, mapping);
+	unsigned long delay = usecs_to_jiffies(usecs);
+	lockdep_assert_held(&attachment_lock);
+	r->armed = usecs != 0;
+	if (!r->armed) {
+		cancel_delayed_work(&r->timer);
+		return;
+	}
+	r->deadline = jiffies + delay;
+	mod_delayed_work(system_wq, &r->timer, delay);
+}
+static void run_timer(struct work_struct *work)
+{
+	struct ozma_route *r =
+		container_of(to_delayed_work(work), struct ozma_route, timer);
+	mutex_lock(&attachment_lock);
+	if (r->armed && route_active(r)) {
+		unsigned long now = jiffies;
+		if (time_before(now, r->deadline))
+			mod_delayed_work(system_wq, &r->timer,
+					 r->deadline - now);
+		else {
+			r->armed = false;
+			if (ozma_codec_run(&r->mapping, NULL, 0, 0, NULL, NULL))
+				retire_route(r);
+			else
+				r->flushes++;
+		}
+	}
+	mutex_unlock(&attachment_lock);
 }
 
 static void watch_owner(struct work_struct *work)
@@ -179,7 +221,7 @@ static int xmit(struct ozma_route *r, const struct sockaddr_ozma *src,
 		return -ENOMEM;
 	skb_reserve(skb, LL_RESERVED_SPACE(dev));
 	state.skb = skb;
-	status = ozma_codec_run(r->compact, data, len, 0, seal_frame, &state);
+	status = ozma_codec_run(&r->mapping, data, len, 0, seal_frame, &state);
 	if (status || !skb->len) {
 		kfree_skb(skb);
 		return status ?: -EPROTO;
@@ -246,7 +288,7 @@ static void receive(struct work_struct *work)
 			r->rejected_sequence++;
 			goto drop;
 		}
-		if (ozma_codec_run(r->compact, data, skb->len - HEADER - TAG,
+		if (ozma_codec_run(&r->mapping, data, skb->len - HEADER - TAG,
 				   seq, NULL, NULL)) {
 			r->rejected_mapping++;
 			goto drop;
@@ -337,6 +379,13 @@ static int setup_route(struct ozma_route *r, const char *ifname, const u8 *key,
 	skb_queue_head_init(&r->pending);
 	INIT_WORK(&r->rx, receive);
 	INIT_DELAYED_WORK(&r->watch, watch_owner);
+	INIT_DELAYED_WORK(&r->timer, run_timer);
+	r->mapping.arm = arm_timer;
+	r->mapping.role = r->local_id;
+	r->mapping.mtu = READ_ONCE(r->dev->mtu);
+	r->mapping.profile = 0;
+	r->flushes = 0;
+	r->armed = false;
 	r->handler.dev = r->dev;
 	r->handler.type = TYPE;
 	r->handler.func = enqueue;
@@ -363,6 +412,7 @@ static void recycle(struct ozma_route *r)
 	smp_store_release(&r->live, false);
 	mutex_unlock(&attachment_lock);
 	cancel_delayed_work_sync(&r->watch);
+	disable_delayed_work_sync(&r->timer);
 	dev_remove_pack(&r->handler);
 	cancel_work_sync(&r->rx);
 	synchronize_rcu();
@@ -423,7 +473,7 @@ static ssize_t attach_write(struct file *file, const char __user *buf,
 	}
 	if (r->live)
 		recycle(r);
-	r->compact = req.compact;
+	r->mapping.compact = req.compact;
 	err = ozma_active() ? setup_route(r, req.name, req.key, req.local_node,
 					  req.peer_node, req.codec_fd, parent) :
 			      -EKEYREVOKED;
@@ -469,7 +519,7 @@ int ozma_wire_start(void)
 		memzero_explicit(key, 32);
 		return -EKEYREVOKED;
 	}
-	routes[0].compact = compact;
+	routes[0].mapping.compact = compact;
 	err = setup_route(&routes[0], "eth0", key, local, peer, codec_fd,
 			  owner);
 	put_pid(owner);
@@ -499,6 +549,8 @@ void ozma_wire_stop(void)
 			continue;
 		dev_remove_pack(&r->handler);
 		cancel_work_sync(&r->rx);
+		disable_delayed_work_sync(&r->timer);
+		pr_info("ozma: timer flushes=%u\n", r->flushes);
 		pr_info("ozma fixture: rejected auth=%u sequence=%u mapping=%u\n",
 			r->rejected_auth, r->rejected_sequence,
 			r->rejected_mapping);

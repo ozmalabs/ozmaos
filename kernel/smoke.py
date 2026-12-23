@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -451,11 +452,16 @@ def boot(out, staged, busybox, work):
                 if (
                     marker not in text
                     or (ops and text.count("struct_ops released") != 2)
+                    or (
+                        ops
+                        and len(re.findall(r"ozma: timer flushes=[1-9]\d*", text)) != 2
+                    )
                     or (vcan and "SocketCAN FD min/max records verified" not in text)
                     or "ozma fixture: rejected auth=1 sequence=1 mapping=1" not in text
                     or "ozma fixture: rejected auth=2 sequence=1 mapping=1" not in text
                     or text.count("active socket revoked") != 2
-                    or any(tx < 4 or ack < 3 for tx, ack in counts)
+                    or text.count("ordered transfer verified") != 2
+                    or any(tx < 14 or ack < 13 for tx, ack in counts)
                     or any(e in text for e in ("BUG:", "WARNING:", "Kernel panic"))
                 ):
                     raise RuntimeError(
