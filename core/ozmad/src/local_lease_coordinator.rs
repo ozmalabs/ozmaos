@@ -797,7 +797,27 @@ mod tests {
             graph.held_capacity("node-a"),
             Some(capacity(1000, 1024, 10))
         );
-        drop(graph);
+        // A retry after reopening must replay the exact fence, without
+        // releasing extra capacity or changing the reclamation receipt.
+        let mut coordinator = LocalLeaseCoordinator::new(graph);
+        assert_eq!(
+            coordinator
+                .stop(&mut backend, &lease.lease_id, 111)
+                .unwrap(),
+            StopDisposition::Released
+        );
+        assert_eq!(backend.fence_calls.len(), 2);
+        assert_eq!(backend.fence_calls[1], backend.fence_calls[0]);
+        assert!(backend.running.is_empty());
+        assert_eq!(
+            coordinator.held_capacity("node-a"),
+            Some(capacity(1000, 1024, 10))
+        );
+        assert_eq!(
+            coordinator.reclamation_receipt(&lease.lease_id),
+            Some(&receipt)
+        );
+        drop(coordinator);
         fs::remove_dir_all(directory).unwrap();
     }
 
