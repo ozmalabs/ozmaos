@@ -964,7 +964,8 @@ jobs:
         with:
           cache-directories: target/ozmaos-qemu-cargo-target
       - name: Install isolated StatusRead QEMU inputs
-        run: sudo apt-get update && sudo apt-get install --yes musl-tools busybox-static cpio qemu-system-x86 binutils build-essential libgnutls28-dev
+        # The isolated smoke uses -nographic. Avoid downloading the optional GUI stack.
+        run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends musl-tools busybox-static cpio qemu-system-x86 qemu-utils seabios ipxe-qemu binutils build-essential libgnutls28-dev
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22.2'
