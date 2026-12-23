@@ -17,6 +17,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use zeroize::Zeroizing;
+#[path = "native/negotiation.rs"]
+mod negotiation;
 
 const LABEL: &[u8] = b"EXPORTER-OzmaOS-Native-Attachment-v1";
 
@@ -178,7 +180,13 @@ fn args() -> Result<Args, String> {
 struct Channel;
 impl Read for Channel {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        io::stdin().read(b)
+        // Do not leave post-READY bytes in a buffered stdin wrapper.
+        let n = unsafe { libc::read(0, b.as_mut_ptr().cast(), b.len()) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
     }
 }
 impl Write for Channel {
@@ -257,7 +265,77 @@ fn verify_members(
     }
     Ok(())
 }
+fn check_policy(
+    a: &Args,
+    local: [u8; 32],
+    peer: [u8; 32],
+    codec: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(&a.revocations)?;
+    if raw.len() > 65536 {
+        return Err("revocation file too large".into());
+    }
+    for entry in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let pin = decode_hex(entry)?;
+        if pin == local || pin == peer {
+            return Err("attachment revoked".into());
+        }
+    }
+    if a.role == "initiator" {
+        verify_members(local, peer, codec)
+    } else {
+        verify_members(peer, local, codec)
+    }
+}
+
+fn supervise(
+    a: &Args,
+    conn: &mut Connection,
+    local: [u8; 32],
+    peer: [u8; 32],
+    codec: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut byte = [0];
+    loop {
+        check_policy(a, local, peer, codec)?;
+        if std::path::Path::new("/retire").try_exists()? {
+            return Ok(());
+        }
+        match conn.reader().read(&mut byte) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Ok(0) => return Ok(()),
+            _ => return Err("unexpected bootstrap data".into()),
+        }
+        let mut fd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one initialized descriptor is writable for this call.
+        match unsafe { libc::poll(&mut fd, 1, 100) } {
+            -1 => return Err(io::Error::last_os_error().into()),
+            0 => continue,
+            _ => {
+                if fd.revents != libc::POLLIN || conn.read_tls(&mut Channel)? == 0 {
+                    return Err("bootstrap disconnected".into());
+                }
+                let state = conn.process_new_packets()?;
+                if state.plaintext_bytes_to_read() > 0 {
+                    return Err("unexpected bootstrap data".into());
+                }
+                if state.peer_has_closed() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // Bound negotiation even if a peer stops halfway through a TLS record.
+    unsafe {
+        libc::alarm(20);
+    }
     let a = args().map_err(io::Error::other)?;
     let cert_bytes = fs::read(&a.cert)?;
     let peer_bytes = fs::read(&a.peer)?;
@@ -330,30 +408,51 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ctx.extend_from_slice(&id);
         ctx.extend_from_slice(&service.to_be_bytes());
     }
-    ctx.extend_from_slice(&fingerprint(&codec));
-    let expected = fingerprint(&ctx);
-    conn.writer().write_all(&expected)?;
-    while conn.wants_write() {
-        conn.write_tls(&mut channel)?;
-    }
-    let mut reply = [0; 32];
-    let mut offset = 0;
-    while offset < reply.len() {
-        match conn.reader().read(&mut reply[offset..]) {
-            Ok(0) => return Err("attachment closed".into()),
-            Ok(n) => offset += n,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if conn.read_tls(&mut channel)? == 0 {
-                    return Err("attachment closed".into());
-                }
-                conn.process_new_packets()?;
-            }
-            Err(e) => return Err(e.into()),
+    let supervised = env::var_os("OZMA_SUPERVISE").is_some();
+    let profiles = if supervised {
+        if codec.len() != 128 {
+            return Err("unexpected local mapping bundle".into());
         }
-    }
-    if reply != expected {
-        return Err("mapping or policy mismatch".into());
-    }
+        vec![fingerprint(&codec[..64]), fingerprint(&codec[64..])]
+    } else {
+        vec![fingerprint(&codec)]
+    };
+    let admitted = match env::var("OZMA_MAPPING_POLICY").as_deref() {
+        Ok("compact") if profiles.len() == 2 => &profiles[1..],
+        Err(env::VarError::NotPresent) | Ok("all") => &profiles[..],
+        _ => return Err("invalid local mapping policy".into()),
+    };
+    let context = ozmad::mapping_bootstrap::ChannelContext {
+        fresh: true,
+        authenticated: true,
+        ordered: true,
+        reliable: true,
+        bidirectional: true,
+        attachment: hex(&fingerprint(&ctx)),
+        service_instance: format!("{}:8002", hex(&second)),
+        caller_scope: format!("{}:8001", hex(&first)),
+    };
+    let recheck =
+        || check_policy(&a, local_id, peer_id, &codec).map_err(|e| io::Error::other(e.to_string()));
+    let (selected, transcript) = match &mut conn {
+        Connection::Client(c) => negotiation::negotiate(
+            &mut rustls::Stream::new(c, &mut channel),
+            true,
+            admitted,
+            context,
+            recheck,
+        )?,
+        Connection::Server(c) => negotiation::negotiate(
+            &mut rustls::Stream::new(c, &mut channel),
+            false,
+            admitted,
+            context,
+            recheck,
+        )?,
+    };
+    check_policy(&a, local_id, peer_id, &codec)?;
+    ctx.extend_from_slice(&selected);
+    ctx.extend_from_slice(&transcript);
     let secret = Zeroizing::new(
         conn.export_keying_material([0u8; 32], LABEL, Some(&ctx))
             .map_err(|_| "exporter failed")?,
@@ -371,6 +470,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         hex(&peer_id)
     )?;
     out.sync_all()?;
+    drop(out);
+    drop(secret);
+    if supervised {
+        if a.output != std::path::Path::new("/attachment") {
+            return Err("unexpected parameter path".into());
+        }
+        let index = profiles
+            .iter()
+            .position(|k| *k == selected)
+            .ok_or("unadmitted mapping")?;
+        let status = std::process::Command::new("/loader")
+            .arg(index.to_string())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err("kernel admission failed".into());
+        }
+        unsafe {
+            libc::alarm(55);
+        }
+        fs::write("/active.new", format!("{index}\n"))?;
+        fs::rename("/active.new", "/active")?;
+        let result = supervise(&a, &mut conn, local_id, peer_id, &codec);
+        conn.send_close_notify();
+        while conn.wants_write() {
+            if conn.write_tls(&mut channel).is_err() {
+                break;
+            }
+        }
+        result?;
+    }
     Ok(())
 }
 fn decode_hex(s: &str) -> Result<Vec<u8>, io::Error> {

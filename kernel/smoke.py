@@ -25,19 +25,28 @@ $b mount -t sysfs sys /sys
 $b mount -t devtmpfs dev /dev
 echo 1 >/proc/sys/net/ipv6/conf/all/disable_ipv6
 $b ip link set eth0 up
+VCAN_TEST
 if $b insmod /bad.ko; then exit 1; fi
 echo 'tampered module refused'
 $b insmod /quic.ko
 /loader mapping > /mapping
-exec 3<>/dev/vport0p1
-echo 'bootstrap ready'
-/tls --role SIDE --cert /local.der --key /key.der --peer-cert /peer.der --codec /mapping --revocations /revoked --secret-out /attachment <&3 >&3
-$b rm /key.der
-/loader
+for epoch in 1 2; do
+exec 3<>/dev/vport0p$epoch
+echo "bootstrap ready $epoch"
+if test ROLE = 2 && test "$epoch" = 2; then export OZMA_MAPPING_POLICY=compact; fi
+OZMA_SUPERVISE=1 /tls --role SIDE --cert /local.der --key /key.der --peer-cert /peer.der --codec /mapping --revocations /revoked --secret-out /attachment <&3 >&3 &
+owner=$!
+while ! test -f /active; do $b kill -0 "$owner"; $b sleep 0.1; done
+test "$($b cat /active)" = "$((epoch - 1))"
 echo 'TLS attachment admitted'
-/guest ROLE
-$b sleep 1
+/guest ROLE "$epoch"
+wait "$owner" || { test ROLE = 2 && test "$epoch" = 2; }
+$b sleep 0.2
 $b rmmod ozma
+$b rm -f /active /retire
+exec 3>&-
+done
+$b rm /key.der
 echo 'native cleanup passed'
 $b poweroff -f
 """
@@ -47,7 +56,9 @@ def capture_kernel(out, sdk, package):
     if os.geteuid() == 0:
         raise PermissionError("use an unprivileged account")
     if (
-        os.getenv("OZMA_QUIC_INTEROP") or os.getenv("OZMA_STATUS_PROBE")
+        os.getenv("OZMA_QUIC_INTEROP")
+        or os.getenv("OZMA_STATUS_PROBE")
+        or os.getenv("OZMA_STATUS_SUBSCRIPTION")
     ) and not os.getenv("OZMA_QUIC_BUILD"):
         raise ValueError("external QUIC checks require OZMA_QUIC_BUILD")
     prepare((out / "source").resolve(strict=True), check_only=True)
@@ -152,6 +163,10 @@ def boot(out, staged, busybox, work):
             ],
             check=True,
         )
+        vcan = ""
+        if os.getenv("OZMA_VCAN_TEST"):
+            shutil.copy(os.environ["OZMA_VCAN_TEST"], root / "vcan")
+            vcan = "$b ip link add vcan0 type vcan\n$b ip link set vcan0 up\n/vcan"
         identities = {role: identity(role) for role in (1, 2)}
         # Derive admission from the locally reviewed mapping. Never execute the
         # package's loader on the host. A different guest mapping fails enrollment.
@@ -175,7 +190,9 @@ def boot(out, staged, busybox, work):
             ]
         hosts = []
         threads = []
-        counts = [0, 0]
+        counts = [[0, 0], [0, 0]]
+        previous = [None, None]
+        ready = [threading.Event(), threading.Event()]
 
         def relay(index):
             with hosts[index].makefile("rb") as src:
@@ -203,7 +220,15 @@ def boot(out, staged, busybox, work):
                     ):
                         return
                     try:
-                        if counts[index] == 0:
+                        # The only 4-byte application datagram is the initial ping/pong.
+                        if len(frame) == 114 and previous[index] is not None:
+                            if not ready[1].wait(15):
+                                return
+                            hosts[1 - index].sendall(previous[index])
+                        epoch = int(ready[1].is_set())
+                        if counts[epoch][index] == 0:
+                            if not epoch:
+                                previous[index] = prefix + frame
                             # First inject a wrong mapping, corrupted tag and replay.
                             corrupt = frame[:-1] + bytes([frame[-1] ^ 1])
                             mismatch = frame[:14] + b"BAD!" + frame[18:]
@@ -214,20 +239,20 @@ def boot(out, staged, busybox, work):
                                 + corrupt
                                 + (prefix + frame) * 2
                             )
-                        elif counts[index] > 1:
+                        elif counts[epoch][index] > 1:
                             # Drop the first record and first ACK, forcing independent retries.
                             hosts[1 - index].sendall(prefix + frame)
                     except BrokenPipeError:
                         return
-                    counts[index] += 1
+                    counts[epoch][index] += 1
 
         try:
             for role in (1, 2):
                 provision(root, identities, role, enrollment)
                 (root / "init").write_text(
-                    INIT.replace("ROLE", str(role)).replace(
-                        "SIDE", "initiator" if role == 1 else "responder"
-                    )
+                    INIT.replace("VCAN_TEST", vcan)
+                    .replace("ROLE", str(role))
+                    .replace("SIDE", "initiator" if role == 1 else "responder")
                 )
                 (root / "init").chmod(0o755)
                 names = sorted(str(p.relative_to(root)) for p in root.rglob("*"))
@@ -235,7 +260,10 @@ def boot(out, staged, busybox, work):
                 hosts.append(host)
                 channel, port = socket.socketpair()
                 channels.append(channel)
+                renewed, second = socket.socketpair()
+                channels.append(renewed)
                 with (
+                    second,
                     port,
                     link,
                     tempfile.TemporaryFile(dir=work) as archive,
@@ -274,6 +302,10 @@ def boot(out, staged, busybox, work):
                                 "virtio-serial-pci",
                                 "-device",
                                 "virtserialport,chardev=boot,name=org.ozma.attachment,nr=1",
+                                "-chardev",
+                                f"socket,id=renew,fd={second.fileno()}",
+                                "-device",
+                                "virtserialport,chardev=renew,name=org.ozma.renew,nr=2",
                                 "-kernel",
                                 staged / "bzImage",
                                 "-initrd",
@@ -285,48 +317,52 @@ def boot(out, staged, busybox, work):
                                 "-device",
                                 f"virtio-net-pci,netdev=private,mac=02:00:00:00:00:0{role}",
                             ],
-                            pass_fds=(link.fileno(), archive.fileno(), port.fileno()),
+                            pass_fds=(
+                                link.fileno(),
+                                archive.fileno(),
+                                port.fileno(),
+                                second.fileno(),
+                            ),
                             stdout=log,
                             stderr=subprocess.STDOUT,
                         )
                     )
-            deadline = time.monotonic() + 25
+            deadline = time.monotonic() + 50
 
             def bridge(index):
                 try:
                     while data := channels[index].recv(4096):
-                        channels[1 - index].sendall(data)
+                        if os.getenv("OZMA_DEBUG_LINK"):
+                            print("TLS channel", index, len(data), flush=True)
+                        channels[index ^ 2].sendall(data)
                 except OSError:
                     return
 
-            for role in (1, 2):
-                while b"bootstrap ready" not in (work / f"{role}.log").read_bytes():
-                    if (
-                        processes[role - 1].poll() is not None
-                        or time.monotonic() > deadline
-                    ):
-                        raise RuntimeError(
-                            f"guest {role} did not open bootstrap channel"
-                        )
-                    time.sleep(0.05)
-            for index in range(2):
-                thread = threading.Thread(target=bridge, args=(index,))
-                thread.start()
-                threads.append(thread)
-            for role in (1, 2):
-                while b"native socket ready" not in (work / f"{role}.log").read_bytes():
-                    if (
-                        processes[role - 1].poll() is not None
-                        or time.monotonic() > deadline
-                    ):
-                        raise RuntimeError(
-                            f"guest {role} failed to bind; inspect serial log"
-                        )
-                    time.sleep(0.05)
-            for index in range(2):
-                thread = threading.Thread(target=relay, args=(index,))
-                thread.start()
-                threads.append(thread)
+            def barrier(marker):
+                for role in (1, 2):
+                    while marker.encode() not in (work / f"{role}.log").read_bytes():
+                        if (
+                            processes[role - 1].poll() is not None
+                            or time.monotonic() > deadline
+                        ):
+                            raise RuntimeError(
+                                f"guest {role} failed at {marker}; inspect serial log"
+                            )
+                        time.sleep(0.05)
+
+            for epoch in range(2):
+                barrier(f"bootstrap ready {epoch + 1}")
+                for index in (epoch, epoch + 2):
+                    thread = threading.Thread(target=bridge, args=(index,))
+                    thread.start()
+                    threads.append(thread)
+                barrier(f"native socket ready {epoch + 1}")
+                ready[epoch].set()
+                if epoch == 0:
+                    for index in range(2):
+                        thread = threading.Thread(target=relay, args=(index,))
+                        thread.start()
+                        threads.append(thread)
             for proc in processes:
                 if proc.wait(timeout=40):
                     raise RuntimeError("guest failed, inspect serial logs")
@@ -350,14 +386,18 @@ def boot(out, staged, busybox, work):
                 "QUIC BLOCKED:",
                 "TLS attachment admitted",
                 "record delivery verified",
+                "active socket revoked",
+                "attachment revoked and queues cleared",
                 f"AF_OZMA peer {role} verified",
                 "native cleanup passed",
             ):
                 if (
                     marker not in text
+                    or (vcan and "SocketCAN FD min/max records verified" not in text)
                     or "ozma fixture: rejected auth=1 sequence=1 mapping=1" not in text
-                    or counts[0] < 4
-                    or counts[1] < 3
+                    or "ozma fixture: rejected auth=2 sequence=1 mapping=1" not in text
+                    or text.count("active socket revoked") != 2
+                    or any(tx < 4 or ack < 3 for tx, ack in counts)
                     or any(e in text for e in ("BUG:", "WARNING:", "Kernel panic"))
                 ):
                     raise RuntimeError(

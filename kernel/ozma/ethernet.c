@@ -6,6 +6,8 @@
 #include <linux/hex.h>
 #include <linux/if_arp.h>
 #include <linux/module.h>
+#include <linux/pid.h>
+#include <linux/sched/signal.h>
 #include <linux/unaligned.h>
 #include <net/net_namespace.h>
 #include "ozma.h"
@@ -23,6 +25,7 @@ module_param_string(peer_node, peer_node, sizeof(peer_node), 0);
 static int codec_fd = -1;
 module_param(codec_fd, int, 0);
 static struct bpf_prog *codec;
+static struct pid *owner;
 static u8 nodes[2][32];
 static u8 key[32], local_id, peer_mac[ETH_ALEN] = { 2, 0, 0, 0, 0, 0 };
 static atomic64_t serial = ATOMIC64_INIT(0);
@@ -30,13 +33,48 @@ static u64 last;
 static unsigned int rejected_auth, rejected_sequence, rejected_mapping;
 static struct sk_buff_head pending;
 static struct packet_type handler;
+static DEFINE_MUTEX(attachment_lock);
+static bool revoked;
+static unsigned long expires;
+
+/* The TLS supervisor spawns the loader. Pin its pid object across PID reuse. */
+bool ozma_active(void)
+{
+	struct task_struct *task;
+	bool live;
+
+	if (READ_ONCE(revoked) || time_after_eq(jiffies, expires))
+		return false;
+	rcu_read_lock();
+	task = pid_task(owner, PIDTYPE_PID);
+	live = task && !(READ_ONCE(task->flags) & PF_EXITING);
+	rcu_read_unlock();
+	return live;
+}
+
+static void watch_owner(struct work_struct *work);
+static DECLARE_DELAYED_WORK(watch, watch_owner);
+
+static void watch_owner(struct work_struct *work)
+{
+	if (ozma_active()) {
+		schedule_delayed_work(&watch, msecs_to_jiffies(50));
+		return;
+	}
+	mutex_lock(&attachment_lock);
+	WRITE_ONCE(revoked, true);
+	memzero_explicit(key, sizeof(key));
+	ozma_revoke_sockets();
+	mutex_unlock(&attachment_lock);
+	pr_info("ozma: attachment revoked and queues cleared\n");
+}
 
 int ozma_local(const struct sockaddr_ozma *addr)
 {
-	return addr->service == htons(8000 + local_id) && !memcmp(addr->node, nodes[local_id - 1], 32);
+	return ozma_active() && addr->service == htons(8000 + local_id) && !memcmp(addr->node, nodes[local_id - 1], 32);
 }
 
-int ozma_wire_xmit(const struct sockaddr_ozma *src, const struct sockaddr_ozma *dst,
+static int xmit(const struct sockaddr_ozma *src, const struct sockaddr_ozma *dst,
 		   const u8 *data, size_t len)
 {
 	struct net_device *dev = handler.dev;
@@ -76,6 +114,16 @@ int ozma_wire_xmit(const struct sockaddr_ozma *src, const struct sockaddr_ozma *
 	return net_xmit_eval(status) ? -ENOBUFS : 0;
 }
 
+int ozma_wire_xmit(const struct sockaddr_ozma *src, const struct sockaddr_ozma *dst,
+		   const u8 *data, size_t len)
+{
+	int err;
+	mutex_lock(&attachment_lock);
+	err = ozma_active() ? xmit(src, dst, data, len) : -EKEYREVOKED;
+	mutex_unlock(&attachment_lock);
+	return err;
+}
+
 static void receive(struct work_struct *work)
 {
 	struct sk_buff *skb;
@@ -86,6 +134,9 @@ static void receive(struct work_struct *work)
 		const u8 *h = skb->data;
 		u64 seq;
 
+		mutex_lock(&attachment_lock);
+		if (!ozma_active())
+			goto drop;
 		if (bpf_prog_run_save_cb(codec, skb) != skb->len) {
 			rejected_mapping++;
 			goto drop;
@@ -107,6 +158,7 @@ static void receive(struct work_struct *work)
 		memcpy(&dst.service, h + 70, 2);
 		ozma_deliver(&src, &dst, data, skb->len - HEADER - TAG);
 drop:
+		mutex_unlock(&attachment_lock);
 		kfree_skb(skb);
 	}
 }
@@ -117,7 +169,7 @@ static int enqueue(struct sk_buff *skb, struct net_device *dev,
 {
 	struct sk_buff *copy;
 
-	if (skb->pkt_type != PACKET_HOST || !ether_addr_equal(eth_hdr(skb)->h_source, peer_mac) ||
+	if (!ozma_active() || skb->pkt_type != PACKET_HOST || !ether_addr_equal(eth_hdr(skb)->h_source, peer_mac) ||
 	    skb->len < HEADER + TAG || skb->len > HEADER + TAG + OZMA_MAX_PAYLOAD)
 		goto done;
 	copy = skb_copy(skb, GFP_ATOMIC);
@@ -165,20 +217,35 @@ int ozma_wire_start(void)
 		return PTR_ERR(codec);
 	}
 	peer_mac[5] = 3 - local_id;
+	rcu_read_lock();
+	owner = get_pid(task_pid(rcu_dereference(current->real_parent)));
+	rcu_read_unlock();
+	/* A loader orphaned before initialization cannot delegate to PID 1. */
+	if (pid_nr(owner) <= 1) {
+		put_pid(owner);
+		bpf_prog_put(codec);
+		dev_put(dev);
+		memzero_explicit(key, sizeof(key));
+		return -EKEYREVOKED;
+	}
+	expires = jiffies + 60 * HZ;
 	skb_queue_head_init(&pending);
 	handler.dev = dev;
 	handler.type = TYPE;
 	handler.func = enqueue;
 	dev_add_pack(&handler);
+	schedule_delayed_work(&watch, msecs_to_jiffies(50));
 	return 0;
 }
 
 void ozma_wire_stop(void)
 {
+	cancel_delayed_work_sync(&watch);
 	dev_remove_pack(&handler);
 	cancel_work_sync(&rx);
 	pr_info("ozma fixture: rejected auth=%u sequence=%u mapping=%u\n", rejected_auth, rejected_sequence, rejected_mapping);
 	bpf_prog_put(codec);
+	put_pid(owner);
 	skb_queue_purge(&pending);
 	dev_put(handler.dev);
 	memzero_explicit(key, sizeof(key));

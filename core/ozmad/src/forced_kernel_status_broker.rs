@@ -191,6 +191,12 @@ impl<C, P: ForcedKernelStatusPolicy<C>, S: ForcedKernelStatusSource<C>> RequestH
         }
         let backend_token = self.policy.backend_token(context)?;
         let lease_token = self.provider.authorize_for_status_read(context, &binding)?;
+        // TLS and revocation checks can cross a millisecond boundary. Validate
+        // the new token against a fresh trusted observation, never a timestamp
+        // from before the provider issued it. Preserve the post-I/O check too.
+        if lease_token.is_some() {
+            self.provider.refresh_binding_time(context, &mut binding)?;
+        }
 
         // Run the complete binding and backend check before touching the
         // provider. The selector's read effects remain unchanged until a

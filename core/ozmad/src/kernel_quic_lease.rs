@@ -356,16 +356,22 @@ impl KernelQuicConnectionLease {
         socket: &impl AsRawFd,
         app: &AppSessionContext,
         binding: &StatusBinding,
-        now_ms: u64,
+        clock: impl FnOnce() -> Result<u64, BrokerFault>,
         connector: &mut impl AuthenticatedKernelQuicConnector,
     ) -> Result<Self, BrokerFault> {
         let mut current_binding = binding.clone();
-        current_binding.now_ms = now_ms;
         let cookie = socket_cookie(socket)?;
         let evidence = connector.authenticate_socket(socket.as_raw_fd(), &current_binding)?;
         if socket_cookie(socket)? != cookie {
             return Err(BrokerFault::BackendUnavailable);
         }
+        // Start the one-second lease only after authentication. The revocation
+        // check must observe this same fresh timestamp, even for slow handshakes.
+        let now_ms = clock()?;
+        if now_ms < binding.now_ms {
+            return Err(BrokerFault::BackendUnavailable);
+        }
+        current_binding.now_ms = now_ms;
         let checked_at = connector.check_revocation(&evidence, &current_binding, now_ms)?;
         if socket_cookie(socket)? != cookie {
             return Err(BrokerFault::BackendUnavailable);

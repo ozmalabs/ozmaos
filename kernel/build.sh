@@ -15,7 +15,7 @@ kmake rustavailable
 kmake tinyconfig
 "$src/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$here/qemu.config"
 kmake olddefconfig
-for item in RUST=y MODULE_SIG_FORCE=y VIRTIO_NET=y VIRTIO_CONSOLE=y BPF_SYSCALL=y IP_QUIC=m CRYPTO_LIB_CHACHA20POLY1305=y; do
+for item in RUST=y MODULE_SIG_FORCE=y VIRTIO_NET=y VIRTIO_CONSOLE=y BPF_SYSCALL=y IP_QUIC=m CRYPTO_LIB_CHACHA20POLY1305=y CAN_RAW=y CAN_VCAN=y; do
     grep -qx "CONFIG_$item" "$out/.config" || { echo "missing $item" >&2; exit 1; }
 done
 kmake bzImage modules

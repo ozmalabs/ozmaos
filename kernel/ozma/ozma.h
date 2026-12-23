@@ -10,6 +10,8 @@ struct sockaddr_ozma {
     __u8 node[32];
 };
 int ozma_wire_start(void);
+bool ozma_active(void);
+void ozma_revoke_sockets(void);
 void ozma_wire_stop(void);
 int ozma_wire_xmit(const struct sockaddr_ozma *src,const struct sockaddr_ozma *dst,const u8 *data,size_t len);
 int ozma_deliver(const struct sockaddr_ozma *src,const struct sockaddr_ozma *dst,const u8 *data,size_t len);

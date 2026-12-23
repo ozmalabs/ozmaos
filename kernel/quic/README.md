@@ -53,3 +53,13 @@ a synthetic `StatusRead` and does not establish a live dashboard subscription.
 On the positive path the Rust runtime returned one online snapshot. On the
 revoked path the handshake completed, lease issuance failed, and the Go
 server observed the peer close without opening a status stream.
+
+Set `OZMA_STATUS_SUBSCRIPTION=1` alongside `OZMA_STATUS_PROBE` and
+`OZMA_QUIC_INTEROP=1` to add bounded polling. The same synthetic dashboard
+session reads generation 7, sequences 19–21 over fresh kernel connections.
+The one-second lease starts after authentication; the broker refreshes its
+trusted clock before validating the token and again after I/O. After the
+third response the guest replaces its disposable policy with a revoked pin.
+The fourth handshake must fail lease issuance without opening a request
+stream. This exercises repeated reads and cancellation on revocation; a
+persistent push subscription and app enrollment remain separate work.

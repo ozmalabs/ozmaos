@@ -485,10 +485,12 @@ mod development {
                 &socket.file,
                 app,
                 &current_binding,
-                now_ms,
+                || Self::trusted_now_ms(&mut self.last_clock_ms, now_ms),
                 &mut self.connector,
             )
             .inspect_err(|error| debug_stage("authenticated_lease", error))?;
+            let now_ms = Self::trusted_now_ms(&mut self.last_clock_ms, now_ms)?;
+            current_binding.now_ms = now_ms;
             let token = lease.status_token(&socket.file, app, &current_binding, now_ms)?;
             let permit = self
                 .connector
@@ -1253,11 +1255,29 @@ mod development {
                 "server.test",
             );
             let mut connector = TestConnector(evidence);
+            assert!(KernelQuicConnectionLease::issue_from_connector(
+                &client,
+                &app_a,
+                &binding_a,
+                || Ok(now_ms - 1),
+                &mut connector,
+            )
+            .is_err());
+            let delayed = KernelQuicConnectionLease::issue_from_connector(
+                &client,
+                &app_a,
+                &binding_a,
+                || Ok(now_ms + 2000),
+                &mut connector,
+            )
+            .unwrap();
+            assert!(delayed.ensure_live_at(now_ms + 2999).is_ok());
+            assert!(delayed.ensure_live_at(now_ms + 3000).is_err());
             let lease = KernelQuicConnectionLease::issue_from_connector(
                 &client,
                 &app_a,
                 &binding_a,
-                now_ms,
+                || Ok(now_ms),
                 &mut connector,
             )
             .unwrap();

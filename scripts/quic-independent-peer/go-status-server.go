@@ -164,13 +164,17 @@ func main() {
 		capturedAt := peerTime.Add(-5 * time.Second)
 		fmt.Printf("status_peer_clock_ms=%d\n", peerTime.UnixMilli())
 		fmt.Printf("status_peer_captured_at_ms=%d offset_ms=5000\n", capturedAt.UnixMilli())
+		sequence := 19
+		if os.Getenv("OZMA_STATUS_SUBSCRIPTION") == "1" {
+			sequence += i
+		}
 		response := map[string]any{
 			"protocol_version": 1,
 			"request_id":       req.RequestID,
 			"result": map[string]any{
 				"profile":        req.Payload.Profile,
 				"generation":     7,
-				"sequence":       19,
+				"sequence":       sequence,
 				"captured_at_ms": capturedAt.UnixMilli(),
 				"flags_v1":       flagsV1,
 			},
@@ -181,9 +185,27 @@ func main() {
 		if err := stream.Close(); err != nil {
 			log.Fatal(err)
 		}
-		_ = connection.CloseWithError(0, "done")
+		// Stream.Close queues FIN. Closing the connection immediately can
+		// discard the response before the kernel reader receives it.
+		select {
+		case <-connection.Context().Done():
+		case <-ctx.Done():
+			log.Fatal("status client did not close after response")
+		}
 		fmt.Printf("status_peer_request_validated=passed request_index=%d\n", i+1)
 		fmt.Printf("status_peer_response_sent=passed request_index=%d\n", i+1)
+	}
+	if os.Getenv("OZMA_STATUS_SUBSCRIPTION") == "1" {
+		conn, err := listener.Accept(ctx)
+		if err != nil {
+			log.Fatal(err)
+		}
+		observe, stop := context.WithTimeout(ctx, 3*time.Second)
+		defer stop()
+		if _, err := conn.AcceptStream(observe); err == nil {
+			log.Fatal("unexpected fourth status request")
+		}
+		fmt.Println("subscription_revoked_no_stream=passed")
 	}
 }
 

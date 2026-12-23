@@ -27,6 +27,15 @@ class Attachment(unittest.TestCase):
                     path = root / role
                     path.mkdir()
                     provision(path, ids, i, enrollment)
+                    if i == 1 and error == "malformed-revocation":
+                        (path / "revoked").write_text("not-a-node-id\n")
+                    if i == 1 and error == "expired":
+                        members = path / "members"
+                        members.write_bytes(
+                            (1).to_bytes(8)
+                            + (2).to_bytes(8)
+                            + members.read_bytes()[16:]
+                        )
                     if i == 1 and error == "authority":
                         (path / "authority").write_bytes(bytes(32))
                     if i == 2 and error == "credential":
@@ -103,6 +112,8 @@ class Attachment(unittest.TestCase):
             "authority",
             "credential",
             "wrong-key",
+            "malformed-revocation",
+            "expired",
         ):
             with self.subTest(reason=reason):
                 self.pair(reason)

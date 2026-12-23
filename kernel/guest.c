@@ -17,7 +17,7 @@ int main(int argc, char **argv)
 	struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(4433) };
 	char payload[16];
 
-	CHECK(argc == 2);
+	CHECK(argc == 3);
 	role = atoi(argv[1]);
 	CHECK(role == 1 || role == 2);
 	for (int i = 0; i < 2; i++) {
@@ -41,11 +41,15 @@ int main(int argc, char **argv)
 	wrong.service = htons(9999);
 	CHECK(ozma_bind(fd, &wrong) < 0 && errno == EADDRNOTAVAIL);
 	CHECK(!ozma_bind(fd, &local));
+	if (!strcmp(argv[2], "2")) {
+		char oversized[513] = {0};
+		CHECK(ozma_send(fd, &remote, oversized, sizeof(oversized)) < 0 && errno == EPROTO);
+	}
 	CHECK(ozma_bind(other, &local) < 0 && errno == EADDRINUSE);
 	close(other);
 	CHECK(ozma_send(fd, &local, "no", 2) < 0 && errno == EHOSTUNREACH);
 	CHECK(!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
-	puts("native socket ready");
+	printf("native socket ready %s\n", argv[2]);
 	fflush(stdout);
 	{
 		if (role == 1)
@@ -66,6 +70,19 @@ int main(int argc, char **argv)
 		CHECK(!ozma_reliable_linger(&session, 1000));
 	}
 	puts("record delivery verified");
+	if (role == 2 && !strcmp(argv[2], "1")) {
+		FILE *retire = fopen("/retire", "wx");
+		CHECK(retire && !fclose(retire));
+	} else if (role == 2) {
+		FILE *revoked = fopen("/revoked", "w");
+		CHECK(revoked);
+		for (int i = 0; i < 32; i++) fprintf(revoked, "%02x", remote.node[i]);
+		CHECK(!fclose(revoked));
+	}
+	CHECK(ozma_recv(fd, &source, payload, sizeof(payload)) < 0 && errno == EKEYREVOKED);
+	CHECK(ozma_send(fd, &remote, "late", 4) < 0 && errno == EKEYREVOKED);
+	CHECK(ozma_socket() < 0 && errno == EKEYREVOKED);
+	puts("active socket revoked");
 	close(fd);
 	printf("AF_OZMA peer %d verified\n", role);
 	return 0;

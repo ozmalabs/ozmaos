@@ -103,12 +103,22 @@ def status_init(root, role):
     path = directory / "kernel-quic-status.json"
     path.write_text(json.dumps(policy))
     path.chmod(0o600)
+    if role == "subscription":
+        policy["revocation"]["revoked_peer_pins_sha256"] = [pin]
+        revoked = root / "fixture-status-revoked"
+        revoked.write_text(json.dumps(policy))
+        revoked.chmod(0o600)
     return (
         INIT.split("/probe server")[0]
         + """$b ip addr add 192.168.77.2/32 dev lo
 export OZMA_QUIC_STATUS_DEBUG=1
 """
         + ("export OZMA_STATUS_EXPECT_NO_REQUEST=1\n" if role == "revoked" else "")
+        + (
+            "export OZMA_STATUS_MAX_REQUESTS=3 OZMA_STATUS_SUBSCRIPTION=1\n"
+            if role == "subscription"
+            else ""
+        )
         + """/go-status-server &
 pid=$!
 $b sleep 2
@@ -125,6 +135,10 @@ $b poweroff -f
 def run(build, staged, busybox, work):
     if os.geteuid() == 0:
         raise RuntimeError("unprivileged tests only")
+    if os.getenv("OZMA_STATUS_SUBSCRIPTION") == "1" and not os.getenv(
+        "OZMA_STATUS_PROBE"
+    ):
+        raise ValueError("subscription requires OZMA_STATUS_PROBE")
     if os.getenv("OZMA_STATUS_PROBE") and os.getenv("OZMA_QUIC_INTEROP") != "1":
         raise ValueError("status tests require OZMA_QUIC_INTEROP=1")
     work.mkdir(mode=0o700)
@@ -248,10 +262,13 @@ def run(build, staged, busybox, work):
                     dest = root / path[1:]
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy(path, dest)
-                roles = ["status", "revoked", *roles]
+                roles = ["status", "revoked"]
+                if os.getenv("OZMA_STATUS_SUBSCRIPTION") == "1":
+                    roles.insert(0, "subscription")
+                roles.extend(["client", "wrong-pin", "kernel-client", "kernel-server"])
         for role in roles:
             init = INIT.replace("CLIENT", role)
-            if role in ("status", "revoked"):
+            if role in ("status", "revoked", "subscription"):
                 init = status_init(root, role)
             if role.startswith("kernel-"):
                 server, client = (
@@ -338,6 +355,17 @@ $b poweroff -f
                     "kernel_server_stream_recv=passed",
                     "kernel_server_datagram_send=passed",
                     "go_client_datagram=passed",
+                ]
+            elif role == "subscription":
+                required = [
+                    "dashboard delivery 7:19",
+                    "dashboard delivery 7:20",
+                    "dashboard delivery 7:21",
+                    "subscription cancelled after revocation",
+                    "status_rc=0",
+                    "status_peer_request_validated=passed request_index=3",
+                    "subscription_revoked_no_stream=passed",
+                    "kernel_quic_status_stage=authenticated_lease fault=BackendUnavailable",
                 ]
             elif role == "status":
                 required = [

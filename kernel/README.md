@@ -27,8 +27,9 @@ rustc --edition 2021 --test kernel/ozma/transport.rs -o "$work/transport-test"
 kernel/smoke.py "$work/out" "$SDK" "$BUSYBOX" "$work/run"
 export OZMA_ATTACHMENT="$work/out/attachment"
 PYTHONPATH="$SDK/python:$PWD/kernel" python3 -m unittest test_attachment test_slots
-cc -Wall -Werror -I"$SDK/include" kernel/serial.c -lutil -o "$work/serial"
-export OZMA_SERIAL_RELAY="$work/serial"
+cc -Wall -Werror -I"$SDK/include" kernel/serial.c "$SDK/native/device.c" -lutil -o "$work/serial"
+cc -static -Wall -Werror -I"$SDK/include" kernel/vcan.c "$SDK/native/canfd.c" -o "$work/vcan"
+export OZMA_SERIAL_RELAY="$work/serial" OZMA_VCAN_TEST="$work/vcan"
 kernel/build.sh "$work/linux" "$work/second"
 # Optionally set OZMA_QUIC_BUILD as described in quic/README.md before trials.
 python3 kernel/trials.py "$work/out" "$work/second" "$SDK" "$BUSYBOX" "$work/trials"
@@ -77,7 +78,9 @@ both paths. The kernel checks authentication and sequence separately. The
 SDK then sends an acknowledged record. The relay drops its first transmission
 and its first ACK. The receiver delivers once and acknowledges a duplicate.
 `OZMA_SERIAL_RELAY` additionally round-trips sealed bytes through a raw PTY
-before forwarding. No TAP or host IP route is used.
+before forwarding. `OZMA_VCAN_TEST` runs a separate minimum/maximum record
+test on two SocketCAN descriptors on guest vcan0. Both executables are trusted
+test inputs supplied outside the kernel pack. No TAP or host IP route is used.
 
 The harness issues signed offline development enrollment credentials for
 both ephemeral certificate IDs, scoped to a service and the digest of the
@@ -90,10 +93,20 @@ revocation are exercised separately. The private one-use parameter file is
 removed before `finit_module`; the key is absent from command-line arguments.
 The kernel ChaCha20-Poly1305 API authenticates an 80-byte test header and
 protects the payload. Each sender uses a distinct nonce range. Never reload
-with the same secret. Sequence checks drop reordered datagrams. This fixed
-test mapping, two-peer routing and 1024-byte payload limit apply only to
-trusted fixtures. The TLS helper exits after provisioning; it cannot
-revoke an active link, supervise channel closure or rotate keys.
+with the same secret. Sequence checks drop reordered datagrams.
+
+In supervised mode the credential covers a bundle of two locally compiled
+filters. The ozmad mapping-bootstrap state machines negotiate a 1024-byte
+or 512-byte payload ceiling. The exporter binds the selected digest and
+OFFER/SELECT/CONFIRM/READY transcript. The supervisor rechecks membership
+and revocation, watches the TLS channel and retires within 55 active seconds.
+The module pins its PID object, checks liveness on traffic, caps lifetime at
+60 seconds and schedules cleanup every 50 ms. Revocation wipes the key,
+purges socket queues and wakes receivers. The second session reloads the
+module, selects the compact filter, rejects a 513-byte send and rejects a
+saved first-session datagram before accepting fresh traffic. Peer 2 then
+revokes peer 1. This test uses one peer per module and interrupts service
+during renewal.
 
 ## Remaining gates
 

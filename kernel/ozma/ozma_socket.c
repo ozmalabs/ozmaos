@@ -28,6 +28,21 @@ struct ozma_sock {
 static DEFINE_MUTEX(ozma_bind_lock);
 static LIST_HEAD(ozma_bound_sockets);
 
+void ozma_revoke_sockets(void)
+{
+	struct ozma_sock *os;
+
+	mutex_lock(&ozma_bind_lock);
+	list_for_each_entry(os, &ozma_bound_sockets, bindings) {
+		struct sock *sk = &os->sk;
+		skb_queue_purge(&sk->sk_receive_queue);
+		WRITE_ONCE(sk->sk_err, EKEYREVOKED);
+		WRITE_ONCE(sk->sk_shutdown, SHUTDOWN_MASK);
+		sk->sk_error_report(sk);
+	}
+	mutex_unlock(&ozma_bind_lock);
+}
+
 static inline struct ozma_sock *ozma_sk(struct sock *sk)
 {
 	return container_of(sk, struct ozma_sock, sk);
@@ -67,6 +82,10 @@ static int ozma_bind(struct socket *sock, struct sockaddr_unsized *uaddr, int ad
 		return -EADDRNOTAVAIL;
 
 	mutex_lock(&ozma_bind_lock);
+	if (!ozma_active()) {
+		err = -EKEYREVOKED;
+		goto out;
+	}
 	if (os->bound) {
 		err = -EINVAL;
 		goto out;
@@ -122,9 +141,17 @@ static int ozma_recvmsg(struct socket *sock, struct msghdr *msg, size_t len,
 
 	if (flags & MSG_ERRQUEUE)
 		return -EOPNOTSUPP;
+	if (!smp_load_acquire(&ozma_sk(sk)->bound))
+		return -EDESTADDRREQ;
+	if (!ozma_active())
+		return -EKEYREVOKED;
 	pkt = skb_recv_datagram(sk, flags, &err);
 	if (!pkt)
 		return err;
+	if (!ozma_active()) {
+		skb_free_datagram(sk, pkt);
+		return -EKEYREVOKED;
+	}
 	copied = min_t(size_t, len, pkt->len);
 	err = skb_copy_datagram_msg(pkt, 0, msg, copied);
 	if (pkt->len > copied)
@@ -208,6 +235,8 @@ static int ozma_create(struct net *net, struct socket *sock, int protocol,
 		return -EPERM;
 	if (sock->type != SOCK_DGRAM || protocol != 0)
 		return -EPROTONOSUPPORT;
+	if (!ozma_active())
+		return -EKEYREVOKED;
 	sk = sk_alloc(net, AF_OZMA, GFP_KERNEL, &ozma_proto, kern);
 	if (!sk)
 		return -ENOMEM;

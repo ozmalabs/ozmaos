@@ -25,7 +25,7 @@ fn run() -> Result<(), String> {
         return Err("root-owned development policy is missing".into());
     }
     let (policy, source) =
-        load_development_kernel_status_components(policy_path, unsafe { libc::geteuid() })
+        load_development_kernel_status_components(&policy_path, unsafe { libc::geteuid() })
             .map_err(|fault| format!("component load failed: {fault:?}"))?;
     let mut handler = ForcedKernelStatusBrokerService::with_source(policy, source, 30_000)
         .map_err(|fault| format!("handler construction failed: {fault:?}"))?;
@@ -43,10 +43,48 @@ fn run() -> Result<(), String> {
         operation: Operation::StatusRead,
         payload: StrictJson(json!({ "profile": "org.ozma.indicators/1" })),
     };
-    let response = handler
-        .handle(&context, &request)
-        .map_err(|fault| format!("StatusRead failed: {fault:?}"))?;
-    validate_response(&response)?;
+    let subscription = std::env::var("OZMA_STATUS_SUBSCRIPTION").as_deref() == Ok("1");
+    let mut last = None;
+    let mut response = Value::Null;
+    for index in 0..if subscription { 3 } else { 1 } {
+        let mut next = request.clone();
+        if subscription {
+            next.request_id = format!("dashboard-read-{index}");
+        }
+        response = handler
+            .handle(&context, &next)
+            .map_err(|fault| format!("StatusRead failed: {fault:?}"))?;
+        validate_response(&response)?;
+        let cursor = (
+            response["generation"].as_u64().unwrap(),
+            response["sequence"].as_u64().unwrap(),
+        );
+        if last.is_some_and(|previous| cursor <= previous) {
+            return Err("stale status cursor".into());
+        }
+        last = Some(cursor);
+        if subscription {
+            println!("dashboard delivery {}:{}", cursor.0, cursor.1);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    if subscription {
+        // Replace only the explicitly selected disposable guest policy.
+        if policy_path != std::path::Path::new("/etc/ozma/kernel-quic-status.json")
+            || !Path::new("/fixture-status-revoked").is_file()
+        {
+            return Err("missing guest revocation fixture".into());
+        }
+        std::fs::rename("/fixture-status-revoked", &policy_path).map_err(|e| e.to_string())?;
+        let before = handler.effects().status_payloads_delivered;
+        if before != 3
+            || handler.handle(&context, &request).is_ok()
+            || handler.effects().status_payloads_delivered != before
+        {
+            return Err("revoked subscription delivered status".into());
+        }
+        println!("subscription cancelled after revocation");
+    }
     println!("runtime-forced-kernel-handler=development-only");
     println!("runtime-kernel-quic-status-read=passed");
     println!("runtime-kernel-quic-status-response={}", response);

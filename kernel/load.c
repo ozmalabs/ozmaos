@@ -8,13 +8,15 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-/* Validate the sealed datagram prefix and return exactly its length. */
-static const struct bpf_insn mapping[] = {
+/* Both locally compiled mappings require the same authenticated envelope.
+ * The second limits sealed frames to 608 bytes (512 plaintext bytes). */
+static struct bpf_insn mapping[] = {
 	{ .code = BPF_ALU64 | BPF_MOV | BPF_X, .dst_reg = BPF_REG_6, .src_reg = BPF_REG_1 },
 	{ .code = BPF_LD | BPF_ABS | BPF_W, .imm = 0 },
-	{ .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0, .off = 2, .imm = 0x4f5a4431 },
+	{ .code = BPF_JMP | BPF_JNE | BPF_K, .dst_reg = BPF_REG_0, .off = 3, .imm = 0x4f5a4431 },
 	{ .code = BPF_LDX | BPF_W | BPF_MEM, .dst_reg = BPF_REG_0, .src_reg = BPF_REG_6,
 	  .off = offsetof(struct __sk_buff, len) },
+	{ .code = BPF_JMP | BPF_JGT | BPF_K, .dst_reg = BPF_REG_0, .off = 1, .imm = 1120 },
 	{ .code = BPF_JMP | BPF_EXIT },
 	{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = 0 },
 	{ .code = BPF_JMP | BPF_EXIT },
@@ -29,10 +31,14 @@ int main(int argc, char **argv)
 		.insns = (unsigned long)mapping, .license = (unsigned long)"GPL",
 		.log_level = 1, .log_size = sizeof(log), .log_buf = (unsigned long)log,
 	};
-	if (argc == 2 && !strcmp(argv[1], "mapping"))
+	if (argc == 2 && !strcmp(argv[1], "mapping")) {
+		if (fwrite(mapping, sizeof(mapping), 1, stdout) != 1) return 1;
+		mapping[4].imm = 608;
 		return fwrite(mapping, sizeof(mapping), 1, stdout) != 1;
-	if (argc != 1)
+	}
+	if (argc != 2 || (strcmp(argv[1], "0") && strcmp(argv[1], "1")))
 		return 2;
+	if (argv[1][0] == '1') mapping[4].imm = 608;
 	int fd = syscall(SYS_bpf, BPF_PROG_LOAD, &attr, sizeof(attr));
 	if (fd < 0) {
 		perror("load local mapping");
