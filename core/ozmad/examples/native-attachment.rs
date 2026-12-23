@@ -486,7 +486,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(out);
     drop(secret);
     if supervised {
-        let directory = if env::var_os("OZMA_SECOND_PEER").is_some() {
+        let directory = if env::var_os("OZMA_THIRD_PEER").is_some() {
+            "/third"
+        } else if env::var_os("OZMA_SECOND_PEER").is_some() {
             "/second"
         } else {
             "/"

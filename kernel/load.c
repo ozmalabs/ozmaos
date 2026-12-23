@@ -29,7 +29,10 @@ static int add_peer(char *params, int fd)
 		unsigned char key[32], peer[32], local[32];
 		int codec;
 		char name[16];
+		unsigned compact;
 	} request = { .codec = fd, .name = "eth1" };
+	request.compact = mapping[4].imm == 608;
+	if (getenv("OZMA_THIRD_PEER")) request.name[3] = '2';
 	int control = open("/dev/ozma-attach", O_WRONLY | O_CLOEXEC);
 	int result = 1;
 	if (control < 0) { perror("open attachment control"); return 1; }
@@ -44,7 +47,7 @@ static int add_peer(char *params, int fd)
 			if (sscanf(field + j*2, "%2hhx", &fields[i][j]) != 1) goto done;
 	}
 	result = write(control, &request, sizeof(request)) != sizeof(request);
-	if (result) perror("attach eth1");
+	if (result) perror(request.name);
 done:
 	explicit_bzero(&request, sizeof(request));
 	close(control);
@@ -74,8 +77,8 @@ int main(int argc, char **argv)
 		fputs(log, stderr);
 		return 1;
 	}
-	int extra = getenv("OZMA_SECOND_PEER") != NULL;
-	const char *path = extra ? "/second/attachment" : "/attachment";
+	int extra = getenv("OZMA_SECOND_PEER") || getenv("OZMA_THIRD_PEER");
+	const char *path = getenv("OZMA_THIRD_PEER") ? "/third/attachment" : extra ? "/second/attachment" : "/attachment";
 	int input = open(path, O_RDONLY | O_NOFOLLOW);
 	int module = open("/ozma.ko", O_RDONLY);
 	if (input < 0 || module < 0 || read(input, params, 280) <= 0 || unlink(path))
@@ -86,7 +89,7 @@ int main(int argc, char **argv)
 		return status;
 	}
 	size_t end = strcspn(params, "\n");
-	snprintf(params + end, sizeof(params) - end, " codec_fd=%d%s", fd, getenv("OZMA_REQUIRE_OPS") ? " require_ops=1" : "");
+	snprintf(params + end, sizeof(params) - end, " codec_fd=%d compact=%d%s", fd, mapping[4].imm == 608, getenv("OZMA_REQUIRE_OPS") ? " require_ops=1" : "");
 	int result = syscall(SYS_finit_module, module, params, 0);
 	explicit_bzero(params, sizeof(params));
 	if (result)

@@ -28,6 +28,11 @@ struct ozma_sock {
 static DEFINE_MUTEX(ozma_bind_lock);
 static LIST_HEAD(ozma_bound_sockets);
 
+struct ozma_delivery {
+	struct sockaddr_ozma src;
+	u64 epoch;
+};
+
 void ozma_purge_peer(const u8 *node)
 {
 	struct ozma_sock *os;
@@ -36,7 +41,8 @@ void ozma_purge_peer(const u8 *node)
 		struct sk_buff_head *queue = &os->sk.sk_receive_queue;
 		struct sk_buff *skb, *tmp;
 		spin_lock_bh(&queue->lock);
-		skb_queue_walk_safe(queue, skb, tmp) {
+		skb_queue_walk_safe(queue, skb, tmp)
+		{
 			const struct sockaddr_ozma *src = (void *)skb->cb;
 			if (!memcmp(node, src->node, 32)) {
 				__skb_unlink(skb, queue);
@@ -71,11 +77,12 @@ static inline struct ozma_sock *ozma_sk(struct sock *sk)
 static bool ozma_addr_equal(const struct sockaddr_ozma *a,
 			    const struct sockaddr_ozma *b)
 {
-	return a->service == b->service && !memcmp(a->node, b->node, sizeof(a->node));
+	return a->service == b->service &&
+	       !memcmp(a->node, b->node, sizeof(a->node));
 }
 
-static int ozma_copy_addr(struct sockaddr_ozma *dst, struct sockaddr_unsized *addr,
-			  int len)
+static int ozma_copy_addr(struct sockaddr_ozma *dst,
+			  struct sockaddr_unsized *addr, int len)
 {
 	if (len != sizeof(*dst))
 		return -EINVAL;
@@ -85,7 +92,8 @@ static int ozma_copy_addr(struct sockaddr_ozma *dst, struct sockaddr_unsized *ad
 	return 0;
 }
 
-static int ozma_bind(struct socket *sock, struct sockaddr_unsized *uaddr, int addr_len)
+static int ozma_bind(struct socket *sock, struct sockaddr_unsized *uaddr,
+		     int addr_len)
 {
 	struct sock *sk = sock->sk;
 	struct ozma_sock *os = ozma_sk(sk);
@@ -93,7 +101,8 @@ static int ozma_bind(struct socket *sock, struct sockaddr_unsized *uaddr, int ad
 	struct ozma_sock *other;
 	int err;
 
-	if (!ns_capable(&init_user_ns, CAP_NET_ADMIN) || sock_net(sk) != &init_net)
+	if (!ns_capable(&init_user_ns, CAP_NET_ADMIN) ||
+	    sock_net(sk) != &init_net)
 		return -EPERM;
 	err = ozma_copy_addr(&addr, uaddr, addr_len);
 	if (err)
@@ -168,7 +177,8 @@ static int ozma_recvmsg(struct socket *sock, struct msghdr *msg, size_t len,
 	pkt = skb_recv_datagram(sk, flags, &err);
 	if (!pkt)
 		return err;
-	if (!ozma_peer_active((void *)pkt->cb)) {
+	if (!ozma_peer_active((void *)pkt->cb,
+			      ((struct ozma_delivery *)pkt->cb)->epoch)) {
 		skb_free_datagram(sk, pkt);
 		return -EKEYREVOKED;
 	}
@@ -197,7 +207,8 @@ static int ozma_getsockopt(struct socket *sock, int level, int optname,
 		return -EFAULT;
 	if (len < (int)sizeof(value))
 		return -EINVAL;
-	if (copy_to_user(optval, &value, sizeof(value)) || put_user(sizeof(value), optlen))
+	if (copy_to_user(optval, &value, sizeof(value)) ||
+	    put_user(sizeof(value), optlen))
 		return -EFAULT;
 	return 0;
 }
@@ -272,8 +283,9 @@ static const struct net_proto_family ozma_family = {
 	.owner = THIS_MODULE,
 };
 
-int ozma_deliver(const struct sockaddr_ozma *src,
-		 const struct sockaddr_ozma *dst, const u8 *data, size_t len)
+int ozma_socket_deliver(const struct sockaddr_ozma *src,
+			const struct sockaddr_ozma *dst, const u8 *data,
+			size_t len, u64 epoch)
 {
 	struct ozma_sock *os;
 	struct sk_buff *pkt;
@@ -290,7 +302,8 @@ int ozma_deliver(const struct sockaddr_ozma *src,
 		pkt = alloc_skb(len, GFP_KERNEL);
 		if (!pkt)
 			break;
-		BUILD_BUG_ON(sizeof(*src) > sizeof(pkt->cb));
+		BUILD_BUG_ON(sizeof(struct ozma_delivery) > sizeof(pkt->cb));
+		((struct ozma_delivery *)pkt->cb)->epoch = epoch;
 		memcpy(pkt->cb, src, sizeof(*src));
 		skb_put_data(pkt, data, len);
 		if (sock_queue_rcv_skb(&os->sk, pkt)) {

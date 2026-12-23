@@ -12,7 +12,7 @@ int main(int argc, char **argv)
 	if (!map) return 1;
 	struct bpf_link *link = bpf_map__attach_struct_ops(map);
 	if (!link) { perror("attach mapping"); return 1; }
-	FILE *ready = fopen("/ops-ready", "wx");
+	FILE *ready = fopen("ops-ready", "wx");
 	if (!ready || fclose(ready)) return 1;
 	while (access("/ops-stop", F_OK)) usleep(10000);
 	bpf_link__destroy(link);

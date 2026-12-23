@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Private QEMU link only. Never reuse the fixture secret across boots. */
 #include <crypto/chacha20poly1305.h>
+#include <crypto/sha2.h>
 #include <linux/etherdevice.h>
 #include <linux/filter.h>
 #include <linux/hex.h>
@@ -26,6 +27,8 @@ module_param_string(local_node, local_node, sizeof(local_node), 0);
 module_param_string(peer_node, peer_node, sizeof(peer_node), 0);
 static int codec_fd = -1;
 module_param(codec_fd, int, 0);
+static bool compact;
+module_param(compact, bool, 0);
 
 struct ozma_route {
 	struct net_device *dev;
@@ -40,20 +43,27 @@ struct ozma_route {
 	struct packet_type handler;
 	struct work_struct rx;
 	struct delayed_work watch;
-	bool live, revoked;
+	bool live, revoked, compact;
 	unsigned long expires;
+	u64 epoch;
 };
-static struct ozma_route routes[2];
+static struct ozma_route routes[8];
+/* Refuse key reuse for the entire module lifetime, including retired slots. */
+static u8 used_keys[128][SHA256_DIGEST_SIZE];
+static unsigned int admissions;
+static DEFINE_MUTEX(control_lock);
 static DEFINE_MUTEX(attachment_lock);
 
 static bool route_active(struct ozma_route *r)
 {
 	bool live;
 	struct task_struct *task;
-	if (!smp_load_acquire(&r->live) || READ_ONCE(r->revoked) ||
-	    time_after_eq(jiffies, r->expires))
-		return false;
 	rcu_read_lock();
+	if (!smp_load_acquire(&r->live) || READ_ONCE(r->revoked) ||
+	    time_after_eq(jiffies, r->expires)) {
+		rcu_read_unlock();
+		return false;
+	}
 	task = pid_task(r->owner, PIDTYPE_PID);
 	live = task && !(READ_ONCE(task->flags) & PF_EXITING);
 	rcu_read_unlock();
@@ -62,18 +72,26 @@ static bool route_active(struct ozma_route *r)
 
 bool ozma_active(void)
 {
-	return route_active(routes) || route_active(routes + 1);
+	for (int i = 0; i < ARRAY_SIZE(routes); i++)
+		if (route_active(&routes[i]))
+			return true;
+	return false;
 }
 
-bool ozma_peer_active(const struct sockaddr_ozma *addr)
+bool ozma_peer_active(const struct sockaddr_ozma *addr, u64 epoch)
 {
-	for (int i = 0; i < 2; i++) {
+	bool found = false;
+	rcu_read_lock();
+	for (int i = 0; i < ARRAY_SIZE(routes); i++) {
 		struct ozma_route *r = &routes[i];
-		if (route_active(r) &&
-		    !memcmp(addr->node, r->nodes[2 - r->local_id], 32))
-			return true;
+		if (route_active(r) && r->epoch == epoch &&
+		    !memcmp(addr->node, r->nodes[2 - r->local_id], 32)) {
+			found = true;
+			break;
+		}
 	}
-	return false;
+	rcu_read_unlock();
+	return found;
 }
 
 static void retire_route(struct ozma_route *r)
@@ -106,7 +124,7 @@ int ozma_local(const struct sockaddr_ozma *addr)
 {
 	int i, found = 0;
 	mutex_lock(&attachment_lock);
-	for (i = 0; i < 2; i++)
+	for (i = 0; i < ARRAY_SIZE(routes); i++)
 		if (routes[i].live && !routes[i].revoked &&
 		    addr->service == htons(8000 + routes[i].local_id) &&
 		    !memcmp(addr->node, routes[i].nodes[routes[i].local_id - 1],
@@ -118,35 +136,54 @@ int ozma_local(const struct sockaddr_ozma *addr)
 	return found;
 }
 
+struct seal_state {
+	struct ozma_route *route;
+	struct sk_buff *skb;
+	const struct sockaddr_ozma *src, *dst;
+};
+
+static int seal_frame(void *arg, const u8 *data, u32 len)
+{
+	struct seal_state *s = arg;
+	struct ozma_route *r = s->route;
+	u8 *h;
+	s64 n;
+	if (s->skb->len || len > OZMA_MAX_PAYLOAD)
+		return -EINVAL;
+	h = skb_put(s->skb, HEADER + len + TAG);
+	n = atomic64_fetch_add_unless(&r->serial, 1, S64_MAX);
+	if (n == S64_MAX || !ozma_encode(h, r->local_id, n + 1, s->src->service,
+					 s->dst->service, r->nodes[0]))
+		return -EOVERFLOW;
+	chacha20poly1305_encrypt(h + HEADER, data, len, h, HEADER,
+				 get_unaligned_be64(h + 72), r->key);
+	return 0;
+}
+
 static int xmit(struct ozma_route *r, const struct sockaddr_ozma *src,
 		const struct sockaddr_ozma *dst, const u8 *data, size_t len)
 {
 	struct net_device *dev = r->dev;
 	struct sk_buff *skb;
-	u8 *h;
-	s64 n;
+	struct seal_state state = { .route = r, .src = src, .dst = dst };
 	int status;
 	if (dst->service != htons(8003 - r->local_id) ||
 	    memcmp(dst->node, r->nodes[2 - r->local_id], 32))
 		return -EHOSTUNREACH;
 	if (!netif_running(dev))
 		return -ENETDOWN;
-	if (ozma_codec_check(true, len, 0))
-		return -EPROTO;
-	skb = alloc_skb(LL_RESERVED_SPACE(dev) + HEADER + len + TAG,
+	skb = alloc_skb(LL_RESERVED_SPACE(dev) + HEADER + OZMA_MAX_PAYLOAD +
+				TAG,
 			GFP_KERNEL);
 	if (!skb)
 		return -ENOMEM;
 	skb_reserve(skb, LL_RESERVED_SPACE(dev));
-	h = skb_put(skb, HEADER + len + TAG);
-	n = atomic64_fetch_add_unless(&r->serial, 1, S64_MAX);
-	if (n == S64_MAX || !ozma_encode(h, r->local_id, n + 1, src->service,
-					 dst->service, r->nodes[0])) {
+	state.skb = skb;
+	status = ozma_codec_run(r->compact, data, len, 0, seal_frame, &state);
+	if (status || !skb->len) {
 		kfree_skb(skb);
-		return -EOVERFLOW;
+		return status ?: -EPROTO;
 	}
-	chacha20poly1305_encrypt(h + HEADER, data, len, h, HEADER,
-				 get_unaligned_be64(h + 72), r->key);
 	skb->dev = dev;
 	skb->protocol = TYPE;
 	skb_reset_network_header(skb);
@@ -168,7 +205,7 @@ int ozma_wire_xmit(const struct sockaddr_ozma *src,
 {
 	int i, err = -EHOSTUNREACH;
 	mutex_lock(&attachment_lock);
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < ARRAY_SIZE(routes); i++) {
 		struct ozma_route *r = &routes[i];
 		if (r->live && dst->service == htons(8003 - r->local_id) &&
 		    !memcmp(dst->node, r->nodes[2 - r->local_id], 32)) {
@@ -209,7 +246,8 @@ static void receive(struct work_struct *work)
 			r->rejected_sequence++;
 			goto drop;
 		}
-		if (ozma_codec_check(false, skb->len - HEADER - TAG, seq)) {
+		if (ozma_codec_run(r->compact, data, skb->len - HEADER - TAG,
+				   seq, NULL, NULL)) {
 			r->rejected_mapping++;
 			goto drop;
 		}
@@ -218,7 +256,8 @@ static void receive(struct work_struct *work)
 		memcpy(dst.node, h + 36, 32);
 		memcpy(&src.service, h + 68, 2);
 		memcpy(&dst.service, h + 70, 2);
-		ozma_deliver(&src, &dst, data, skb->len - HEADER - TAG);
+		ozma_socket_deliver(&src, &dst, data, skb->len - HEADER - TAG,
+				    r->epoch);
 drop:
 		mutex_unlock(&attachment_lock);
 		kfree_skb(skb);
@@ -256,6 +295,13 @@ static int setup_route(struct ozma_route *r, const char *ifname, const u8 *key,
 		       struct pid *owner)
 {
 	int err;
+	u8 digest[SHA256_DIGEST_SIZE];
+	if (admissions >= ARRAY_SIZE(used_keys))
+		return -ENOSPC;
+	sha256(key, 32, digest);
+	for (int i = 0; i < admissions; i++)
+		if (!memcmp(digest, used_keys[i], sizeof(digest)))
+			return -EKEYREJECTED;
 	r->dev = dev_get_by_name(&init_net, ifname);
 	if (!r->dev || r->dev->type != ARPHRD_ETHER ||
 	    memcmp(r->dev->dev_addr, (u8[]){ 2, 0, 0, 0, 0, 0 }, 5) ||
@@ -283,6 +329,8 @@ static int setup_route(struct ozma_route *r, const char *ifname, const u8 *key,
 		goto fail_dev;
 	}
 	r->owner = get_pid(owner);
+	memcpy(used_keys[admissions], digest, sizeof(digest));
+	r->epoch = ++admissions;
 	r->peer_mac[0] = 2;
 	r->peer_mac[5] = 3 - r->local_id;
 	r->expires = jiffies + 60 * HZ;
@@ -307,12 +355,39 @@ fail_dev:
 	return err;
 }
 
+/* Retire under attachment_lock, then drop that lock before joining workers.
+ * control_lock serializes writers. Readers of owner and epoch hold RCU. */
+static void recycle(struct ozma_route *r)
+{
+	lockdep_assert_held(&attachment_lock);
+	smp_store_release(&r->live, false);
+	mutex_unlock(&attachment_lock);
+	cancel_delayed_work_sync(&r->watch);
+	dev_remove_pack(&r->handler);
+	cancel_work_sync(&r->rx);
+	synchronize_rcu();
+	mutex_lock(&attachment_lock);
+	skb_queue_purge(&r->pending);
+	bpf_prog_put(r->codec);
+	put_pid(r->owner);
+	dev_put(r->dev);
+	/* Keep live false until the new route is completely initialized. */
+	r->codec = NULL;
+	r->dev = NULL;
+	r->owner = NULL;
+	r->revoked = false;
+	r->last = 0;
+	r->rejected_auth = r->rejected_sequence = r->rejected_mapping = 0;
+	atomic64_set(&r->serial, 0);
+	memset(&r->handler, 0, sizeof(r->handler));
+}
+
 static ssize_t attach_write(struct file *file, const char __user *buf,
 			    size_t count, loff_t *ppos)
 {
 	struct ozma_attach_request req;
 	struct pid *parent;
-	struct ozma_route *r = &routes[1];
+	struct ozma_route *r;
 	int err;
 	if (count != sizeof(req))
 		return -EINVAL;
@@ -326,21 +401,35 @@ static ssize_t attach_write(struct file *file, const char __user *buf,
 	rcu_read_lock();
 	parent = get_pid(task_pid(rcu_dereference(current->real_parent)));
 	rcu_read_unlock();
+	mutex_lock(&control_lock);
 	mutex_lock(&attachment_lock);
-	if (!route_active(routes) || routes[1].live || pid_nr(parent) <= 1 ||
-	    strncmp(req.name, "eth1", sizeof(req.name)) ||
-	    memcmp(req.local_node, routes[0].nodes[routes[0].local_id - 1],
-		   32) ||
-	    !memcmp(req.peer_node, routes[0].nodes[2 - routes[0].local_id],
-		    32) ||
-	    !memcmp(req.key, routes[0].key, 32))
-		err = -EACCES;
-	else if (routes[0].dev && !strcmp(routes[0].dev->name, req.name))
-		err = -EEXIST;
-	else
-		err = setup_route(r, req.name, req.key, req.local_node,
-				  req.peer_node, req.codec_fd, parent);
+	err = -EACCES;
+	if (!ozma_active() || pid_nr(parent) <= 1 || req.compact > 1 ||
+	    memcmp(req.name, "eth", 3) || req.name[3] < '1' ||
+	    req.name[3] > '7' || req.name[4] ||
+	    memcmp(req.local_node, routes[0].nodes[routes[0].local_id - 1], 32))
+		goto out;
+	r = &routes[req.name[3] - '0'];
+	err = -EEXIST;
+	if (r->live && !r->revoked)
+		goto out;
+	for (int i = 0; i < ARRAY_SIZE(routes); i++) {
+		struct ozma_route *other = &routes[i];
+		if (other != r && other->live &&
+		    (!memcmp(req.peer_node, other->nodes[2 - other->local_id],
+			     32) ||
+		     !strcmp(other->dev->name, req.name)))
+			goto out;
+	}
+	if (r->live)
+		recycle(r);
+	r->compact = req.compact;
+	err = ozma_active() ? setup_route(r, req.name, req.key, req.local_node,
+					  req.peer_node, req.codec_fd, parent) :
+			      -EKEYREVOKED;
+out:
 	mutex_unlock(&attachment_lock);
+	mutex_unlock(&control_lock);
 	put_pid(parent);
 	memzero_explicit(&req, sizeof(req));
 	return err ? (ssize_t)err : (ssize_t)count;
@@ -380,6 +469,7 @@ int ozma_wire_start(void)
 		memzero_explicit(key, 32);
 		return -EKEYREVOKED;
 	}
+	routes[0].compact = compact;
 	err = setup_route(&routes[0], "eth0", key, local, peer, codec_fd,
 			  owner);
 	put_pid(owner);
@@ -400,10 +490,10 @@ void ozma_wire_stop(void)
 	int i;
 	if (registered)
 		misc_deregister(&attach_misc);
-	for (i = 0; i < 2; i++)
+	for (i = 0; i < ARRAY_SIZE(routes); i++)
 		if (routes[i].live)
 			cancel_delayed_work_sync(&routes[i].watch);
-	for (i = 0; i < 2; i++) {
+	for (i = 0; i < ARRAY_SIZE(routes); i++) {
 		struct ozma_route *r = &routes[i];
 		if (!r->live)
 			continue;

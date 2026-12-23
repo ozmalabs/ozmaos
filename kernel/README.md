@@ -113,15 +113,17 @@ during renewal.
 
 ### Concurrent peer and BTF profiles
 
-`OZMA_MULTI_PEER=1` adds three isolated guests. Two TLS supervisors authorize
-different certificate identities on eth0 and eth1. The first installs the
-module, and the second loader submits its own key, nodes and verified filter
+`OZMA_MULTI_PEER=1` adds four isolated guests. Three TLS supervisors authorize
+different certificate identities on eth0 through eth2. The first installs the
+module, and each additional loader submits its own key, nodes, profile and filter
 FD through `/dev/ozma-attach` (0600, initial-user-namespace CAP_NET_ADMIN).
-The local node and service must match. The two nonces, replay windows, keys,
-receive queues and lifetimes are independent. A single bound hub socket
-exchanges messages with both peers. After the first retires, sends to that
-peer fail and the second still replies. The last retirement wakes receivers.
-The fixture has two fixed slots and requires reload to recycle a retired slot.
+The local node and service must match. Each route has independent sequence
+numbers, keys, queues and lifetime. A single bound hub socket exchanges
+messages with three peers, replaces eth1 after fresh enrollment and continues
+using eth2. After eth0 retires, eth1 still replies. The last retirement wakes
+receivers. The kernel allows seven recyclable secondary slots while another
+route is live. It checks the route epoch on queued datagrams and refuses key
+reuse or more than 128 admissions during a module lifetime.
 
 `OZMA_BTF=1` adds DWARF/BTF to the kernel and modules. It requires `SDK`,
 pahole (tested 1.25), clang with BPF support, and static libelf, zlib and
@@ -132,19 +134,31 @@ the native bundle. The two-session test binds their digests to enrollment
 and mapping selection. It requires a live struct_ops link before traffic,
 calls encode and decode with SDK v1 context layouts and queries the maximum
 frame through `ozma_flow_param`. The compact program denies 513 bytes.
-The concurrent route test separately exercises per-route socket filters.
-The message profile keeps framing, AEAD and delivery in the native module;
-it has no opaque payload access, stream reassembly, retention or timers.
+Concurrent routes select one of two shared struct_ops links alongside their
+individual socket filters. The verifier tracks acquired payload, plaintext,
+body and sealed handles. BPF appends the complete message, requests sealing
+and emission, and selects whole-message delivery after authentication. The
+kernel retains keys and constructs the wire header. Calls are serialized;
+the profile has no stream reassembly, retention, custom framing or timers.
 
 `seat-smoke.sh` compiles a signed evdev module from the same pin and boots
 an isolated virtual input device. It uses SDK-published grant and revocation
-files with an ozmad probe. No host input descriptor is opened.
+files with an ozmad probe. No host input descriptor is opened. The optional
+root-owned private `/etc/ozma/input-seats-v1.json` inventory takes entries
+such as `[{"resource":"seat:0","events":[0,1]}]`. Each event index (0–31)
+belongs to one seat. The runtime binds `/run/ozma/input-seats.sock` only at
+a fresh path in a protected directory. The launch registry resolves the
+connecting process via SO_PEERCRED. An authorized occupant receives a count
+byte and the matching evdev descriptors in one SCM_RIGHTS message. Receive
+with MSG_CMSG_CLOEXEC and keep the socket open without writing. Disconnect,
+input on the socket or loss of the lease withdraws focus. Operators must
+verify and remove stale socket paths after an unclean exit.
 
 ## Remaining gates
 
 1. Integrate live enrollment, durable revocation, channel lifetime and key
    renewal with the running daemon. Complete the remaining SDK codec kfuncs,
-   descriptor verification, per-route struct_ops and stream semantics.
+   descriptor verification and stream semantics.
 2. Qualify the external source and its TLS helper for mesh policy. At this
    pin `net/quic/socket.c` returns `-EOPNOTSUPP` for bind, connect, sendmsg
    and recvmsg. Both IPv4 socket types reproduced the bind failure. The
