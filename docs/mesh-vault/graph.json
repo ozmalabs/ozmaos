@@ -1,0 +1,16 @@
+{
+  "schema": "org.ozma.vault-graph/1",
+  "revision": "1",
+  "vaults": [
+    {"id":"vault.personal","provider":"ozma","location":"node.a","custody":{"holder":"ozma","unlock":"password"},"operations":["metadata","reveal","write","rotate"]},
+    {"id":"vault.team","provider":"ozma","location":"node.b","custody":{"holder":"ozma","unlock":"password"},"operations":["metadata","sign","write","rotate"]},
+    {"id":"vault.service","provider":"ozma","location":"node.b","custody":{"holder":"ozma","unlock":"password"},"operations":["metadata","reveal","write","rotate"]},
+    {"id":"vault.external","provider":"vaultwarden","location":"adapter.a","custody":{"holder":"provider","unlock":"provider-session"},"operations":["metadata","reveal"]}
+  ],
+  "items": [
+    {"id":"item.01","vault":"vault.personal","kind":"password","nativeRef":"obj-01","revision":"3","release":["secret"]},
+    {"id":"item.02","vault":"vault.team","kind":"ssh-key","nativeRef":"obj-02","revision":"7","release":["sign-only"]},
+    {"id":"item.03","vault":"vault.service","kind":"api-key","nativeRef":"obj-03","revision":"5","release":["secret"]},
+    {"id":"item.04","vault":"vault.external","kind":"password","nativeRef":"obj-04","revision":"2","release":["secret"]}
+  ]
+}

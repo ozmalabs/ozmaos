@@ -1,5 +1,9 @@
 # Vaults and secret management
 
+See the [Ozma Mesh Vault implementation design](mesh-vault/README.md) for
+the native provider, personal and shared custody, broker contract, research,
+and executable policy examples. These are proposals, not available grants.
+
 ## Goal
 
 Provide a provider-neutral, policy-enforced secret and vault API for native Ozma
