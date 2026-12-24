@@ -45,6 +45,23 @@ features may not work. Network navigation uses WebKit's TLS validation.
 
 ## Scope and verification
 
+### Experimental memory controls
+
+Use `--memory-budget-mib 384` to request a soft process-tree PSS threshold
+of 384 MiB. The default has no budget. Only inactive pristine Home pages
+are candidates. Selecting one recreates the local document. A live website,
+an active tab or a tab that has visited a website is ineligible. A session
+can remain above the threshold indefinitely. This is not a cgroup limit.
+
+`--memory-status` samples the new command's own process tree and exits;
+it does not attach to another browser. `--native-start` also opts into Rust
+formatting of memory samples. The default formatter uses an isolated JSC
+context. Neither path evaluates user-supplied code. `--profile-memory-format`
+checks the two paths on synthetic values and prints JSON without opening
+a window. See the [source review](graph/memory/README.md).
+
+### Web session boundaries
+
 Only HTTP(S) addresses are accepted; bare hosts default to HTTPS. Use an
 explicit `http://` for a local HTTP development server. Ephemeral browsing
 does not hide network traffic or promise deletion of operating-system logs.

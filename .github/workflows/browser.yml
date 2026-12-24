@@ -33,3 +33,9 @@ jobs:
         run: |
           ./target/release/ozma-browser --profile-js > target/profile.json
           python3 -B plan/verify.py target
+      - name: Verify pressure controls and protected pages
+        run: sh tests/wave2.sh
+      - name: Exercise admission library with the same release artifact
+        run: |
+          cargo fetch --locked --manifest-path admission/Cargo.toml
+          python3 -B admission/report.py target/release/ozma-browser

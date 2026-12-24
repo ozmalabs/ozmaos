@@ -2,15 +2,21 @@
 //! GTK thread. No web content receives a reference to shell state.
 #[path = "ffi.rs"]
 mod ffi;
+#[path = "residency.rs"]
+mod residency;
 #[path = "tabs.rs"]
 mod tabs;
 use crate::policy;
 use ffi::*;
+use residency::{Home, Pressure};
 use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, CString},
     ptr,
     rc::{Rc, Weak},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 use tabs::Tabs;
 
@@ -21,12 +27,24 @@ struct Browser {
     javascript: bool,
     home: CString,
     alive: Cell<bool>,
-    tabs: RefCell<Tabs<Rc<Ui>>>,
+    tabs: RefCell<Tabs<Rc<Slot>>>,
+    pressure: Option<RefCell<Pressure>>,
+}
+
+// The page and its header survive suspension. Dropping the entire inner
+// shell keeps old signal closures isolated from any replacement view.
+struct Slot {
+    browser: Weak<Browser>,
+    page: Obj,
+    label: Obj,
+    alive: Cell<bool>,
+    content: RefCell<Option<Rc<Ui>>>,
 }
 
 struct Ui {
     browser: Weak<Browser>,
     page: Obj,
+    root: Obj,
     label: Obj,
     view: Obj,
     back: Obj,
@@ -36,6 +54,7 @@ struct Ui {
     progress: Obj,
     status: Obj,
     alive: Cell<bool>,
+    home: Cell<Home>,
     loading_home: Cell<bool>,
     provisional: Cell<bool>,
     committed: RefCell<String>,
@@ -89,6 +108,21 @@ unsafe fn button(row: Obj, name: &CStr, label: &CStr, tip: &CStr) -> Obj {
 }
 
 impl Ui {
+    unsafe fn eligible(&self) -> bool {
+        self.alive.get()
+            && self.home.get() == Home::Ready
+            && !self.loading_home.get()
+            && !self.provisional.get()
+            && self.retry.borrow().is_none()
+            && self.committed.borrow().is_empty()
+            && text(gtk_entry_get_text(self.address)).is_empty()
+            && webkit_web_view_is_loading(self.view) == 0
+            && webkit_web_view_can_go_back(self.view) == 0
+            && webkit_web_view_can_go_forward(self.view) == 0
+            && text(webkit_web_view_get_uri(self.view)) == "about:blank"
+            && text(webkit_web_view_get_title(self.view)) == "Home"
+    }
+
     unsafe fn title(&self, active: bool) {
         let title: String = text(webkit_web_view_get_title(self.view))
             .chars()
@@ -165,6 +199,7 @@ impl Ui {
     }
 
     unsafe fn navigate(&self, uri: &str) {
+        self.home.set(Home::Protected);
         if !policy::allowed(uri) {
             self.message("Blocked address. Only HTTP and HTTPS are available.");
             return;
@@ -188,6 +223,11 @@ impl Ui {
     }
 
     unsafe fn show_home(&self) {
+        self.home.set(Home::Protected);
+        self.load_home();
+    }
+
+    unsafe fn load_home(&self) {
         webkit_web_view_stop_loading(self.view);
         self.loading_home.set(true);
         let Some(browser) = self.browser.upgrade() else {
@@ -199,6 +239,7 @@ impl Ui {
     }
 
     unsafe fn reload(&self) {
+        self.home.set(Home::Protected);
         let retry = self.retry.take();
         if let Some(uri) = retry {
             self.navigate(&uri);
@@ -211,6 +252,7 @@ impl Ui {
     }
 
     unsafe fn history(&self, back: bool) {
+        self.home.set(Home::Protected);
         gtk_widget_grab_focus(self.view);
         if back {
             webkit_web_view_go_back(self.view);
@@ -233,6 +275,7 @@ impl Ui {
                     self.restore_address();
                     gtk_widget_grab_focus(self.view);
                 } else if webkit_web_view_is_loading(self.view) != 0 {
+                    self.home.set(Home::Protected);
                     webkit_web_view_stop_loading(self.view);
                 } else {
                     return 0;
@@ -250,7 +293,11 @@ impl Ui {
                 let action = webkit_navigation_policy_decision_get_navigation_action(decision);
                 let request = webkit_navigation_action_get_request(action);
                 let uri = text(webkit_uri_request_get_uri(request));
-                policy::allowed(&uri) || (uri == "about:blank" && self.loading_home.replace(false))
+                let host = uri == "about:blank" && self.loading_home.replace(false);
+                if !host {
+                    self.home.set(Home::Protected);
+                }
+                policy::allowed(&uri) || host
             }
             2 => webkit_response_policy_decision_is_mime_type_supported(decision) != 0,
             _ => false, // new windows and unknown decisions
@@ -258,6 +305,7 @@ impl Ui {
         if permit {
             webkit_policy_decision_use(decision);
         } else {
+            self.home.set(Home::Protected);
             webkit_policy_decision_ignore(decision);
             self.message(match kind {
                 0 => "Blocked navigation. Only HTTP and HTTPS are available.",
@@ -269,18 +317,44 @@ impl Ui {
     }
 }
 
-unsafe fn connect(ui: &Rc<Ui>, close: Obj, home: Obj, go: Obj) {
-    on!(ui, close, "clicked", |s| -> () {
-        if let Some(browser) = s.browser.upgrade() {
-            browser.close(&s);
+unsafe fn connect(ui: &Rc<Ui>, home: Obj, go: Obj) {
+    if ui.home.get() == Home::Requested {
+        on!(ui, ui.address, "changed", |s| -> () {
+            if !text(gtk_entry_get_text(s.address)).is_empty() {
+                s.home.set(Home::Protected);
+            }
+        });
+        // Protect input before a link activation or drop can reach WebKit,
+        // even if its asynchronous policy decision has yet to arrive.
+        macro_rules! protect_input {
+            ($signal:literal) => {
+                on!(ui, ui.view, $signal, |s, _event: Obj| -> i32 {
+                    s.home.set(Home::Protected);
+                    0
+                })
+            };
         }
-    });
+        protect_input!("button-press-event");
+        protect_input!("key-press-event");
+        protect_input!("scroll-event");
+        protect_input!("touch-event");
+        on!(ui, ui.view, "drag-drop", |s,
+                                       _context: Obj,
+                                       _x: i32,
+                                       _y: i32,
+                                       _time: u32|
+         -> i32 {
+            s.home.set(Home::Protected);
+            0
+        });
+    }
     on!(ui, ui.address, "activate", |s| -> () { s.submit() });
     on!(ui, go, "clicked", |s| -> () { s.submit() });
     on!(ui, home, "clicked", |s| -> () { s.show_home() });
     on!(ui, ui.back, "clicked", |s| -> () { s.history(true) });
     on!(ui, ui.forward, "clicked", |s| -> () { s.history(false) });
     on!(ui, ui.reload, "clicked", |s| -> () {
+        s.home.set(Home::Protected);
         if webkit_web_view_is_loading(s.view) != 0 {
             webkit_web_view_stop_loading(s.view);
         } else {
@@ -306,6 +380,10 @@ unsafe fn connect(ui: &Rc<Ui>, close: Obj, home: Obj, go: Obj) {
         s.controls()
     });
     on!(ui, view, "notify::uri", |s, _spec: Obj| -> () {
+        if s.home.get() != Home::Protected && text(webkit_web_view_get_uri(s.view)) != "about:blank"
+        {
+            s.home.set(Home::Protected);
+        }
         // pushState, replaceState and fragment navigations can skip load-changed.
         if !s.provisional.get() && webkit_web_view_is_loading(s.view) == 0 {
             s.update_uri();
@@ -313,6 +391,7 @@ unsafe fn connect(ui: &Rc<Ui>, close: Obj, home: Obj, go: Obj) {
         s.controls();
     });
     on!(ui, view, "load-changed", |s, event: i32| -> () {
+        s.home.set(s.home.get().load(event));
         match event {
             0 => {
                 s.provisional.set(true);
@@ -334,6 +413,7 @@ unsafe fn connect(ui: &Rc<Ui>, close: Obj, home: Obj, go: Obj) {
                                   uri: Str,
                                   error: *const GError|
      -> i32 {
+        s.home.set(Home::Protected);
         let error = &*error;
         // Cancellation and policy interruptions also fire for ordinary navigation.
         if !(error.domain == webkit_network_error_quark() && error.code == 302
@@ -354,6 +434,7 @@ unsafe fn connect(ui: &Rc<Ui>, close: Obj, home: Obj, go: Obj) {
     on!(ui, view, "web-process-terminated", |s,
                                              _reason: i32|
      -> () {
+        s.home.set(Home::Protected);
         s.provisional.set(false);
         s.loading_home.set(false);
         s.message("Web process stopped. Reload to restart, or choose Home.");
@@ -389,11 +470,112 @@ unsafe fn connect(ui: &Rc<Ui>, close: Obj, home: Obj, go: Obj) {
      -> i32 { 1 });
 }
 
+impl Slot {
+    fn ui(&self) -> Option<Rc<Ui>> {
+        self.content.borrow().clone()
+    }
+
+    fn invalidate(&self) {
+        self.alive.set(false);
+        if let Some(ui) = self.ui() {
+            ui.alive.set(false);
+        }
+    }
+}
+
+struct Monitor {
+    browser: Rc<Browser>,
+    label: Obj,
+    native: bool,
+    displayed: Cell<Option<u64>>,
+    requests: mpsc::SyncSender<Instant>,
+    samples: mpsc::Receiver<(Instant, Option<u64>)>,
+}
+
+impl Monitor {
+    unsafe fn display(&self, sample: Option<u64>) {
+        // Match the reviewed formatter's domain and half-up display precision.
+        let tenths = sample
+            .filter(|&k| u32::try_from(k).is_ok())
+            .map(|k| (k * 10 + 512) / 1024);
+        if self.displayed.replace(tenths) == tenths {
+            return;
+        }
+        let value = tenths
+            .and(sample)
+            .and_then(|k| crate::memory_format::format_pss(k, self.native).ok())
+            .and_then(|s| CString::new(s).ok())
+            .unwrap_or_default();
+        gtk_label_set_text(self.label, value.as_ptr());
+    }
+
+    unsafe extern "C" fn tick(data: Obj) -> i32 {
+        let m = &*data.cast::<Monitor>();
+        let browser = &m.browser;
+        if !browser.alive.get() {
+            return 1;
+        }
+        let now = Instant::now();
+        // Never queue a second scan behind a slow or stalled one. Missed
+        // ticks clear the display and cannot authorize a suspension.
+        let result = m.samples.try_recv().ok();
+        if result.is_some() {
+            let _ = m.requests.try_send(now);
+        }
+        let sample = result
+            .filter(|(start, _)| now.duration_since(*start) <= Duration::from_secs(1))
+            .and_then(|(_, kib)| kib);
+        m.display(sample);
+        if let Some(p) = &browser.pressure {
+            let relieve = p.borrow_mut().sample(sample, now);
+            if relieve && browser.alive.get() {
+                browser.suspend_one(p);
+            }
+        }
+        1
+    }
+}
+
+unsafe fn monitor(browser: &Rc<Browser>, label: Obj, native: bool) {
+    let (requests, work) = mpsc::sync_channel(1);
+    let (results, samples) = mpsc::sync_channel(1);
+    let worker = thread::Builder::new()
+        .name("ozma-pss".into())
+        .spawn(move || {
+            while let Ok(start) = work.recv() {
+                let kib = crate::memory::tree_pss_kib();
+                if results.try_send((start, kib)).is_err() {
+                    break;
+                }
+            }
+        });
+    let _ = requests.try_send(Instant::now());
+    let state = Monitor {
+        browser: browser.clone(),
+        label,
+        native,
+        displayed: Cell::new(None),
+        requests,
+        samples,
+    };
+    // The source runs only on this thread. Remove it before dropping its
+    // borrowed state; closing the request channel wakes the idle worker.
+    let source = g_timeout_add(500, Monitor::tick, ptr::from_ref(&state).cast_mut().cast());
+    gtk_main();
+    g_source_remove(source);
+    drop(state);
+    if let Ok(handle) = worker {
+        let _ = handle.join();
+    }
+}
+
 /// Called once from main. GTK owns the widget tree until window destruction.
 pub fn run(
     initial: Option<String>,
     home_html: impl FnOnce() -> Result<String, String>,
     javascript: bool,
+    budget_mib: Option<u32>,
+    native_format: bool,
 ) -> Result<(), String> {
     unsafe {
         if gtk_init_check(ptr::null_mut(), ptr::null_mut()) == 0 {
@@ -425,8 +607,19 @@ pub fn run(
         gtk_container_add(window, book);
         let new = named(gtk_button_new_with_label(c"+".as_ptr()), c"ozma-new-tab");
         gtk_widget_set_tooltip_text(new, c"New tab (Ctrl+T)".as_ptr());
-        gtk_notebook_set_action_widget(book, new, 1); // GTK_PACK_END
-        gtk_widget_show(new); // notebook action widgets are internal children
+        let mut pss = ptr::null_mut();
+        let action = if budget_mib.is_some() {
+            let row = gtk_box_new(0, 6);
+            pss = named(gtk_label_new(ptr::null()), c"ozma-pss");
+            gtk_widget_set_tooltip_text(pss, c"Browser process tree PSS".as_ptr());
+            gtk_box_pack_start(row, pss, 0, 1, 0);
+            gtk_box_pack_start(row, new, 0, 1, 0);
+            row
+        } else {
+            new
+        };
+        gtk_notebook_set_action_widget(book, action, 1); // GTK_PACK_END
+        gtk_widget_show_all(action); // notebook action widgets are internal children
         let browser = Rc::new(Browser {
             window,
             book,
@@ -435,22 +628,61 @@ pub fn run(
             home: markup,
             alive: Cell::new(true),
             tabs: RefCell::default(),
+            pressure: budget_mib.map(|mib| RefCell::new(Pressure::new(mib))),
         });
         browser.connect(new);
         gtk_widget_show_all(window);
         browser.open(initial);
-        gtk_main();
+        if let Some(pressure) = &browser.pressure {
+            monitor(&browser, pss, native_format);
+            let p = pressure.borrow();
+            eprintln!(
+                "OZMA_RESIDENCY suspended={} restored={} missing={} pressure={}",
+                p.suspended, p.restored, p.missing, p.pressure
+            );
+        } else {
+            gtk_main();
+        }
         g_object_unref(context);
     }
     Ok(())
 }
 
 impl Browser {
+    unsafe fn suspend_one(&self, pressure: &RefCell<Pressure>) {
+        let index = gtk_notebook_get_current_page(self.book);
+        if index < 0 {
+            return;
+        }
+        let current = gtk_notebook_get_nth_page(self.book, index);
+        if self.find(current).is_none() {
+            return;
+        }
+        let slots = self.tabs.borrow().live().to_vec();
+        for slot in slots {
+            if slot.page == current {
+                continue;
+            }
+            let Some(ui) = slot.ui() else {
+                continue;
+            };
+            if ui.eligible() && self.current_page() == current {
+                // The empty GtkBox remains a selectable notebook child. Old
+                // callbacks must be inert before synchronous destroy signals.
+                ui.alive.set(false);
+                slot.content.take();
+                pressure.borrow_mut().suspend(Instant::now());
+                gtk_widget_destroy(ui.root);
+                break;
+            }
+        }
+    }
+
     unsafe fn current_page(&self) -> Obj {
         gtk_notebook_get_nth_page(self.book, gtk_notebook_get_current_page(self.book))
     }
 
-    fn find(&self, page: Obj) -> Option<Rc<Ui>> {
+    fn find(&self, page: Obj) -> Option<Rc<Slot>> {
         self.tabs
             .borrow()
             .live()
@@ -462,7 +694,7 @@ impl Browser {
     unsafe fn connect(self: &Rc<Self>, new: Obj) {
         on!(Browser; self, self.window, "destroy", |s| -> () {
             s.alive.set(false);
-            for tab in s.tabs.take().live() { tab.alive.set(false); }
+            for tab in s.tabs.take().live() { tab.invalidate(); }
             gtk_main_quit();
         });
         on!(Browser; self, self.window, "key-press-event", |s, event: Obj| -> i32 {
@@ -470,12 +702,19 @@ impl Browser {
         });
         on!(Browser; self, new, "clicked", |s| -> () { s.open(None) });
         on!(Browser; self, self.book, "switch-page", |s, page: Obj, _index: u32| -> () {
-            if let Some(tab) = s.find(page) { tab.title(true); }
+            if let Some(tab) = s.find(page) {
+                if let Some(ui) = tab.ui() {
+                    ui.title(true);
+                } else if let Some(p) = &s.pressure {
+                    s.populate(&tab, true);
+                    p.borrow_mut().restored += 1;
+                }
+            }
         });
         on!(Browser; self, self.context, "download-started", |s, download: Obj| -> () {
             let view = webkit_download_get_web_view(download);
             webkit_download_cancel(download);
-            let tab = s.tabs.borrow().live().iter().find(|tab| tab.view == view).cloned();
+            let tab = s.tabs.borrow().live().iter().filter_map(|tab| tab.ui()).find(|tab| tab.view == view);
             if let Some(tab) = tab { tab.message("Downloads are disabled."); }
         });
     }
@@ -508,12 +747,12 @@ impl Browser {
                     gtk_notebook_set_current_page(self.book, index);
                 }
             }
-            _ => return tab.key(state, key),
+            _ => return tab.ui().map_or(0, |ui| ui.key(state, key)),
         }
         1
     }
 
-    unsafe fn close(&self, tab: &Rc<Ui>) {
+    unsafe fn close(&self, tab: &Rc<Slot>) {
         let mut tabs = self.tabs.borrow_mut();
         let Some(index) = tabs.live().iter().position(|item| Rc::ptr_eq(item, tab)) else {
             return;
@@ -524,19 +763,54 @@ impl Browser {
             return;
         }
         // GTK can emit signals synchronously while removing the selected page.
-        tab.alive.set(false);
-        tabs.close(index, &tab.committed.borrow());
+        tab.invalidate();
+        let committed = tab
+            .ui()
+            .map(|ui| ui.committed.borrow().clone())
+            .unwrap_or_default();
+        tabs.close(index, &committed);
         drop(tabs);
         gtk_widget_destroy(tab.page);
     }
 
     unsafe fn open(self: &Rc<Self>, initial: Option<String>) {
         if self.tabs.borrow().full() {
-            if let Some(tab) = self.find(self.current_page()) {
+            if let Some(tab) = self.find(self.current_page()).and_then(|tab| tab.ui()) {
                 tab.message("Tab limit reached. Close a tab first.");
             }
             return;
         }
+        let header = gtk_box_new(0, 4);
+        let label = named(gtk_label_new(c"New tab".as_ptr()), c"ozma-tab-title");
+        gtk_label_set_ellipsize(label, 3);
+        gtk_label_set_width_chars(label, 18);
+        gtk_box_pack_start(header, label, 1, 1, 0);
+        let close = button(header, c"ozma-close-tab", c"×", c"Close tab (Ctrl+W)");
+        let page = gtk_box_new(1, 0);
+        let slot = Rc::new(Slot {
+            browser: Rc::downgrade(self),
+            page,
+            label,
+            alive: Cell::new(true),
+            content: RefCell::default(),
+        });
+        on!(Slot; &slot, close, "clicked", |s| -> () {
+            if let Some(browser) = s.browser.upgrade() { browser.close(&s); }
+        });
+        let ui = self.populate(&slot, false);
+        gtk_widget_show_all(header);
+        gtk_widget_show(page);
+        self.tabs.borrow_mut().push(slot);
+        let index = gtk_notebook_append_page(self.book, page, header);
+        gtk_notebook_set_current_page(self.book, index);
+        if let Some(uri) = initial {
+            ui.navigate(&uri);
+        } else {
+            ui.load_home();
+        }
+    }
+
+    unsafe fn populate(self: &Rc<Self>, slot: &Slot, restoring: bool) -> Rc<Ui> {
         let view = named(
             webkit_web_view_new_with_context(self.context),
             c"ozma-web-view",
@@ -549,13 +823,8 @@ impl Browser {
         webkit_settings_set_javascript_can_open_windows_automatically(settings, 0);
         webkit_settings_set_javascript_can_access_clipboard(settings, 0);
 
-        let header = gtk_box_new(0, 4);
-        let label = named(gtk_label_new(c"New tab".as_ptr()), c"ozma-tab-title");
-        gtk_label_set_ellipsize(label, 3);
-        gtk_label_set_width_chars(label, 18);
-        gtk_box_pack_start(header, label, 1, 1, 0);
-        let close = button(header, c"ozma-close-tab", c"×", c"Close tab (Ctrl+W)");
         let root = named(gtk_box_new(1, 0), c"ozma-shell");
+        gtk_box_pack_start(slot.page, root, 1, 1, 0);
         let row = named(gtk_box_new(0, 6), c"ozma-navigation");
         gtk_container_set_border_width(row, 8);
         gtk_box_pack_start(root, row, 0, 1, 0);
@@ -582,8 +851,9 @@ impl Browser {
         gtk_box_pack_start(root, view, 1, 1, 0);
         let ui = Rc::new(Ui {
             browser: Rc::downgrade(self),
-            page: root,
-            label,
+            page: slot.page,
+            root,
+            label: slot.label,
             view,
             back,
             forward,
@@ -593,22 +863,24 @@ impl Browser {
             status,
             alive: Cell::new(true),
             loading_home: Cell::new(false),
+            home: Cell::new(if self.pressure.is_some() {
+                Home::Requested
+            } else {
+                Home::Protected
+            }),
             provisional: Cell::new(false),
             committed: RefCell::default(),
             retry: RefCell::default(),
         });
-        connect(&ui, close, home, go);
+        slot.content.replace(Some(ui.clone()));
+        connect(&ui, home, go);
         ui.controls();
-        gtk_widget_show_all(header);
         gtk_widget_show_all(root);
         gtk_widget_hide(status);
-        self.tabs.borrow_mut().push(ui.clone());
-        let index = gtk_notebook_append_page(self.book, root, header);
-        gtk_notebook_set_current_page(self.book, index);
-        if let Some(uri) = initial {
-            ui.navigate(&uri);
-        } else {
-            ui.show_home();
+        if restoring {
+            ui.title(true);
+            ui.load_home();
         }
+        ui
     }
 }

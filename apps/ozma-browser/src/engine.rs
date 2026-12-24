@@ -144,9 +144,13 @@ impl Script {
     }
 
     // Observe successful transfer-full JSCValue acquisitions, not allocations.
-    fn call_observed(&self, minute: &Minute, mut acquired: impl FnMut()) -> Result<String, String> {
+    fn call_observed(&self, minute: &Minute, acquired: impl FnMut()) -> Result<String, String> {
+        self.call_number(minute.0.into(), acquired)
+    }
+
+    fn call_number(&self, number: u32, mut acquired: impl FnMut()) -> Result<String, String> {
         unsafe {
-            let arg = Object(jsc_value_new_number(self.context.0, f64::from(minute.0)));
+            let arg = Object(jsc_value_new_number(self.context.0, f64::from(number)));
             if arg.0.is_null() {
                 return Err("could not create JSC number".into());
             }
@@ -178,6 +182,23 @@ impl Script {
             g_bytes_unref(bytes);
             text
         }
+    }
+}
+
+// Keep the general evaluator private. Both operations fit the 14-byte cap.
+pub(crate) struct MemoryScript(Script);
+
+impl MemoryScript {
+    pub(crate) fn compile() -> Result<Self, String> {
+        Script::compile(crate::memory_format::verified_source()?)
+            .map(Self)
+            .map_err(|_| "could not compile memory.js".into())
+    }
+
+    pub(crate) fn call(&self, kib: u32) -> Result<String, String> {
+        self.0
+            .call_number(kib, || {})
+            .map_err(|_| "memory.js call failed".into())
     }
 }
 

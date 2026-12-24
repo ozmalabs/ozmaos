@@ -6,6 +6,16 @@ pub type Obj = *mut c_void;
 pub type Str = *const c_char;
 pub type Callback = unsafe extern "C" fn();
 
+#[link(name = "libglib-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
+unsafe extern "C" {
+    pub fn g_timeout_add(
+        interval: u32,
+        callback: unsafe extern "C" fn(Obj) -> i32,
+        data: Obj,
+    ) -> u32;
+    pub fn g_source_remove(id: u32) -> i32;
+}
+
 #[repr(C)]
 pub struct GError {
     pub domain: u32,

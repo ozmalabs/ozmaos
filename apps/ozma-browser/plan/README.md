@@ -57,3 +57,25 @@ four static candidates. No third-party page code was profiled or replaced.
 Run `python3 -B plan/verify.py` from the app directory to check the archived
 profile and memory evidence. See the [host commands](../README.md#host-evidence)
 for fresh measurements. B4–B8 remain unqualified.
+
+## Wave 2 scope and reproduction
+
+Run `sh check.sh` and then `sh tests/wave2.sh` from the browser directory.
+The second command uses an isolated desktop for each arm, writes into a
+fresh temporary evidence directory and prints its location. The 1 MiB
+threshold deliberately forces pressure. It is not a proposed browser limit.
+The default/budget and budget/default pairs each hold five inactive Home
+tabs alongside three live sites. After activation, the test navigates those
+Home tabs to five new sites. The final sample therefore measures eight live
+pages. The test also revisits edited forms and checks exactly one POST per
+arm. The negative control first checks host history behavior and then verifies
+that a tab which visited a site before returning Home stays protected.
+
+The [B4 operation](../graph/memory/README.md) is limited to browser-owned
+memory values. The [B6 admission report](../admission/report.json) binds the
+tested executable digest to the synthetic manifest test. Four library tests
+exercised signature and replay validation, local policy, capability denial
+and session revocation. A fifth tested owner-specific shutdown with a simulated
+backend. Only Health was authorized. **B6 graphical admission remains blocked**
+because the host lacks supported display/session grants and verified isolated
+launch and teardown. No boot, hardware or image qualification follows.
