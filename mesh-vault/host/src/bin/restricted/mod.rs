@@ -1,5 +1,6 @@
 //! Connection-local synthetic approval. This handler has no vault or channel.
 use super::admission::{AI, WORKLOAD};
+use super::journal::{Event, Journal};
 use ozma_vault_host_trial::{recv, send, AI_CHECK, STATUS, WORKLOAD_CHECK};
 use std::{io, os::unix::net::UnixStream, time::Instant};
 
@@ -25,6 +26,7 @@ pub(super) fn run(
     stream: &mut UnixStream,
     app_id: &str,
     deadline: Instant,
+    journal: &mut Journal,
     mut live: impl FnMut(&UnixStream) -> io::Result<bool>,
 ) -> io::Result<()> {
     let request = match app_id {
@@ -34,16 +36,22 @@ pub(super) fn run(
     };
     let approve = || Some(Approval { request, deadline });
     let mut approval = approve();
-    // Unrestricted read, other scope, approved operation, replay.
-    for _ in 0..4 {
+    // Unrestricted read, other scope, approved operation, replay, revoked.
+    for i in 0..5 {
+        if i == 4 {
+            approval = approve();
+        }
         let frame = recv(stream)?;
+        if i == 4 {
+            assert!(approval.take().is_some());
+        }
         let receipt = check(&mut approval, &frame, live(stream)?);
+        journal.record(if receipt == STATUS {
+            Event::StatusOk
+        } else {
+            Event::StatusDenied
+        })?;
         send(stream, receipt)?;
     }
-    // Revoke a fresh, still-unused approval while the request is pending.
-    approval = approve();
-    let frame = recv(stream)?;
-    assert!(approval.take().is_some());
-    let receipt = check(&mut approval, &frame, live(stream)?);
-    send(stream, receipt)
+    Ok(())
 }

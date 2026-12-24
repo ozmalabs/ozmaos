@@ -30,6 +30,10 @@ jobs:
         run: bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc /usr/bin/true
       - name: Build, verify JS equivalence and stage a private desktop tree
         run: sh check.sh
+      - name: Check opt-in synthetic vault profile
+        run: |
+          cargo clippy --locked --all-targets --features vault-trial -- -D warnings
+          cargo test --locked --features vault-trial
       - name: Exercise web content and native controls
         run: |
           python3 -B tests/smoke.py "$PWD/target/release/ozma-browser"

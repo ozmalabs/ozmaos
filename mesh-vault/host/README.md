@@ -40,3 +40,38 @@ and an open descriptor does not prevent in-place writes before exec.
 No production signer or live Supervisor issues
 these grants. Descriptor forwarding, protected delivery and trusted approval
 are outside this test. No general-purpose service is installed.
+
+## Audit and restart behavior
+
+By default `trial.audit` lives beside the disposable fixture and is removed
+with it. For restart protection, set `OZMA_TRIAL_JOURNAL_DIR` to the same
+existing, trusted, private directory on each invocation. For example, after
+`cargo build --locked`, with Cargo's default target directory:
+
+```sh
+export OZMA_TRIAL_JOURNAL_DIR="$(mktemp -d)"
+./target/debug/broker
+./target/debug/broker  # expected failure: create already reserved
+```
+
+The broker creates a mode-0600 file, holds an exclusive advisory lock,
+syncs the directory and syncs each appended record before proceeding.
+After a version header, only fixed action/result pairs are written. `read`
+and `create` refer to the host's scripted operation; `status` covers all
+decisions in the restricted handler, including rejected frames from either
+role. No request data, identifiers, handles, values or error text are stored.
+This records demo decisions, not every transport, startup or admission error.
+
+There is exactly one logical create per journal. The broker syncs its
+reservation before dispatch and records success or an unknown result before
+replying. A pending reservation (including a crash before dispatch), unknown
+result or success blocks another create. The script stops on refusal. An
+invalid header, malformed record, conflicting transition, busy lock or I/O
+failure also stops the run. The synthetic vault itself remains disposable.
+
+This assumes a trusted local filesystem and cooperating writers. There is no
+tamper or rollback protection, recovery of missing files, rotation, automatic
+reconciliation, or atomic transaction with the provider. Deleting or replacing
+the journal or changing directories can lose retry protection. Use a fresh
+directory only for an independent fixture. Tests cover process restarts and
+simulated interrupted writes; they do not simulate hardware power loss.

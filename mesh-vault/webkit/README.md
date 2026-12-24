@@ -1,9 +1,30 @@
 # WebKitGTK 4.1 navigation trial
 
+## Native browser trial
+
+`sh browser.sh` builds Ozma Browser with the optional `vault-trial` feature.
+It uses the HTTPS harness below, XTest (`libXtst.so.6`) and the browser's
+existing X11 driver. With JavaScript off, the driver invokes the **Vault test**
+toolbar handler through F8 for each operation. Only the exact verified fixture
+URL `https://127.0.0.1:8443/a` is eligible. Save, update, internal verification,
+delete and a new save use fixed markers. Moving to `/b` invalidates the trial
+and a new operation is refused. Normal builds omit this control.
+
+This disposable experiment performs key derivation synchronously on the GTK
+thread. Never deploy it as an interactive password manager. Identity and grants
+are synthetic, the page has no form, and there is no trusted display path.
+Session data is discarded on navigation. A browser crash can leave temporary
+files outside the isolated launcher. The launcher uses a private tmpfs.
+
+## Standalone observation trial
+
 Run from this separate Rust workspace with the parent `mesh-vault` crate in place:
 
 ```sh
 cargo test --locked --offline
+cargo fmt --check
+cargo clippy --locked --offline --all-targets -- -D warnings
+cargo doc --locked --offline --no-deps
 sh run.sh
 ```
 
@@ -13,10 +34,19 @@ Use this launcher for network isolation. It starts a private D-Bus session and
 Xvfb inside a Bubblewrap network namespace, clears inherited environment
 variables and uses temporary `/home`, `/run` and `/tmp` mounts. The host root
 is otherwise mounted read-only; this is a harness for trusted fixed fixtures.
+Run `fixture.py` only through the launcher. Inside that namespace it creates a
+fresh one-day CA and a server certificate with IP SAN `127.0.0.1` on tmpfs.
+Both key files are removed before WebKit starts. Python serves two fixed pages
+on loopback port 8443 and checks the ordered GETs. A nested Bubblewrap mount
+exposes the public CA as `/etc/ssl/certs/ca-certificates.crt` only to the trial
+and its children. No host trust files change. The trial checks WebKit's
+fail-on-TLS-errors policy and installs no certificate exceptions.
 
 ## Requirements
 
-Linux with nested user/network namespaces permitted, Bubblewrap, xdg-dbus-proxy,
+Linux with nested user/network namespaces permitted, Bubblewrap, Python 3 with
+SSL, OpenSSL 3, a GIO TLS backend using the Debian-style CA bundle path above,
+xdg-dbus-proxy,
 dbus-run-session, Xvfb including xvfb-run, xauth, timeout, Mesa software rendering,
 GTK 3, GObject and WebKitGTK 4.1 with its helper processes. The small Rust FFI
 links directly to the Linux runtime sonames (`libwebkit2gtk-4.1.so.0`,
@@ -34,17 +64,21 @@ namespaces or sandbox startup fail, the trial fails; there is no fallback.
   fixed paragraphs. Their HTTPS `.invalid` base URIs are labels supplied by
   the harness. Neither load makes a TLS connection. Both reported
   `tls_info=false` in the live test and both current-generation checks denied.
+* **Observed HTTPS:** `load_uri` navigates to `https://127.0.0.1:8443/a` and
+  then `/b`. At both commits WebKit returned the exact expected URI, TLS info,
+  a non-null certificate and zero certificate errors. With this evidence the
+  parent policy accepted the current generation at each commit. The mock
+  approval staged at generation 3 was denied at generation 4.
 * **Host derived:** each `STARTED` advances a local generation and clears the
   committed state. The pending mock approval becomes invalid immediately,
-  before the second commit. Its old generation is retained to test rejection.
+  before the next commit in each pair. Its old generation is retained to test rejection.
 * **Synthetic:** expected origin, action, main-frame flag, mixed-content and
-  opacity flags. A separate positive control sets verified TLS to true and
+  opacity flags. For the in-memory pair only, a positive control sets verified TLS to true and
   stages a mock approval at generation 1. On the second same-origin commit
   the parent policy accepts generation 2 and denies generation 1 with every
   other input identical. No live authorization is issued.
 
-This covers missing TLS evidence, not certificate validation against a server.
-It does not establish coverage for redirects, failed loads, subframes,
+This does not establish coverage for untrusted certificates, redirects, failed loads, subframes,
 same-document changes, process replacement or concurrent approvals. Unexpected
 event sequences may abort the test. JavaScript is disabled. There is no DOM
 inspection, form handling, vault access, secret delivery or broker integration.

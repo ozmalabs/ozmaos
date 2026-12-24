@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn approved_replica_requires_independent_restore_evidence() {
-    use mesh_vault_transport_trial::{snapshot_trial, Case};
+    use mesh_vault_transport_trial::{process_snapshot_trial, Case};
+    let helper = std::env::var_os("SNAPSHOT_PEER").unwrap();
+    let helper = std::path::Path::new(&helper);
     use ozma_mesh_vault::{
         backup::{restore, snapshot},
         contract::Provider,
@@ -42,10 +44,11 @@ fn approved_replica_requires_independent_restore_evidence() {
     let expected = [(item.clone(), 1)];
     let digest = snapshot(&source, &image, NS, factor(), &expected).unwrap();
     let transfer = |case, path: &std::path::Path| {
-        snapshot_trial(
+        process_snapshot_trial(
             case,
             File::open(&image).unwrap(),
             File::create_new(path).unwrap(),
+            helper,
         )
     };
     for case in [
@@ -69,7 +72,8 @@ fn approved_replica_requires_independent_restore_evidence() {
         .unwrap();
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
         .unwrap();
-    let count = snapshot_trial(Case::Allowed, File::open(&image).unwrap(), file).unwrap();
+    let count =
+        process_snapshot_trial(Case::Allowed, File::open(&image).unwrap(), file, helper).unwrap();
     assert_eq!(count, image.metadata().unwrap().len());
     assert!(!std::fs::read(&received)
         .unwrap()

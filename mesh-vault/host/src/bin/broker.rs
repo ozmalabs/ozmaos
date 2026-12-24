@@ -1,6 +1,8 @@
 //! One disposable broker with seven children. Fixed synthetic data only.
 mod admission;
+mod journal;
 mod restricted;
+use journal::{Event, Journal};
 use ozma_mesh_vault::{
     broker::*,
     channel::Channel,
@@ -89,6 +91,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
+    let audit_dir = std::env::var_os("OZMA_TRIAL_JOURNAL_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dir.path().to_owned());
+    let mut journal = Journal::open(&audit_dir)?;
     let listener = UnixListener::bind(dir.path().join("broker.sock"))?;
     listener.set_nonblocking(true)?;
     let client = std::env::current_exe()?.with_file_name("client");
@@ -153,13 +159,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         broker.revoke_all();
         if launch.app_id != admission::APP {
-            restricted::run(&mut stream, &launch.app_id, deadline, |stream| {
-                Ok(current(
-                    &mut authority,
-                    peer(stream, &child.0, app_digest)?,
-                    &context,
-                ))
-            })?;
+            restricted::run(
+                &mut stream,
+                &launch.app_id,
+                deadline,
+                &mut journal,
+                |stream| {
+                    Ok(current(
+                        &mut authority,
+                        peer(stream, &child.0, app_digest)?,
+                        &context,
+                    ))
+                },
+            )?;
         } else {
             let binding = Binding {
                 mesh: "mesh".into(),
@@ -190,6 +202,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut channel = Channel::default();
             if !current(&mut authority, credentials, &context) {
                 assert_eq!(mode, "unbound");
+                journal.record(Event::ReadDenied)?;
                 send(&mut stream, b"denied")?;
                 // Drain the bounded synthetic client request before close.
                 recv(&mut stream)?;
@@ -198,6 +211,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let decision = channel.begin(&mut broker, &binding, true, &frame);
                 if mode == "ungranted" {
                     assert!(decision.is_err());
+                    journal.record(Event::ReadDenied)?;
                     send(&mut stream, b"denied")?;
                 } else {
                     send(&mut stream, decision?.as_bytes())?;
@@ -216,24 +230,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !live {
                         assert_eq!(mode, "logout");
                         channel.close(&mut broker);
+                        journal.record(Event::ReadDenied)?;
                         send(&mut stream, b"denied")?;
                     } else {
-                        let input = if mode == "create" {
-                            Some(Secret::new(b"fixture-only".to_vec())?)
+                        if mode == "create" {
+                            let input = Secret::new(b"fixture-only".to_vec())?;
+                            journal.create(|| {
+                                match channel.finish(
+                                    &mut broker,
+                                    &binding,
+                                    true,
+                                    &consume,
+                                    Some(input),
+                                ) {
+                                    Ok(Outcome::Written(1)) => Ok(()),
+                                    _ => Err(io::Error::other("create result unknown")),
+                                }
+                            })?;
                         } else {
-                            None
-                        };
-                        match channel.finish(&mut broker, &binding, true, &consume, input)? {
-                            Outcome::Written(1) if mode == "create" => {}
-                            Outcome::Delivered(value)
-                                if mode == "read" && value.expose() == b"fixture-only" => {}
-                            _ => return Err("unexpected outcome".into()),
+                            match channel.finish(&mut broker, &binding, true, &consume, None) {
+                                Ok(Outcome::Delivered(value))
+                                    if mode == "read" && value.expose() == b"fixture-only" =>
+                                {
+                                    journal.record(Event::ReadOk)?
+                                }
+                                _ => {
+                                    journal.record(Event::ReadUnknown)?;
+                                    return Err("unexpected outcome".into());
+                                }
+                            }
                         }
                         send(&mut stream, b"verified")?;
                         let replay = recv(&mut stream)?;
                         assert!(channel
                             .finish(&mut broker, &binding, true, &replay, None)
                             .is_err());
+                        journal.record(if mode == "create" {
+                            Event::CreateDenied
+                        } else {
+                            Event::ReadDenied
+                        })?;
                         send(&mut stream, b"denied")?;
                     }
                 }
@@ -260,6 +296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     broker.lock();
     drop(broker);
     drop(listener);
+    drop(journal);
     dir.close()?;
     println!("PASS cleanup; 7 processes, 2 dispatches");
     Ok(())

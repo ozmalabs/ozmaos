@@ -1,7 +1,7 @@
 # Ozma Mesh Vault · execution record
 
-Standalone research workspace. **Synthetic data only.** The browser, controller
-and installed OzmaOS broker do not depend on it. No daemon is installed and
+Standalone research workspace. **Synthetic data only.** The browser has an
+opt-in `vault-trial` feature, disabled by default. No daemon is installed and
 no user credentials are requested. [Design and editable DAG](../docs/mesh-vault/README.md).
 
 ## Reproduce
@@ -11,7 +11,7 @@ OzmaOS and Ozma at `research/ozma-mesh-vault-v1` and ozma-sdk at
 `a397fc56b2155cba12318827a370391642e1b87d`. From this directory:
 
 ```sh
-for manifest in Cargo.toml host/Cargo.toml consent/Cargo.toml /path/to/ozma/mesh-vault-{policy,transport}/Cargo.toml; do
+for manifest in Cargo.toml host/Cargo.toml consent/Cargo.toml webkit/Cargo.toml ../apps/ozma-browser/Cargo.toml /path/to/ozma/mesh-vault-{policy,transport}/Cargo.toml; do
     cargo fetch --locked --manifest-path "$manifest"
 done
 python3 -B ../docs/mesh-vault/test_plan.py
@@ -33,17 +33,21 @@ is a standalone, disposable integration example with no arguments.
 * [Offline key rotation](NATIVE.md) replaces the vault key and all historical
   data keys in one transaction. This is independent of account password rotation.
 * The [joined snapshot trial](join/trial.rs) transports a disposable encrypted
-  SQLite image over mutually authenticated loopback TLS. Six rejected transfers
+  SQLite image over mutually authenticated loopback TLS to a separate helper
+  process. The runner builds the helper from the controller checkout. Six rejected transfers
   leave empty destinations. The approved transfer requires a separately held
   digest and authorized revision for restore. A retired item remains retired.
   The controller also records durable deletion acknowledgements for verified
   replica metadata. These checks do not establish remote erasure or failover.
 * The [seven-client host trial](host/README.md) includes signed workload and AI
   profiles with one fixed status operation. Neither profile reads a vault item.
-* The [live WebKit trial](webkit/README.md) observes two real navigation
-  sequences and refuses documents without TLS evidence. Positive TLS flags
-  are synthetic controls. Only the local runner launches the sandboxed view;
-  CI runs the state tests. No browser password collection or fill is enabled.
+  A synced allowlisted audit records decisions and a single create reservation
+  prevents retries across restarts when using the same trusted journal.
+* The [live WebKit trial](webkit/README.md) refuses two in-memory pages with
+  missing TLS evidence, then checks two verified HTTPS navigations. A separate
+  [native browser trial](../apps/ozma-browser/src/vault_trial.rs) exercises a
+  disposable marker through the toolbar handler. Only the local runner launches
+  the isolated HTTPS fixture. No page credential collection or fill is enabled.
 
 * [Signed host trial](host/README.md): the broker signs the local build with
   a disposable key, checks the signed manifest and launches each child through

@@ -1,4 +1,4 @@
-//! Fixed in-memory pages only. No renderer bridge or vault operations.
+//! Fixed in-memory and loopback pages. No renderer bridge or vault operations.
 use ozma_mesh_vault::destination::{check, Document};
 use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
@@ -7,16 +7,22 @@ use std::ptr::null_mut;
 const ORIGIN: &str = "https://trial.invalid";
 const ACTION: &str = "https://trial.invalid/submit";
 const PAGES: [&CStr; 2] = [c"https://trial.invalid/a", c"https://trial.invalid/b"];
+const LIVE: [&CStr; 2] = [c"https://127.0.0.1:8443/a", c"https://127.0.0.1:8443/b"];
 
 // URI and generation derive from live events. The caller labels the TLS
 // source; action, frame, mixed content and opacity are always fixtures.
-fn accepted(pending: u64, current: u64, uri: &str, tls_verified: bool) -> bool {
+fn accepted(live: bool, pending: u64, current: u64, uri: &str, tls_verified: bool) -> bool {
+    let (origin, action) = if live {
+        ("https://127.0.0.1:8443", "https://127.0.0.1:8443/submit")
+    } else {
+        (ORIGIN, ACTION)
+    };
     check(
-        ORIGIN,
+        origin,
         pending,
         Document {
             committed: uri,
-            action: ACTION,
+            action,
             generation: current,
             main_frame: true,
             tls_verified,
@@ -64,6 +70,8 @@ extern "C" {
     fn webkit_web_view_get_settings(view: Ptr) -> Ptr;
     fn webkit_settings_set_enable_javascript(settings: Ptr, enabled: c_int);
     fn webkit_web_view_load_html(view: Ptr, html: *const c_char, base: *const c_char);
+    fn webkit_web_view_load_uri(view: Ptr, uri: *const c_char);
+    fn webkit_web_context_get_tls_errors_policy(context: Ptr) -> c_int;
     fn webkit_web_view_get_uri(view: Ptr) -> *const c_char;
     fn webkit_web_view_get_tls_info(view: Ptr, certificate: *mut Ptr, errors: *mut c_uint)
         -> c_int;
@@ -109,32 +117,46 @@ unsafe extern "C" fn load_changed(view: Ptr, event: c_int, _: Ptr) {
             let uri = webkit_web_view_get_uri(view);
             assert!(!uri.is_null());
             let uri = CStr::from_ptr(uri);
-            assert_eq!(uri, PAGES[state.generation as usize - 1]);
+            let live = state.generation > 2;
+            assert_eq!(
+                Some(uri),
+                PAGES
+                    .into_iter()
+                    .chain(LIVE)
+                    .nth(state.generation as usize - 1)
+            );
             let uri = uri.to_str().unwrap();
             let mut cert = null_mut();
-            let mut errors = 0;
+            let mut errors = c_uint::MAX;
             let info = webkit_web_view_get_tls_info(view, &mut cert, &mut errors) != 0;
             let verified = info && !cert.is_null() && errors == 0;
-            assert!(
-                !verified,
-                "in-memory document unexpectedly has TLS evidence"
+            println!(
+                "observed: committed {uri} tls_info={info} certificate={} errors={:?}",
+                !cert.is_null(),
+                info.then_some(errors)
             );
+            assert_eq!(verified, live);
             let current = state.generation;
-            assert!(!accepted(current, current, uri, verified));
-            println!("observed: committed {uri} tls_info={info}; policy: denied");
+            let allowed = accepted(live, current, current, uri, verified);
+            assert_eq!(allowed, live);
+            println!("policy: current accepted={allowed}");
             state.committed = true;
-            // Flip only TLS for the positive control, then vary only generation.
-            assert!(accepted(current, current, uri, true));
+            let (source, control_tls) = if live {
+                ("observed", verified)
+            } else {
+                ("synthetic", true)
+            };
+            assert!(accepted(live, current, current, uri, control_tls));
             if let Some(old) = state.pending {
                 assert!(!state.pending_valid());
-                assert!(!accepted(old, current, uri, true));
+                assert!(!accepted(live, old, current, uri, control_tls));
                 println!(
-                    "synthetic verified TLS: current accepted, pending generation {old} denied"
+                    "{source} verified TLS: current accepted, pending generation {old} denied"
                 );
             } else {
                 state.pending = Some(current);
                 assert!(state.pending_valid());
-                println!("synthetic verified TLS: staged mock approval generation {current}");
+                println!("{source} verified TLS: staged mock approval generation {current}");
             }
         }
         3 => {
@@ -157,6 +179,7 @@ fn main() {
         assert!(!context.is_null());
         webkit_web_context_set_sandbox_enabled(context, 1);
         assert_ne!(webkit_web_context_get_sandbox_enabled(context), 0);
+        assert_eq!(webkit_web_context_get_tls_errors_policy(context), 1); // WEBKIT_TLS_ERRORS_POLICY_FAIL
         let view = webkit_web_view_new_with_context(context);
         assert!(!view.is_null());
         assert_ne!(webkit_web_view_is_ephemeral(view), 0);
@@ -181,6 +204,17 @@ fn main() {
         }
         assert_eq!(STATE.get().generation, 2);
         assert_eq!(STATE.get().pending, Some(1));
+        // Retire the synthetic control without reusing its generation numbers.
+        STATE.set(Trial {
+            pending: None,
+            ..STATE.get()
+        });
+        for page in LIVE {
+            webkit_web_view_load_uri(view, page.as_ptr());
+            gtk_main();
+        }
+        assert_eq!(STATE.get().generation, 4);
+        assert_eq!(STATE.get().pending, Some(3));
         gtk_widget_destroy(window);
         g_object_unref(context);
     }
@@ -191,10 +225,12 @@ mod tests {
     use super::*;
     #[test]
     fn independent_policy_gates() {
-        let uri = PAGES[1].to_str().unwrap();
-        assert!(accepted(2, 2, uri, true));
-        assert!(!accepted(1, 2, uri, true));
-        assert!(!accepted(2, 2, uri, false));
+        for (live, pages) in [(false, PAGES), (true, LIVE)] {
+            let uri = pages[1].to_str().unwrap();
+            assert!(accepted(live, 2, 2, uri, true));
+            assert!(!accepted(live, 1, 2, uri, true));
+            assert!(!accepted(live, 2, 2, uri, false));
+        }
     }
     #[test]
     fn invalid_even_before_new_commit() {

@@ -124,6 +124,8 @@ unsafe extern "C" {
     pub fn webkit_web_view_load_html(view: Obj, content: Str, base: Str);
     pub fn webkit_web_view_load_uri(view: Obj, uri: Str);
     pub fn webkit_web_view_get_uri(view: Obj) -> Str;
+    #[cfg(feature = "vault-trial")]
+    pub fn webkit_web_view_get_tls_info(view: Obj, certificate: *mut Obj, errors: *mut u32) -> i32;
     pub fn webkit_web_view_get_title(view: Obj) -> Str;
     pub fn webkit_web_view_get_estimated_load_progress(view: Obj) -> f64;
     pub fn webkit_web_view_is_loading(view: Obj) -> i32;

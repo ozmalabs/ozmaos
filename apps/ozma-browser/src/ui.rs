@@ -6,6 +6,9 @@ mod ffi;
 mod residency;
 #[path = "tabs.rs"]
 mod tabs;
+#[cfg(feature = "vault-trial")]
+#[path = "vault_trial.rs"]
+mod vault_trial;
 use crate::policy;
 use ffi::*;
 use residency::{Home, Pressure};
@@ -60,6 +63,8 @@ struct Ui {
     home: Cell<Home>,
     loading_home: Cell<bool>,
     provisional: Cell<bool>,
+    #[cfg(feature = "vault-trial")]
+    vault: vault_trial::Trial,
     committed: RefCell<String>,
     retry: RefCell<Option<String>>,
 }
@@ -393,6 +398,8 @@ impl Ui {
         const CTRL: u32 = 4;
         const ALT: u32 = 8;
         match (state, key) {
+            #[cfg(feature = "vault-trial")]
+            (0, 0xffc5) if !self.native => vault_trial::clicked(self), // F8
             (CTRL, 0x6c) | (ALT, 0x64) | (0, 0xffc3) => self.focus_address(), // L, D, F6
             (CTRL, 0x72) | (0, 0xffc2) => self.reload(),                      // R, F5
             (ALT, 0xff51) => self.history(true),
@@ -511,6 +518,8 @@ unsafe fn connect(ui: &Rc<Ui>, home: Obj, go: Obj) {
         s.controls()
     });
     on!(ui, view, "notify::uri", |s, _spec: Obj| -> () {
+        #[cfg(feature = "vault-trial")]
+        s.vault.invalidate();
         if s.home.get() != Home::Protected && text(webkit_web_view_get_uri(s.view)) != "about:blank"
         {
             s.home.set(Home::Protected);
@@ -522,6 +531,8 @@ unsafe fn connect(ui: &Rc<Ui>, home: Obj, go: Obj) {
         s.controls();
     });
     on!(ui, view, "load-changed", |s, event: i32| -> () {
+        #[cfg(feature = "vault-trial")]
+        s.vault.load(event);
         s.home.set(s.home.get().load(event));
         match event {
             0 => {
@@ -546,6 +557,8 @@ unsafe fn connect(ui: &Rc<Ui>, home: Obj, go: Obj) {
      -> i32 {
         s.home.set(Home::Protected);
         let error = &*error;
+        #[cfg(feature = "vault-trial")]
+        s.vault.invalidate();
         // Cancellation and policy interruptions also fire for ordinary navigation.
         if !(error.domain == webkit_network_error_quark() && error.code == 302
             || error.domain == webkit_policy_error_quark() && error.code == 102)
@@ -569,6 +582,8 @@ unsafe fn connect(ui: &Rc<Ui>, home: Obj, go: Obj) {
         s.provisional.set(false);
         s.loading_home.set(false);
         s.message("Web process stopped. Reload to restart, or choose Home.");
+        #[cfg(feature = "vault-trial")]
+        s.vault.invalidate();
         s.controls();
     });
     on!(ui, view, "decide-policy", |s,
@@ -1025,11 +1040,30 @@ impl Browser {
                 Home::Protected
             }),
             provisional: Cell::new(false),
+            #[cfg(feature = "vault-trial")]
+            vault: vault_trial::Trial::default(),
             committed: RefCell::default(),
             retry: RefCell::default(),
         });
         slot.content.replace(Some(ui.clone()));
         connect(&ui, home, go);
+        #[cfg(feature = "vault-trial")]
+        if !native {
+            let trial = button(
+                row,
+                c"ozma-vault-trial",
+                c"Vault test",
+                c"Run one synthetic vault step on the local HTTPS fixture only",
+            );
+            on!(&ui, trial, "clicked", |s| -> () {
+                vault_trial::clicked(&s)
+            });
+            on!(&ui, view, "insecure-content-detected", |s,
+                                                         _event: i32|
+             -> () {
+                s.vault.invalidate()
+            });
+        }
         if let Shell::Native(heading) = shell {
             build_home(&ui, heading, self.javascript);
         }
