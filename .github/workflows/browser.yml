@@ -1,0 +1,29 @@
+name: Ozma Browser Linux host
+on:
+  push:
+    paths: ['apps/ozma-browser/**', '.github/workflows/browser.yml']
+  pull_request:
+    paths: ['apps/ozma-browser/**', '.github/workflows/browser.yml']
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/ozma-browser
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install host runtime and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-0 bubblewrap xdg-dbus-proxy desktop-file-utils xvfb xauth libxtst6 dbus-daemon
+      - name: Build, verify JS equivalence and stage a private desktop tree
+        run: sh check.sh
+      - name: Exercise web content and native controls
+        run: python3 -B tests/smoke.py "$PWD/target/release/ozma-browser"
+      - name: Verify web process sandbox and page JavaScript
+        run: xvfb-run -a dbus-run-session -- python3 -B verify_sandbox.py "$PWD/target/release/ozma-browser"

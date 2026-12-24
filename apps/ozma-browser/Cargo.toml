@@ -1,0 +1,13 @@
+[package]
+name = "ozma-browser"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Desktop host experiments must not add GTK/WebKit to Core or its cross builds.
+[workspace]
+
+[dependencies]
+libc = "0.2"
+sha2 = "0.10"
+url = "2.5"

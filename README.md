@@ -17,6 +17,13 @@ is no production-ready OS image yet. See the [project roadmap](docs/project-road
 for current milestones and the [reference build](docs/reference-build-tasks.md)
 for the path from starting the Dashboard to recovering Core.
 
+## Try Ozma Browser on a Linux desktop
+
+The [native browser preview](apps/ozma-browser/README.md) is a separate
+Rust application for the Linux desktop host. It uses GTK, WebKitGTK and
+JavaScriptCore. It does not change the Core build or grant web pages access
+to the OzmaOS broker. A bootable desktop image is outside this preview.
+
 ## Try the Core Dashboard
 
 You can exercise the application boundary without booting OzmaOS. On Linux,

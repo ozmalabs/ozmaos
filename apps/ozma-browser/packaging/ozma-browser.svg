@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Ozma Browser</title>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="#122748"/>
+  <circle cx="32" cy="32" r="20" fill="none" stroke="#52e0c3" stroke-width="6"/>
+  <path d="M45 19 36 36 19 45 28 28Z" fill="#fff"/>
+  <path d="m19 45 9-17 8 8Z" fill="#71a8ff"/>
+</svg>

@@ -6,6 +6,11 @@ provide a desktop environment. The machine-readable declaration is
 [`core-desktop-dev-capabilities.json`](../core/ozmad/profiles/core-desktop-dev-capabilities.json)
 and deliberately keeps `qualification` at `none`.
 
+[Ozma Browser](../apps/ozma-browser/README.md) is a host-side application
+for testing the future desktop workload. Its Linux desktop launcher assumes
+a graphical session already exists. It does not provide a compositor, open
+devices directly, install broker permissions or change the profile's status.
+
 ## Session lifecycle scaffold
 
 A desktop session must be a distinct workload owned by an authenticated local

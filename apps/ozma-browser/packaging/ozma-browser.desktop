@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Ozma Browser
+GenericName=Web Browser
+Exec=ozma-browser %u
+Icon=ozma-browser
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=x-scheme-handler/http;x-scheme-handler/https;

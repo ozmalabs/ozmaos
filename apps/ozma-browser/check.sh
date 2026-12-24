@@ -1,0 +1,23 @@
+#!/bin/sh
+# Host checks are separate from the OzmaOS Core cross-build.
+set -eu
+cd "$(dirname "$0")"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+browser="$CARGO_TARGET_DIR/release/ozma-browser"
+"$browser" --self-test
+if WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=0 DISPLAY='' WAYLAND_DISPLAY='' "$browser" --native-start 2>&1 | grep -q 'Remove the WebKit sandbox override'; then
+    echo 'Sandbox override refused'
+else
+    echo 'Sandbox override guard missing' >&2
+    exit 1
+fi
+sh packaging/test.sh
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+DESTDIR="$root/stage" sh packaging/stage.sh "$browser"
+cmp "$browser" "$root/stage/usr/bin/ozma-browser"
+"$root/stage/usr/bin/ozma-browser" --self-test

@@ -1,0 +1,77 @@
+# Ozma Browser · B1 Linux host preview
+
+![Ozma Browser home on Linux under Xvfb](home.png)
+
+This Rust desktop application embeds WebKitGTK. It opens one temporary web
+session with native navigation controls. WebKit runs page JavaScript in its
+web process using JavaScriptCore. There is no Node runtime, shell command
+handler or JavaScript bridge to OzmaOS. The UI does not acquire broker grants.
+
+## Build and start
+
+Use a current Rust toolchain on Linux x86-64 with GTK 3, WebKitGTK 4.1,
+JavaScriptCoreGTK 4.1, their runtime helpers, CA certificates, bubblewrap
+and a working graphical session. Keep the distribution libraries up to date.
+The Rust bindings link the runtime sonames. Run from `apps/ozma-browser`:
+
+```sh
+cargo build --release --locked
+./target/release/ozma-browser --self-test
+./target/release/ozma-browser
+./target/release/ozma-browser https://example.org/
+```
+
+The standalone workspace keeps desktop dependencies out of Core. Use
+`--no-js` to disable JavaScript in web pages. The browser's built-in welcome
+message is computed once at startup in a separate, host-owned JS context.
+`--native-start` selects its reviewed Rust equivalent. Neither option gives
+page scripts access to native operations. A source pin mismatch stops startup.
+The browser refuses the WebKit sandbox-disable override.
+
+Use Ctrl+L to enter an address, Alt+Left/Right for history, Ctrl+R to reload
+or retry, Escape to stop, Alt+Home for the start page and Ctrl+Q to quit.
+The single-view preview blocks popups, downloads, file selection, permission
+requests, authentication prompts and script dialogs. Sites requiring those
+features may not work. Network navigation uses WebKit's TLS validation.
+
+## Scope and verification
+
+Only HTTP(S) addresses are accepted; bare hosts default to HTTPS. Use an
+explicit `http://` for a local HTTP development server. Ephemeral browsing
+does not hide network traffic or promise deletion of operating-system logs.
+Use a separate unprivileged desktop session without broker credentials.
+
+`cargo test --locked` covers address handling, CLI rejection and JavaScript
+equivalence. `--self-test` compares all 1,440 valid minute inputs without a
+display. The optional offline `review_start.py` uses the Ozagia Python
+environment to reproduce `src/start.graph`, check the embedded source pin
+and reject three mutated operations. The graph is a review artifact. Only
+the pinned operation is eligible; web scripts never use this selector.
+
+See [desktop staging](packaging/README.md) for the icon, launcher, payload
+tests and OzmaOS application-host limits. This preview has no signed package,
+Supervisor registration or tested bootable image. It does not replace the
+system default browser.
+
+## Host evidence
+
+```sh
+sh check.sh
+python3 -B tests/smoke.py "$PWD/target/release/ozma-browser"
+xvfb-run -a dbus-run-session -- python3 -B verify_sandbox.py "$PWD/target/release/ozma-browser"
+```
+
+On Linux x86-64 with WebKitGTK and JavaScriptCoreGTK 2.52.6 and GTK 3.24.41,
+the six Rust tests, Clippy, staged binary self-test and desktop entry checks
+passed. Local X11/XTest runs observed a DOM event, Promise and fetch callback,
+the redirected URL, history, reload, rejection of typed `javascript:` URLs,
+home navigation, retry after a disconnected response, navigation after
+terminating the test renderer, and a `noscript` request in page-JS-off mode.
+The independent renderer probe observed a different mount namespace,
+`Seccomp=2`, `NoNewPrivs=1` and a JavaScript callback. This is evidence for
+the tested host only. Public sites, TLS failure handling, Wayland, all denied
+permission flows and OzmaOS image integration have not been qualified.
+
+Startup order matters: initializing the standalone JSC greeting context
+before WebKit stalled the initial request on this host. The ephemeral WebKit
+context now initializes first. The sandbox probe exercises the default path.
