@@ -72,7 +72,7 @@ impl Fixture {
 
     fn labels(&self) -> (&'static CStr, &'static CStr) {
         match self {
-            Self::Trial(step) => (c"Consent demo - Vault",step.label()),
+            Self::Trial(step) => (step.title(),step.label()),
             Self::Desktop => (
                 c"Consent demo - Desktop",
                 c"Desktop app: Example Notes (test.example.Notes)\nRequest: simulate signing in to Example Sync once.",

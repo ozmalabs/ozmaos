@@ -20,6 +20,15 @@ pub(super) enum Step {
     Remove,
 }
 impl Step {
+    pub(super) fn title(self) -> &'static CStr {
+        match self {
+            Self::Save => c"Vault trial - Save",
+            Self::Update => c"Vault trial - Update",
+            Self::Navigate => c"Vault trial - Navigate",
+            Self::Verify => c"Vault trial - Verify",
+            Self::Remove => c"Vault trial - Remove",
+        }
+    }
     pub(super) fn label(self) -> &'static CStr {
         match self {
             Self::Save=>c"Example Browser • https://login.example.test\nSave a disposable test marker?",

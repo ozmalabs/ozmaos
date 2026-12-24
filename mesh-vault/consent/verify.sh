@@ -37,8 +37,8 @@ test(['browser'], None, dict(os.environ, DISPLAY=''))
 for actions in [['allow']*5, ['allow','deny']]:
     with subprocess.Popen(['target/debug/consent-demo','vault'],stdout=subprocess.PIPE) as app:
         try:
-            for action in actions:
-                subprocess.run(['target/input','Consent demo - Vault',action],check=True,timeout=12)
+            for step,action in zip(('Save','Update','Navigate','Verify','Remove'),actions):
+                subprocess.run(['target/input','Vault trial - '+step,action],check=True,timeout=12)
             output,_=app.communicate(timeout=4)
         finally:
             if app.poll() is None:
