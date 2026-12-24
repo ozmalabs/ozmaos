@@ -1,0 +1,79 @@
+<mxfile host="app.diagrams.net">
+  <diagram name="Browser and JavaScript" id="browser">
+    <mxGraphModel page="0" grid="1" defaultFontFamily="Inter">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="frame" value="" vertex="1" parent="1" style="rounded=1;arcSize=3;fillColor=#050505;strokeColor=none;fontFamily=Inter;html=1;">
+          <mxGeometry x="0" y="0" width="1060" height="908" as="geometry" />
+        </mxCell>
+        <mxCell id="title" value="Ozma Browser  /  JavaScript stack" vertex="1" parent="1" style="text;fontSize=28;fontColor=#f0fdf6;fontStyle=1;align=center;verticalAlign=middle;fontFamily=Inter;html=1;">
+          <mxGeometry x="30" y="22" width="1000" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="B1-B2" edge="1" parent="1" source="B1" target="B2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeWidth=2;strokeColor=#8aaa97;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;fontFamily=Inter;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="B1-B3" edge="1" parent="1" source="B1" target="B3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeWidth=2;strokeColor=#8aaa97;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;fontFamily=Inter;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="B2-W1" edge="1" parent="1" source="B2" target="W1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeWidth=2;strokeColor=#8aaa97;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;fontFamily=Inter;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="B3-W1" edge="1" parent="1" source="B3" target="W1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeWidth=2;strokeColor=#8aaa97;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;fontFamily=Inter;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="W1-B4" edge="1" parent="1" source="W1" target="B4" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeWidth=2;strokeColor=#8aaa97;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;fontFamily=Inter;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="W1-B5" edge="1" parent="1" source="W1" target="B5" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeWidth=2;strokeColor=#8aaa97;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;fontFamily=Inter;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="W1-B6" edge="1" parent="1" source="W1" target="B6" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeWidth=2;strokeColor=#8aaa97;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;fontFamily=Inter;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="B4-B7" edge="1" parent="1" source="B4" target="B7" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeWidth=2;strokeColor=#8aaa97;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;fontFamily=Inter;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="B5-B7" edge="1" parent="1" source="B5" target="B7" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeWidth=2;strokeColor=#8aaa97;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;fontFamily=Inter;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="B6-B8" edge="1" parent="1" source="B6" target="B8" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeWidth=2;strokeColor=#8aaa97;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;fontFamily=Inter;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="B7-B8" edge="1" parent="1" source="B7" target="B8" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeWidth=2;strokeColor=#8aaa97;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;fontFamily=Inter;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="B1" value="&lt;b&gt;B1 · Linux browser host&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#b7cec2&quot;&gt;Sandboxed WebKit + JSC&lt;/span&gt;" vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;fillColor=#0d1a2e;strokeColor=#5b9aff;strokeWidth=1.5;fontColor=#5b9aff;fontSize=16;fontFamily=Inter;html=1;" wave="0" accept="Run B1 engine, navigation and renderer isolation checks.">
+          <mxGeometry x="390" y="94" width="280" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="B2" value="&lt;b&gt;B2 · Native tabs&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#b7cec2&quot;&gt;Switch · close · reopen&lt;/span&gt;" vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;fillColor=#0d2e1f;strokeColor=#4ae0a4;strokeWidth=1.5;fontColor=#4ae0a4;fontSize=16;fontFamily=Inter;html=1;" wave="1" accept="Keep independent pages alive across switches and reopen a closed address within the same session.">
+          <mxGeometry x="185" y="220" width="280" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="B3" value="&lt;b&gt;B3 · JS and memory diagnostics&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#b7cec2&quot;&gt;Graph · timing · process PSS&lt;/span&gt;" vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;fillColor=#0d2e1f;strokeColor=#4ae0a4;strokeWidth=1.5;fontColor=#4ae0a4;fontSize=16;fontFamily=Inter;html=1;" wave="1" accept="Verify script identity, equivalent execution and complete process samples over tab milestones.">
+          <mxGeometry x="595" y="220" width="280" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="W1" value="&lt;b&gt;W1 · Wave 1 acceptance&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#b7cec2&quot;&gt;Integrated release build&lt;/span&gt;" vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;fillColor=#0d2e1f;strokeColor=#4ae0a4;strokeWidth=1.5;fontColor=#4ae0a4;fontSize=16;fontFamily=Inter;html=1;" wave="1" accept="Require both streams to pass on one build, including B1 controls. Record limitations.">
+          <mxGeometry x="390" y="348" width="280" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="B4" value="&lt;b&gt;B4 · Native JS placement&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#b7cec2&quot;&gt;Reviewed operations only&lt;/span&gt;" vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;fillColor=#1e1e1e;strokeColor=#f0fdf6;strokeWidth=1.5;fontColor=#f0fdf6;fontSize=16;fontFamily=Inter;html=1;" wave="2" accept="Prove inputs, ownership, exact behavior, fallback and measured benefit for each new candidate.">
+          <mxGeometry x="50" y="484" width="280" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="B5" value="&lt;b&gt;B5 · Tab residency&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#b7cec2&quot;&gt;Budgets · suspend · recover&lt;/span&gt;" vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;fillColor=#1e1e1e;strokeColor=#f0fdf6;strokeWidth=1.5;fontColor=#f0fdf6;fontSize=16;fontFamily=Inter;html=1;" wave="2" accept="Measure pressure and restore eligible inactive pages without losing edits or replaying side effects.">
+          <mxGeometry x="390" y="484" width="280" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="B6" value="&lt;b&gt;B6 · OzmaOS integration&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#b7cec2&quot;&gt;Supervisor · session grants&lt;/span&gt;" vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;fillColor=#1e1e1e;strokeColor=#f0fdf6;strokeWidth=1.5;fontColor=#f0fdf6;fontSize=16;fontFamily=Inter;html=1;" wave="2" accept="Verify signed admission, least privilege, revocation and workload teardown on logout.">
+          <mxGeometry x="730" y="484" width="280" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="B7" value="&lt;b&gt;B7 · Device qualification&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#b7cec2&quot;&gt;Low-memory hardware&lt;/span&gt;" vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;fillColor=#1e1e1e;strokeColor=#f0fdf6;strokeWidth=1.5;fontColor=#f0fdf6;fontSize=16;fontFamily=Inter;html=1;" wave="3" accept="Check peak PSS, latency, correctness and recovery on target hardware against matched controls.">
+          <mxGeometry x="220" y="616" width="280" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="B8" value="&lt;b&gt;B8 · Desktop image&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#b7cec2&quot;&gt;Boot · browse · update&lt;/span&gt;" vertex="1" parent="1" style="rounded=1;whiteSpace=wrap;fillColor=#1e1e1e;strokeColor=#f0fdf6;strokeWidth=1.5;fontColor=#f0fdf6;fontSize=16;fontFamily=Inter;html=1;" wave="4" accept="Verify boot, session launch, browser sandbox, device policy, update and rollback in an image.">
+          <mxGeometry x="560" y="747" width="280" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="legend" value="Blue: B1 baseline     ·     Green: first wave     ·     White: later work     ·     Arrows: prerequisites" vertex="1" parent="1" style="text;align=center;verticalAlign=middle;fontSize=16;fontColor=#b7cec2;fontFamily=Inter;html=1;">
+          <mxGeometry x="30" y="839" width="1000" height="38" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

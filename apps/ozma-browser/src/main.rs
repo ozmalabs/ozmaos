@@ -2,7 +2,7 @@ mod engine;
 mod policy;
 mod ui;
 
-const USAGE: &str = "ozma-browser [--no-js] [--native-start] [URL]\nOzma Browser for Linux · ephemeral web session\n  --no-js         Disable JavaScript in web content\n  --native-start  Request reviewed native start-page formatting\n  --self-test     Check the owned JS operation without a display";
+const USAGE: &str = "ozma-browser [--no-js] [--native-start] [URL]\nOzma Browser for Linux · ephemeral web session\n  --no-js         Disable JavaScript in web content\n  --native-start  Request reviewed native start-page formatting\n  --self-test     Check the owned JS operation without a display\n  --profile-js    Profile only the built-in greeting and emit JSON";
 
 fn local_minute() -> u16 {
     // SAFETY: localtime_r writes to the caller-owned tm only on success.
@@ -18,6 +18,10 @@ fn local_minute() -> u16 {
 }
 
 fn run(args: Vec<String>) -> Result<(), String> {
+    if args == ["--profile-js"] {
+        println!("{}", engine::profile()?);
+        return Ok(());
+    }
     if args == ["--self-test"] {
         engine::self_test()?;
         println!("Ozma Browser: start-page JavaScriptCore checks passed");

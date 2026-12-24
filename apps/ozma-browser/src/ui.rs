@@ -1,18 +1,33 @@
-//! One GTK main loop, one ephemeral WebKit view. All callbacks run on the
+//! One GTK main loop, one ephemeral WebKit context. All callbacks run on the
 //! GTK thread. No web content receives a reference to shell state.
 #[path = "ffi.rs"]
 mod ffi;
+#[path = "tabs.rs"]
+mod tabs;
 use crate::policy;
 use ffi::*;
 use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, CString},
     ptr,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
+use tabs::Tabs;
+
+struct Browser {
+    window: Obj,
+    book: Obj,
+    context: Obj,
+    javascript: bool,
+    home: CString,
+    alive: Cell<bool>,
+    tabs: RefCell<Tabs<Rc<Ui>>>,
+}
 
 struct Ui {
-    window: Obj,
+    browser: Weak<Browser>,
+    page: Obj,
+    label: Obj,
     view: Obj,
     back: Obj,
     forward: Obj,
@@ -20,7 +35,6 @@ struct Ui {
     address: Obj,
     progress: Obj,
     status: Obj,
-    home: CString,
     alive: Cell<bool>,
     loading_home: Cell<bool>,
     provisional: Cell<bool>,
@@ -30,22 +44,27 @@ struct Ui {
 
 // Each GClosure holds one strong reference, including during reentrant signal
 // emission. Widgets are borrowed from the window hierarchy only while alive.
-unsafe extern "C" fn release(data: Obj, _: Obj) {
-    drop(Rc::from_raw(data.cast::<Ui>()));
+unsafe extern "C" fn release<T>(data: Obj, _: Obj) {
+    drop(Rc::from_raw(data.cast::<T>()));
 }
 
 // GCallback erases the function signature. Each connection below specifies
 // the signal's ABI, excluding the instance and trailing user_data pointers.
 macro_rules! on {
     ($ui:expr, $object:expr, $signal:literal, |$s:ident $(, $arg:ident: $ty:ty)*| -> $ret:ty $body:block) => {{
+        on!(Ui; $ui, $object, $signal, |$s $(, $arg: $ty)*| -> $ret $body);
+    }};
+    ($kind:ty; $ui:expr, $object:expr, $signal:literal, |$s:ident $(, $arg:ident: $ty:ty)*| -> $ret:ty $body:block) => {{
         unsafe extern "C" fn callback(_: Obj, $($arg: $ty,)* data: Obj) -> $ret {
-            let $s = &*data.cast::<Ui>();
+            let data = data.cast::<$kind>();
+            Rc::increment_strong_count(data);
+            let $s = Rc::from_raw(data);
             if !$s.alive.get() { return Default::default(); }
             $body
         }
         g_signal_connect_data($object, concat!($signal, "\0").as_ptr().cast(),
             std::mem::transmute::<*const (), Callback>(callback as *const ()),
-            Rc::into_raw(Rc::clone(&$ui)).cast_mut().cast(), release, 0);
+            Rc::into_raw(Rc::clone($ui)).cast_mut().cast(), release::<$kind>, 0);
     }};
 }
 
@@ -70,6 +89,30 @@ unsafe fn button(row: Obj, name: &CStr, label: &CStr, tip: &CStr) -> Obj {
 }
 
 impl Ui {
+    unsafe fn title(&self, active: bool) {
+        let title: String = text(webkit_web_view_get_title(self.view))
+            .chars()
+            .filter(|c| {
+                !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+            .take(160)
+            .collect();
+        let title = title.trim();
+        let label = if title.is_empty() { "New tab" } else { title };
+        if let Ok(label) = CString::new(label) {
+            gtk_label_set_text(self.label, label.as_ptr());
+        }
+        if active {
+            if let Some(browser) = self.browser.upgrade() {
+                if title.is_empty() {
+                    gtk_window_set_title(browser.window, c"Ozma Browser".as_ptr());
+                } else if let Ok(title) = CString::new(format!("{title} — Ozma Browser")) {
+                    gtk_window_set_title(browser.window, title.as_ptr());
+                }
+            }
+        }
+    }
+
     unsafe fn message(&self, message: &str) {
         if message.is_empty() {
             gtk_widget_hide(self.status);
@@ -147,7 +190,10 @@ impl Ui {
     unsafe fn show_home(&self) {
         webkit_web_view_stop_loading(self.view);
         self.loading_home.set(true);
-        webkit_web_view_load_html(self.view, self.home.as_ptr(), c"about:blank".as_ptr());
+        let Some(browser) = self.browser.upgrade() else {
+            return;
+        };
+        webkit_web_view_load_html(self.view, browser.home.as_ptr(), c"about:blank".as_ptr());
         gtk_entry_set_text(self.address, c"".as_ptr());
         self.focus_address();
     }
@@ -173,16 +219,12 @@ impl Ui {
         }
     }
 
-    unsafe fn key(&self, event: Obj) -> i32 {
-        let (mut key, mut state) = (0, 0);
-        gdk_event_get_keyval(event, &mut key);
-        gdk_event_get_state(event, &mut state);
+    unsafe fn key(&self, state: u32, key: u32) -> i32 {
         const CTRL: u32 = 4;
         const ALT: u32 = 8;
-        match (state & (CTRL | ALT | 1), gdk_keyval_to_lower(key)) {
+        match (state, key) {
             (CTRL, 0x6c) | (ALT, 0x64) | (0, 0xffc3) => self.focus_address(), // L, D, F6
             (CTRL, 0x72) | (0, 0xffc2) => self.reload(),                      // R, F5
-            (CTRL, 0x71 | 0x77) => gtk_window_close(self.window),             // Q, W
             (ALT, 0xff51) => self.history(true),
             (ALT, 0xff53) => self.history(false),
             (ALT, 0xff50) => self.show_home(),
@@ -227,13 +269,11 @@ impl Ui {
     }
 }
 
-unsafe fn connect(ui: &Rc<Ui>, context: Obj, home: Obj, go: Obj) {
-    on!(ui, ui.window, "destroy", |s| -> () {
-        s.alive.set(false);
-        gtk_main_quit();
-    });
-    on!(ui, ui.window, "key-press-event", |s, event: Obj| -> i32 {
-        s.key(event)
+unsafe fn connect(ui: &Rc<Ui>, close: Obj, home: Obj, go: Obj) {
+    on!(ui, close, "clicked", |s| -> () {
+        if let Some(browser) = s.browser.upgrade() {
+            browser.close(&s);
+        }
     });
     on!(ui, ui.address, "activate", |s| -> () { s.submit() });
     on!(ui, go, "clicked", |s| -> () { s.submit() });
@@ -253,17 +293,8 @@ unsafe fn connect(ui: &Rc<Ui>, context: Obj, home: Obj, go: Obj) {
         0
     });
     on!(ui, view, "notify::title", |s, _spec: Obj| -> () {
-        let title: String = text(webkit_web_view_get_title(s.view))
-            .chars()
-            .filter(|c| {
-                !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            })
-            .take(160)
-            .collect();
-        if title.trim().is_empty() {
-            gtk_window_set_title(s.window, c"Ozma Browser".as_ptr());
-        } else if let Ok(title) = CString::new(format!("{} — Ozma Browser", title.trim())) {
-            gtk_window_set_title(s.window, title.as_ptr());
+        if let Some(browser) = s.browser.upgrade() {
+            s.title(browser.current_page() == s.page);
         }
     });
     on!(ui, view, "notify::estimated-load-progress", |s,
@@ -356,10 +387,6 @@ unsafe fn connect(ui: &Rc<Ui>, context: Obj, home: Obj, go: Obj) {
                                    _event: Obj,
                                    _hit: Obj|
      -> i32 { 1 });
-    on!(ui, context, "download-started", |s, download: Obj| -> () {
-        webkit_download_cancel(download);
-        s.message("Downloads are disabled.");
-    });
 }
 
 /// Called once from main. GTK owns the widget tree until window destruction.
@@ -390,20 +417,145 @@ pub fn run(
         };
         let manager = webkit_web_context_get_website_data_manager(context);
         webkit_website_data_manager_set_tls_errors_policy(manager, 1); // FAIL
-        let view = named(webkit_web_view_new_with_context(context), c"ozma-web-view");
+        let window = named(gtk_window_new(0), c"ozma-browser");
+        gtk_window_set_title(window, c"Ozma Browser".as_ptr());
+        gtk_window_set_default_size(window, 1100, 760);
+        let book = named(gtk_notebook_new(), c"ozma-tabs");
+        gtk_notebook_set_scrollable(book, 1);
+        gtk_container_add(window, book);
+        let new = named(gtk_button_new_with_label(c"+".as_ptr()), c"ozma-new-tab");
+        gtk_widget_set_tooltip_text(new, c"New tab (Ctrl+T)".as_ptr());
+        gtk_notebook_set_action_widget(book, new, 1); // GTK_PACK_END
+        gtk_widget_show(new); // notebook action widgets are internal children
+        let browser = Rc::new(Browser {
+            window,
+            book,
+            context,
+            javascript,
+            home: markup,
+            alive: Cell::new(true),
+            tabs: RefCell::default(),
+        });
+        browser.connect(new);
+        gtk_widget_show_all(window);
+        browser.open(initial);
+        gtk_main();
+        g_object_unref(context);
+    }
+    Ok(())
+}
+
+impl Browser {
+    unsafe fn current_page(&self) -> Obj {
+        gtk_notebook_get_nth_page(self.book, gtk_notebook_get_current_page(self.book))
+    }
+
+    fn find(&self, page: Obj) -> Option<Rc<Ui>> {
+        self.tabs
+            .borrow()
+            .live()
+            .iter()
+            .find(|tab| tab.page == page)
+            .cloned()
+    }
+
+    unsafe fn connect(self: &Rc<Self>, new: Obj) {
+        on!(Browser; self, self.window, "destroy", |s| -> () {
+            s.alive.set(false);
+            for tab in s.tabs.take().live() { tab.alive.set(false); }
+            gtk_main_quit();
+        });
+        on!(Browser; self, self.window, "key-press-event", |s, event: Obj| -> i32 {
+            s.key(event)
+        });
+        on!(Browser; self, new, "clicked", |s| -> () { s.open(None) });
+        on!(Browser; self, self.book, "switch-page", |s, page: Obj, _index: u32| -> () {
+            if let Some(tab) = s.find(page) { tab.title(true); }
+        });
+        on!(Browser; self, self.context, "download-started", |s, download: Obj| -> () {
+            let view = webkit_download_get_web_view(download);
+            webkit_download_cancel(download);
+            let tab = s.tabs.borrow().live().iter().find(|tab| tab.view == view).cloned();
+            if let Some(tab) = tab { tab.message("Downloads are disabled."); }
+        });
+    }
+
+    unsafe fn key(self: &Rc<Self>, event: Obj) -> i32 {
+        let (mut key, mut state) = (0, 0);
+        gdk_event_get_keyval(event, &mut key);
+        gdk_event_get_state(event, &mut state);
+        let key = gdk_keyval_to_lower(key);
+        const CTRL: u32 = 4;
+        const CTRL_SHIFT: u32 = CTRL | 1;
+        let state = state & (CTRL_SHIFT | 8);
+        let Some(tab) = self.find(self.current_page()) else {
+            return 0;
+        };
+        match (state, key) {
+            (CTRL, 0x71) => gtk_window_close(self.window), // Q
+            (CTRL, 0x77) => self.close(&tab),              // W
+            (CTRL, 0x74) => self.open(None),               // T
+            (CTRL_SHIFT, 0x74) => {
+                let uri = self.tabs.borrow_mut().reopen();
+                if uri.is_some() {
+                    self.open(uri);
+                }
+            }
+            (CTRL, 0xff55 | 0xff56) => {
+                let current = gtk_notebook_get_current_page(self.book);
+                let index = self.tabs.borrow().cycle(current, key == 0xff56);
+                if let Some(index) = index {
+                    gtk_notebook_set_current_page(self.book, index);
+                }
+            }
+            _ => return tab.key(state, key),
+        }
+        1
+    }
+
+    unsafe fn close(&self, tab: &Rc<Ui>) {
+        let mut tabs = self.tabs.borrow_mut();
+        let Some(index) = tabs.live().iter().position(|item| Rc::ptr_eq(item, tab)) else {
+            return;
+        };
+        if tabs.live().len() == 1 {
+            drop(tabs);
+            gtk_window_close(self.window);
+            return;
+        }
+        // GTK can emit signals synchronously while removing the selected page.
+        tab.alive.set(false);
+        tabs.close(index, &tab.committed.borrow());
+        drop(tabs);
+        gtk_widget_destroy(tab.page);
+    }
+
+    unsafe fn open(self: &Rc<Self>, initial: Option<String>) {
+        if self.tabs.borrow().full() {
+            if let Some(tab) = self.find(self.current_page()) {
+                tab.message("Tab limit reached. Close a tab first.");
+            }
+            return;
+        }
+        let view = named(
+            webkit_web_view_new_with_context(self.context),
+            c"ozma-web-view",
+        );
         let settings = webkit_web_view_get_settings(view);
-        webkit_settings_set_enable_javascript(settings, javascript.into());
+        webkit_settings_set_enable_javascript(settings, self.javascript.into());
         webkit_settings_set_enable_media_stream(settings, 0);
         webkit_settings_set_enable_webrtc(settings, 0);
         webkit_settings_set_enable_fullscreen(settings, 0);
         webkit_settings_set_javascript_can_open_windows_automatically(settings, 0);
         webkit_settings_set_javascript_can_access_clipboard(settings, 0);
 
-        let window = named(gtk_window_new(0), c"ozma-browser");
-        gtk_window_set_title(window, c"Ozma Browser".as_ptr());
-        gtk_window_set_default_size(window, 1100, 760);
+        let header = gtk_box_new(0, 4);
+        let label = named(gtk_label_new(c"New tab".as_ptr()), c"ozma-tab-title");
+        gtk_label_set_ellipsize(label, 3);
+        gtk_label_set_width_chars(label, 18);
+        gtk_box_pack_start(header, label, 1, 1, 0);
+        let close = button(header, c"ozma-close-tab", c"×", c"Close tab (Ctrl+W)");
         let root = named(gtk_box_new(1, 0), c"ozma-shell");
-        gtk_container_add(window, root);
         let row = named(gtk_box_new(0, 6), c"ozma-navigation");
         gtk_container_set_border_width(row, 8);
         gtk_box_pack_start(root, row, 0, 1, 0);
@@ -429,7 +581,9 @@ pub fn run(
         gtk_box_pack_start(root, status, 0, 1, 6);
         gtk_box_pack_start(root, view, 1, 1, 0);
         let ui = Rc::new(Ui {
-            window,
+            browser: Rc::downgrade(self),
+            page: root,
+            label,
             view,
             back,
             forward,
@@ -437,24 +591,24 @@ pub fn run(
             address,
             progress,
             status,
-            home: markup,
             alive: Cell::new(true),
             loading_home: Cell::new(false),
             provisional: Cell::new(false),
             committed: RefCell::default(),
             retry: RefCell::default(),
         });
-        connect(&ui, context, home, go);
-        g_object_unref(context); // the view owns its own reference
+        connect(&ui, close, home, go);
         ui.controls();
-        gtk_widget_show_all(window);
+        gtk_widget_show_all(header);
+        gtk_widget_show_all(root);
         gtk_widget_hide(status);
+        self.tabs.borrow_mut().push(ui.clone());
+        let index = gtk_notebook_append_page(self.book, root, header);
+        gtk_notebook_set_current_page(self.book, index);
         if let Some(uri) = initial {
             ui.navigate(&uri);
         } else {
             ui.show_home();
         }
-        gtk_main();
     }
-    Ok(())
 }

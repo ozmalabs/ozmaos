@@ -42,6 +42,14 @@ unsafe extern "C" {
     pub fn gtk_window_set_default_size(window: Obj, width: i32, height: i32);
     pub fn gtk_window_set_title(window: Obj, title: Str);
     pub fn gtk_window_close(window: Obj);
+    pub fn gtk_notebook_new() -> Obj;
+    pub fn gtk_notebook_set_scrollable(book: Obj, enabled: i32);
+    pub fn gtk_notebook_set_action_widget(book: Obj, widget: Obj, pack: i32);
+    pub fn gtk_notebook_append_page(book: Obj, child: Obj, label: Obj) -> i32;
+    pub fn gtk_notebook_get_current_page(book: Obj) -> i32;
+    pub fn gtk_notebook_set_current_page(book: Obj, index: i32);
+    pub fn gtk_notebook_get_nth_page(book: Obj, index: i32) -> Obj;
+    pub fn gtk_widget_destroy(widget: Obj);
     pub fn gtk_box_new(orientation: i32, spacing: i32) -> Obj;
     pub fn gtk_box_pack_start(parent: Obj, child: Obj, expand: i32, fill: i32, padding: u32);
     pub fn gtk_container_add(parent: Obj, child: Obj);
@@ -65,6 +73,7 @@ unsafe extern "C" {
     pub fn gtk_progress_bar_set_fraction(bar: Obj, fraction: f64);
     pub fn gtk_label_new(text: Str) -> Obj;
     pub fn gtk_label_set_text(label: Obj, text: Str);
+    pub fn gtk_label_set_width_chars(label: Obj, count: i32);
     pub fn gtk_label_set_ellipsize(label: Obj, mode: i32);
     pub fn gtk_label_set_xalign(label: Obj, align: f32);
 }
@@ -111,6 +120,7 @@ unsafe extern "C" {
     pub fn webkit_policy_decision_use(decision: Obj);
     pub fn webkit_permission_request_deny(request: Obj);
     pub fn webkit_download_cancel(download: Obj);
+    pub fn webkit_download_get_web_view(download: Obj) -> Obj;
     pub fn webkit_file_chooser_request_cancel(request: Obj);
     pub fn webkit_authentication_request_cancel(request: Obj);
     pub fn webkit_network_error_quark() -> u32;

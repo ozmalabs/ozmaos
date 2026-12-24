@@ -2,6 +2,10 @@
 use sha2::{Digest, Sha256};
 use std::ffi::{c_char, c_int, c_void};
 
+#[path = "profile.rs"]
+mod diagnostics;
+pub use diagnostics::profile;
+
 pub const START_JS: &str = include_str!("start.js");
 const REVIEWED_SHA256: &str = "9771263a74981476244c6a5d63462daeb0589cf66aa5c9a8b8c214bd7645b55f";
 
@@ -44,6 +48,10 @@ pub fn greeting(minutes: u16, native: bool) -> Result<String, String> {
 pub fn self_test() -> Result<(), String> {
     verify(START_JS)?;
     let script = Script::compile(START_JS)?;
+    check_parity(&script)
+}
+
+fn check_parity(script: &Script) -> Result<(), String> {
     for value in 0..1440 {
         let minute = Minute::new(value)?;
         if script.call(&minute)? != minute.native() {
@@ -132,11 +140,17 @@ impl Script {
     }
 
     fn call(&self, minute: &Minute) -> Result<String, String> {
+        self.call_observed(minute, || {})
+    }
+
+    // Observe successful transfer-full JSCValue acquisitions, not allocations.
+    fn call_observed(&self, minute: &Minute, mut acquired: impl FnMut()) -> Result<String, String> {
         unsafe {
             let arg = Object(jsc_value_new_number(self.context.0, f64::from(minute.0)));
             if arg.0.is_null() {
                 return Err("could not create JSC number".into());
             }
+            acquired();
             let result = Object(jsc_value_function_callv(
                 self.function.0,
                 1,
@@ -146,6 +160,7 @@ impl Script {
             if result.0.is_null() || jsc_value_is_string(result.0) == 0 {
                 return Err("start.js did not return a string".into());
             }
+            acquired();
             // Preserve embedded NULs so a prefix cannot pass comparison.
             let bytes = jsc_value_to_string_as_bytes(result.0);
             if bytes.is_null() {

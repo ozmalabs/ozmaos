@@ -2,6 +2,7 @@
 # Host checks are separate from the OzmaOS Core cross-build.
 set -eu
 cd "$(dirname "$0")"
+python3 -B plan/check.py
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings

@@ -27,3 +27,9 @@ jobs:
         run: python3 -B tests/smoke.py "$PWD/target/release/ozma-browser"
       - name: Verify web process sandbox and page JavaScript
         run: xvfb-run -a dbus-run-session -- python3 -B verify_sandbox.py "$PWD/target/release/ozma-browser"
+      - name: Exercise tab lifecycle and record process memory
+        run: python3 -B tests/tabs.py "$PWD/target/release/ozma-browser" --output target/tabs.json
+      - name: Check JS profile and memory evidence
+        run: |
+          ./target/release/ozma-browser --profile-js > target/profile.json
+          python3 -B plan/verify.py target

@@ -1,0 +1,78 @@
+{
+  "gui_passed": true,
+  "samples": [
+    {
+      "processes": 8,
+      "pss_kib": 200486,
+      "rss_kib": 428172,
+      "missing_rollups": 0,
+      "complete": true,
+      "stage": "one",
+      "tabs": 1,
+      "delta_from_previous": {
+        "processes": 0,
+        "pss_kib": 0,
+        "rss_kib": 0
+      }
+    },
+    {
+      "processes": 14,
+      "pss_kib": 239394,
+      "rss_kib": 625952,
+      "missing_rollups": 0,
+      "complete": true,
+      "stage": "two",
+      "tabs": 2,
+      "delta_from_previous": {
+        "processes": 6,
+        "pss_kib": 38908,
+        "rss_kib": 197780
+      }
+    },
+    {
+      "processes": 20,
+      "pss_kib": 275845,
+      "rss_kib": 823768,
+      "missing_rollups": 0,
+      "complete": true,
+      "stage": "three",
+      "tabs": 3,
+      "delta_from_previous": {
+        "processes": 6,
+        "pss_kib": 36451,
+        "rss_kib": 197816
+      }
+    },
+    {
+      "processes": 14,
+      "pss_kib": 238758,
+      "rss_kib": 627960,
+      "missing_rollups": 0,
+      "complete": true,
+      "stage": "closed third",
+      "tabs": 2,
+      "delta_from_previous": {
+        "processes": -6,
+        "pss_kib": -37087,
+        "rss_kib": -195808
+      }
+    },
+    {
+      "processes": 8,
+      "pss_kib": 201784,
+      "rss_kib": 430204,
+      "missing_rollups": 0,
+      "complete": true,
+      "stage": "closed to one",
+      "tabs": 1,
+      "delta_from_previous": {
+        "processes": -6,
+        "pss_kib": -36974,
+        "rss_kib": -197756
+      }
+    }
+  ],
+  "step": "Ctrl+Q",
+  "scope": "Browser and descendants; smaps_rollup totals in KiB. RSS can double-count shared pages. Deltas are whole-tree changes, not exclusive per-tab memory. First delta is zero by definition.",
+  "memory_complete": true
+}

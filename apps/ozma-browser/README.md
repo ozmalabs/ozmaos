@@ -1,11 +1,13 @@
-# Ozma Browser · B1 Linux host preview
+# Ozma Browser · Linux host preview
 
 ![Ozma Browser home on Linux under Xvfb](home.png)
 
 This Rust desktop application embeds WebKitGTK. It opens one temporary web
-session with native navigation controls. WebKit runs page JavaScript in its
+session with up to 16 live tabs and native navigation controls. WebKit runs page JavaScript in its
 web process using JavaScriptCore. There is no Node runtime, shell command
 handler or JavaScript bridge to OzmaOS. The UI does not acquire broker grants.
+
+See the [browser and JavaScript DAG](plan/README.md) and the [first-wave results](plan/README.md#wave-1-results).
 
 ## Build and start
 
@@ -30,7 +32,14 @@ The browser refuses the WebKit sandbox-disable override.
 
 Use Ctrl+L to enter an address, Alt+Left/Right for history, Ctrl+R to reload
 or retry, Escape to stop, Alt+Home for the start page and Ctrl+Q to quit.
-The single-view preview blocks popups, downloads, file selection, permission
+Ctrl+T opens a tab, Ctrl+Page Up/Down cycles tabs and Ctrl+W closes the
+current tab (closing the last tab exits). Ctrl+Shift+T opens a fresh request
+for the last closed address. Up to eight committed HTTP(S) addresses, including
+query strings, are kept in memory until exit. Live tabs keep independent
+histories and share the temporary browsing context. Reopening does not
+restore forms, POST bodies, JavaScript state or previous history.
+
+The preview blocks popups, downloads, file selection, permission
 requests, authentication prompts and script dialogs. Sites requiring those
 features may not work. Network navigation uses WebKit's TLS validation.
 
@@ -58,11 +67,14 @@ system default browser.
 ```sh
 sh check.sh
 python3 -B tests/smoke.py "$PWD/target/release/ozma-browser"
+python3 -B tests/tabs.py "$PWD/target/release/ozma-browser" --output target/tabs.json
+./target/release/ozma-browser --profile-js > target/profile.json
+python3 -B plan/verify.py target
 xvfb-run -a dbus-run-session -- python3 -B verify_sandbox.py "$PWD/target/release/ozma-browser"
 ```
 
 On Linux x86-64 with WebKitGTK and JavaScriptCoreGTK 2.52.6 and GTK 3.24.41,
-the six Rust tests, Clippy, staged binary self-test and desktop entry checks
+the nine Rust tests, Clippy, staged binary self-test and desktop entry checks
 passed. Local X11/XTest runs observed a DOM event, Promise and fetch callback,
 the redirected URL, history, reload, rejection of typed `javascript:` URLs,
 home navigation, retry after a disconnected response, navigation after

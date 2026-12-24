@@ -1,0 +1,48 @@
+{
+  "source_sha256": "9771263a74981476244c6a5d63462daeb0589cf66aa5c9a8b8c214bd7645b55f",
+  "parity_minutes": 1440,
+  "iterations": 46080,
+  "warmup_iterations": 5760,
+  "batch_iterations": 5760,
+  "order": "alternating_jsc_first",
+  "attribution_iterations": 46080,
+  "scope": "Separate untimed passes (JSC then Rust). Owned call handles and UTF-8 payload bytes are proxies; PSS covers the shared process. No JS heap or allocation counts.",
+  "jsc": {
+    "batch_ns": [
+      7796392,
+      7554340,
+      7644980,
+      7899092,
+      7587770,
+      8056952,
+      8143144,
+      8044653
+    ],
+    "batch_checksum_fnv1a64": "1902af0e2390a665",
+    "attribution": {
+      "jsc_value_handles": 92160,
+      "output_bytes": 576000,
+      "process_pss_kib_before": 38491,
+      "process_pss_kib_after": 38490
+    }
+  },
+  "rust": {
+    "batch_ns": [
+      126090,
+      132131,
+      107461,
+      118900,
+      118941,
+      111631,
+      108580,
+      111411
+    ],
+    "batch_checksum_fnv1a64": "1902af0e2390a665",
+    "attribution": {
+      "jsc_value_handles": 0,
+      "output_bytes": 576000,
+      "process_pss_kib_before": 38492,
+      "process_pss_kib_after": 38492
+    }
+  }
+}
