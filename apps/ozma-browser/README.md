@@ -122,11 +122,12 @@ home navigation, retry after a disconnected response, navigation after
 terminating the test renderer, and a `noscript` request in page-JS-off mode.
 The independent renderer probe observed a different mount namespace,
 `Seccomp=2`, `NoNewPrivs=1` and a JavaScript callback. This is evidence for
-the tested host only. The OpenSSL loopback probe observed a ClientHello and
+the tested host only. See also the [private Wayland session](wayland/README.md)
+and [KVM guest with Ozma Core as PID 1](guest/README.md). The OpenSSL loopback probe observed a ClientHello and
 no HTTP request with an untrusted self-signed certificate, followed by successful
 navigation. A separate client that explicitly trusted the certificate received
 HTTP 204. The server may see a reset instead of a specific TLS alert. Public
-sites, other TLS failures, Wayland, comprehensive permission denial and OzmaOS
+sites, other TLS failures, production Wayland admission, comprehensive permission denial and OzmaOS
 image integration remain unqualified.
 
 Startup order matters: initializing the standalone JSC greeting context

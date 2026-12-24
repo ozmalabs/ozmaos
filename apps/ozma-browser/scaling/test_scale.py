@@ -23,9 +23,9 @@ VERSIONS = {
 }
 
 
-def valid(r, name, native=False):
-    sha = (json.loads((s.HERE.parent/'plan/results/native-admission.json').read_bytes())
-           ['input_elf_sha256'] if native else s.SHA)
+def valid(r, name, native=False, *, expected_sha=None):
+    sha = expected_sha or (json.loads((s.HERE.parent/'plan/results/native-admission.json').read_bytes())
+                           ['input_elf_sha256'] if native else s.SHA)
     if (r.get('engine') != name or 'abstention' in r or 'step' in r
             or r.get('version') != VERSIONS[name]
             or r.get('document_sha256') != hashlib.sha256(s.DOC).hexdigest()

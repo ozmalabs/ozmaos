@@ -242,3 +242,22 @@ PSS than Firefox through five tabs, then larger totals at 8, 12 and 16.
 All builds retained edits across 45 checks per session. Keep the two Ozma
 builds separate. [Desktop integration gates](../admission/desktop-gates.md)
 remain open for authenticated graphical authority, device and image testing.
+
+## Renderer memory and guest boot
+
+At 16 live tabs, [role attribution](../attribution/README.md) found 523,204 KiB
+more renderer PSS in Ozma than Firefox, offset by 200,363 KiB less outside
+the renderers. Anonymous memory accounted for most of the renderer difference.
+Procfs cannot distinguish JS, DOM, graphics or allocator ownership within it.
+The [cache model](../cache-study/README.md) gave inconsistent results. The
+[pressure setting](../renderer-study/README.md) reduced 16-tab tree PSS by
+40.4 and 43.4 MiB on replay. Neither change ships in the release.
+
+The [Wayland probe](../wayland/README.md) exercised a private headless Weston
+session. A separate [guest](../guest/README.md) booted the real Core PID 1 and
+forked Supervisor alongside an unprivileged Xvfb browser fixture in 2 GiB
+with no NIC. Two local builds of the final initramfs matched exactly. The
+renderer sandbox, loopback JS, 16 pristine tabs and JS-off case passed.
+This is development evidence only. B6 needs authenticated graphical grants,
+B7 needs a physical board and B8 still needs a managed desktop image and
+verified update/recovery. The companion fixture does not supply those grants.

@@ -1,0 +1,112 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -5,11 +5,12 @@
+ mod ui;
+
+ const USAGE: &str =
+-    "ozma-browser [--no-js] [--native-start] [--native-home] [--memory-budget-mib N] [URL]
++    "ozma-browser [--no-js] [--native-start] [--native-home] [--compact-cache] [--memory-budget-mib N] [URL]
+ Ozma Browser for Linux · ephemeral web session
+   --no-js                  Disable JavaScript in web content
+   --native-start           Request reviewed native formatting
+   --native-home            Show new Home tabs in GTK until navigation
++  --compact-cache          Experimental WebKit document viewer cache policy
+   --memory-budget-mib N    Reclaim inactive pristine Home views under pressure
+   --self-test              Check the owned JS operation without a display
+   --profile-js             Profile only the built-in greeting and emit JSON
+@@ -45,6 +46,7 @@
+     }
+     let mut native = false;
+     let mut native_home = false;
++    let mut compact_cache = false;
+     let mut javascript = true;
+     let mut initial = None;
+     let mut budget = None;
+@@ -58,6 +60,7 @@
+             }
+             "--native-start" => native = true,
+             "--native-home" if !native_home => native_home = true,
++            "--compact-cache" if !compact_cache => compact_cache = true,
+             "--memory-status" if !status => status = true,
+             "--memory-budget-mib" if budget.is_none() => {
+                 let limit = args
+@@ -76,7 +79,7 @@
+         }
+     }
+     if status {
+-        if initial.is_some() || budget.is_some() || !javascript || native_home {
++        if initial.is_some() || budget.is_some() || !javascript || native_home || compact_cache {
+             return Err(USAGE.into());
+         }
+         let kib = memory::tree_pss_kib().ok_or("Process tree memory unavailable")?;
+@@ -96,6 +99,7 @@
+         budget,
+         native,
+         native_home,
++        compact_cache,
+     )
+ }
+
+@@ -122,6 +126,8 @@
+             vec!["--memory-budget-mib", "16", "--memory-budget-mib", "32"],
+             vec!["--memory-status", "a.org"],
+             vec!["--memory-status", "--native-home"],
++            vec!["--memory-status", "--compact-cache"],
++            vec!["--compact-cache", "--compact-cache"],
+             vec!["--native-home", "--native-home"],
+             vec!["--native-home", "javascript:alert(1)"],
+             vec!["--profile-memory-format", "a.org"],
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -106,6 +106,7 @@
+ )]
+ unsafe extern "C" {
+     pub fn webkit_web_context_new_ephemeral() -> Obj;
++    pub fn webkit_web_context_set_cache_model(context: Obj, model: i32);
+     pub fn webkit_web_context_set_sandbox_enabled(context: Obj, enabled: i32);
+     pub fn webkit_web_context_get_sandbox_enabled(context: Obj) -> i32;
+     pub fn webkit_web_context_get_website_data_manager(context: Obj) -> Obj;
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -708,12 +708,17 @@
+     budget_mib: Option<u32>,
+     native_format: bool,
+     native_home: bool,
++    compact_cache: bool,
+ ) -> Result<(), String> {
+     unsafe {
+         if gtk_init_check(ptr::null_mut(), ptr::null_mut()) == 0 {
+             return Err("Cannot open a GTK display.".into());
+         }
+         let context = webkit_web_context_new_ephemeral();
++        if compact_cache {
++            const WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER: i32 = 0;
++            webkit_web_context_set_cache_model(context, WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
++        }
+         webkit_web_context_set_sandbox_enabled(context, 1);
+         if webkit_web_context_get_sandbox_enabled(context) == 0 {
+             g_object_unref(context);
+--- a/scaling/scale.py
++++ b/scaling/scale.py
+@@ -129,8 +129,9 @@
+     report = dict(engine=name, samples={}, version=c.version(name,binary))
+     if name=='ozma':
+         report['release_sha256'] = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
+-        expected_sha = (json.loads((HERE.parent/'plan/results/native-admission.json').read_bytes())
+-                        ['input_elf_sha256'] if native else SHA)
++        arm = Path(binary).name
++        expected_sha = json.loads((HERE.parent/'cache-study/results/builds.json').read_bytes())[arm]
++        report['arm'] = arm
+         if report['release_sha256'] != expected_sha:
+             raise RuntimeError('wrong build')
+         if native:
+@@ -140,6 +141,9 @@
+     args = {'ozma': ['--native-home'] if native else [], 'firefox':['-no-remote','-profile',str(profile)],
+             'chromium':[f'--user-data-dir={profile}','--no-first-run','--no-default-browser-check']}[name]
+     x = c.Display()
++    if name == 'ozma' and arm == 'candidate':
++        args.append('--compact-cache')
++    report['args'] = args
+     with c.ThreadingHTTPServer(('127.0.0.1',0), Handler) as server:
+         server.loads, server.results, server.target = [], [], expected(1,0)
+         threading.Thread(target=server.serve_forever,daemon=True).start()

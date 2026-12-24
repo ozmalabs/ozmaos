@@ -1,0 +1,10 @@
+{
+  "release": "d2ff1cd7f42114eaf95727da8c7ae9303af1d0812b78e89d976069f5674fa527",
+  "weston": "13.0.0-4build3",
+  "backend": "headless/pixman",
+  "runtime": "0700 owner socket",
+  "wrong_endpoint": "GTK refused",
+  "gui": "xdg toplevel, buffer commit, matching frame callback",
+  "loopback": "visible DOM POST matched",
+  "cleanup": "passed"
+}

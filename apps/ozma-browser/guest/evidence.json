@@ -1,0 +1,40 @@
+{
+  "scope": "Disposable Linux KVM guest, Xvfb, no NIC",
+  "ram_mib": 2048,
+  "vcpus": 2,
+  "kernel_sha256": "83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd",
+  "image_sha256": "b26f9503d64e03e27a94321734542ebc2ae482eefb239e2edd892236b9b45193",
+  "result": {
+    "sha256": "d2ff1cd7f42114eaf95727da8c7ae9303af1d0812b78e89d976069f5674fa527",
+    "kernel": "6.8.0-155-generic",
+    "uid": 1000,
+    "loopback_only": true,
+    "sandbox_fetch": true,
+    "native_home": true,
+    "js_off": true,
+    "ozmad_pid1_sha256": "ff976ef82d74478767249e8a42984eab3970a0ad5392f1d54ebfb3a7b7883055",
+    "supervisor_stable": true,
+    "health_socket_ready": true,
+    "home_tabs": [
+      1,
+      2,
+      16
+    ],
+    "home_pss_kib": [
+      [
+        146250,
+        146180,
+        147704
+      ],
+      [
+        125839,
+        125839,
+        127787
+      ]
+    ],
+    "distinct_renderer_mount": true,
+    "seccomp": 2,
+    "no_new_privs": 1,
+    "power_down": true
+  }
+}

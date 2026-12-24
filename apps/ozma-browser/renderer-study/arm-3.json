@@ -1,0 +1,165 @@
+{
+  "arm": "default",
+  "passed": true,
+  "elapsed_s": 57.328,
+  "result": {
+    "engine": "ozma",
+    "samples": {
+      "1": {
+        "processes": 8,
+        "pss_kib": 276594,
+        "rss_kib": 488812,
+        "missing_rollups": 0,
+        "complete": true,
+        "renderer_probe": {
+          "candidates": 1,
+          "seccomp_filter_and_no_new_privs": 1
+        }
+      },
+      "3": {
+        "processes": 20,
+        "pss_kib": 438370,
+        "rss_kib": 995620,
+        "missing_rollups": 0,
+        "complete": true,
+        "renderer_probe": {
+          "candidates": 3,
+          "seccomp_filter_and_no_new_privs": 3
+        }
+      },
+      "5": {
+        "processes": 32,
+        "pss_kib": 596262,
+        "rss_kib": 1499448,
+        "missing_rollups": 0,
+        "complete": true,
+        "renderer_probe": {
+          "candidates": 5,
+          "seccomp_filter_and_no_new_privs": 5
+        }
+      },
+      "8": {
+        "processes": 50,
+        "pss_kib": 821272,
+        "rss_kib": 2248280,
+        "missing_rollups": 0,
+        "complete": true,
+        "renderer_probe": {
+          "candidates": 8,
+          "seccomp_filter_and_no_new_privs": 8
+        }
+      },
+      "12": {
+        "processes": 74,
+        "pss_kib": 1123331,
+        "rss_kib": 3256040,
+        "missing_rollups": 0,
+        "complete": true,
+        "renderer_probe": {
+          "candidates": 12,
+          "seccomp_filter_and_no_new_privs": 12
+        }
+      },
+      "16": {
+        "processes": 98,
+        "pss_kib": 1418719,
+        "rss_kib": 4255460,
+        "missing_rollups": 0,
+        "complete": true,
+        "renderer_probe": {
+          "candidates": 16,
+          "seccomp_filter_and_no_new_privs": 16
+        }
+      }
+    },
+    "version": "0.1.0 (manifest), WebKitGTK 2.52.6",
+    "release_sha256": "e005eb5f73bc1faa882ad840e48382ce31b2518696b9cedad6bb2e73292075ed",
+    "native_home": true,
+    "cleanup": {
+      "exit_code": 0,
+      "descendants_remaining": 0
+    },
+    "loads": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ],
+    "results": [
+      "Ledger-1-0-12000-4000-18601777336-ok",
+      "Ledger-1-1-12000-4000-18601777338-ok",
+      "Ledger-2-0-12000-4000-18606438388-ok",
+      "Ledger-3-0-12000-4000-18605569212-ok",
+      "Ledger-2-1-12000-4000-18606438391-ok",
+      "Ledger-1-2-12000-4000-18601777340-ok",
+      "Ledger-3-1-12000-4000-18605569216-ok",
+      "Ledger-4-0-12000-4000-18607568752-ok",
+      "Ledger-5-0-12000-4000-18610070373-ok",
+      "Ledger-4-1-12000-4000-18607568757-ok",
+      "Ledger-3-2-12000-4000-18605569220-ok",
+      "Ledger-2-2-12000-4000-18606438394-ok",
+      "Ledger-1-3-12000-4000-18601777342-ok",
+      "Ledger-5-1-12000-4000-18610070379-ok",
+      "Ledger-6-0-12000-4000-18608608700-ok",
+      "Ledger-7-0-12000-4000-18613226690-ok",
+      "Ledger-8-0-12000-4000-18610580696-ok",
+      "Ledger-7-1-12000-4000-18613226698-ok",
+      "Ledger-6-1-12000-4000-18608608707-ok",
+      "Ledger-5-2-12000-4000-18610070385-ok",
+      "Ledger-4-2-12000-4000-18607568762-ok",
+      "Ledger-3-3-12000-4000-18605569224-ok",
+      "Ledger-2-3-12000-4000-18606438397-ok",
+      "Ledger-1-4-12000-4000-18601777344-ok",
+      "Ledger-8-1-12000-4000-18610580705-ok",
+      "Ledger-9-0-12000-4000-18614542162-ok",
+      "Ledger-10-0-12000-4000-18600172518-ok",
+      "Ledger-11-0-12000-4000-18600045097-ok",
+      "Ledger-12-0-12000-4000-18603636963-ok",
+      "Ledger-11-1-12000-4000-18600045109-ok",
+      "Ledger-10-1-12000-4000-18600172529-ok",
+      "Ledger-9-1-12000-4000-18614542172-ok",
+      "Ledger-8-2-12000-4000-18610580714-ok",
+      "Ledger-7-2-12000-4000-18613226706-ok",
+      "Ledger-6-2-12000-4000-18608608714-ok",
+      "Ledger-5-3-12000-4000-18610070391-ok",
+      "Ledger-4-3-12000-4000-18607568767-ok",
+      "Ledger-3-4-12000-4000-18605569228-ok",
+      "Ledger-2-4-12000-4000-18606438400-ok",
+      "Ledger-1-5-12000-4000-18601777346-ok",
+      "Ledger-12-1-12000-4000-18603636976-ok",
+      "Ledger-13-0-12000-4000-18600823321-ok",
+      "Ledger-14-0-12000-4000-18605164551-ok",
+      "Ledger-15-0-12000-4000-18603044825-ok",
+      "Ledger-16-0-12000-4000-18605323643-ok",
+      "Ledger-15-1-12000-4000-18603044841-ok",
+      "Ledger-14-1-12000-4000-18605164566-ok",
+      "Ledger-13-1-12000-4000-18600823335-ok",
+      "Ledger-12-2-12000-4000-18603636989-ok",
+      "Ledger-11-2-12000-4000-18600045121-ok",
+      "Ledger-10-2-12000-4000-18600172540-ok",
+      "Ledger-9-2-12000-4000-18614542182-ok",
+      "Ledger-8-3-12000-4000-18610580723-ok",
+      "Ledger-7-3-12000-4000-18613226714-ok",
+      "Ledger-6-3-12000-4000-18608608721-ok",
+      "Ledger-5-4-12000-4000-18610070397-ok",
+      "Ledger-4-4-12000-4000-18607568772-ok",
+      "Ledger-3-5-12000-4000-18605569232-ok",
+      "Ledger-2-5-12000-4000-18606438403-ok",
+      "Ledger-1-6-12000-4000-18601777348-ok",
+      "Ledger-16-1-12000-4000-18605323660-ok"
+    ],
+    "document_sha256": "5b26d5f1664122db3942ea55a880cba4d5e59ca27a8457022cdeefd423411910"
+  }
+}

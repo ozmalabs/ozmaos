@@ -1,0 +1,43 @@
+#!/bin/busybox sh
+# Companion boot fixture, independent of the Supervisor's authorization path.
+set -eu
+[ "$PPID" = 1 ] && [ -f /probe.py ] && [ -x /bin/ozmad ] || exit 1
+trap 'echo OZMA_GUEST_ABORT; poweroff -f' EXIT
+for i in $(seq 1 100); do
+    [ -d /sys/fs/cgroup/ozma-workloads ] && [ "$(cat /proc/1/comm)" = ozmad ] && break
+    sleep 0.1
+done
+test -d /sys/fs/cgroup/ozma-workloads
+test "$(cat /proc/1/comm)" = ozmad
+echo OZMA_CORE_SHA "$(sha256sum /proc/1/exe | cut -d ' ' -f 1)"
+mkdir -p /dev/shm /dev/pts /tmp /mnt /var/tmp /var/lib/dbus /var/lib/xkb /var/cache/fontconfig
+mount -t tmpfs tmpfs /dev/shm
+mount -t devpts devpts /dev/pts
+chmod 1777 /tmp /var/tmp /dev/shm
+chmod 700 /mnt
+chown 1000:1000 /mnt
+ip link set lo up
+tr -d '-' </proc/sys/kernel/random/uuid >/etc/machine-id
+ln -s /etc/machine-id /var/lib/dbus/machine-id
+export HOME=/mnt TMPDIR=/mnt XDG_RUNTIME_DIR=/mnt GDK_BACKEND=x11 LANG=C.UTF-8
+export NO_AT_BRIDGE=1 GIO_USE_VFS=local GSETTINGS_BACKEND=memory
+ulimit -c 0
+cd /mnt
+check_supervisor() {
+    test "$(cat /proc/1/comm)" = ozmad
+    for pid in $(cat /proc/1/task/1/children); do
+        if [ "$(cat /proc/$pid/comm)" = ozmad ]; then
+            cut -d ' ' -f 1,22 /proc/$pid/stat
+            return 0
+        fi
+    done
+    return 1
+}
+before=$(check_supervisor)
+test -n "$before"
+/usr/bin/setpriv --reuid=1000 --regid=1000 --clear-groups /usr/bin/dbus-run-session --config-file=/bus.conf -- /usr/bin/python3.12 -IB /probe.py
+test "$before" = "$(check_supervisor)"
+echo OZMA_CORE_STABLE
+echo OZMA_GUEST_PASS
+trap - EXIT
+poweroff -f

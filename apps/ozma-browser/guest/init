@@ -1,0 +1,19 @@
+#!/bin/busybox sh
+set -eu
+[ "$$" = 1 ] || exit 1
+export PATH=/bin:/usr/bin:/usr/sbin
+# Bubblewrap needs a pivotable root. The initial kernel rootfs cannot pivot.
+if [ "$#" = 0 ]; then
+    /bin/busybox mkdir /newroot
+    /bin/busybox mount -t tmpfs -o size=1200m tmpfs /newroot
+    /bin/busybox cp -a /bin /dev /etc /lib /lib64 /proc /sys /usr /init /*.py /bus.conf /newroot/
+    exec /bin/busybox switch_root /newroot /init ready
+fi
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+exec </dev/null >/dev/ttyS0 2>&1
+echo OZMA_GUEST_BOOT
+trap 'echo OZMA_GUEST_ABORT; poweroff -f' EXIT
+mkdir -p /var/lib/ozma /run
+/bin/core-probe &
+exec /bin/ozmad
