@@ -1,0 +1,93 @@
+{
+  "inactive_homes": 5,
+  "hold_seconds": 12,
+  "budget_mib": 1,
+  "order": [
+    "default",
+    "budget"
+  ],
+  "scope": "Browser and descendants; smaps_rollup totals in KiB.",
+  "default": {
+    "gui_passed": true,
+    "clean_exit": true,
+    "samples": [
+      {
+        "stage": "live pair",
+        "tabs": 2,
+        "processes": 14,
+        "pss_kib": 248249,
+        "rss_kib": 631036,
+        "missing_rollups": 0,
+        "complete": true
+      },
+      {
+        "stage": "inactive Homes",
+        "tabs": 8,
+        "processes": 50,
+        "pss_kib": 392795,
+        "rss_kib": 1776588,
+        "missing_rollups": 0,
+        "complete": true
+      },
+      {
+        "stage": "revisited pair",
+        "tabs": 8,
+        "processes": 50,
+        "pss_kib": 454372,
+        "rss_kib": 1845076,
+        "missing_rollups": 0,
+        "complete": true
+      }
+    ],
+    "step": "complete",
+    "residency": null,
+    "posts": 1,
+    "memory_complete": true
+  },
+  "budget": {
+    "gui_passed": true,
+    "clean_exit": true,
+    "samples": [
+      {
+        "stage": "live pair",
+        "tabs": 2,
+        "processes": 14,
+        "pss_kib": 234379,
+        "rss_kib": 633324,
+        "missing_rollups": 0,
+        "complete": true
+      },
+      {
+        "stage": "inactive Homes",
+        "tabs": 8,
+        "processes": 20,
+        "pss_kib": 286746,
+        "rss_kib": 842564,
+        "missing_rollups": 0,
+        "complete": true
+      },
+      {
+        "stage": "revisited pair",
+        "tabs": 8,
+        "processes": 50,
+        "pss_kib": 465671,
+        "rss_kib": 1848440,
+        "missing_rollups": 0,
+        "complete": true
+      }
+    ],
+    "step": "complete",
+    "residency": {
+      "suspended": 5,
+      "restored": 5
+    },
+    "posts": 1,
+    "memory_complete": true
+  },
+  "budget_minus_default_pss_kib": {
+    "live pair": -13870,
+    "inactive Homes": -106049,
+    "revisited pair": 11299
+  },
+  "passed": true
+}

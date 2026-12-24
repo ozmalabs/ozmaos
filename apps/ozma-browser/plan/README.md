@@ -56,7 +56,7 @@ four static candidates. No third-party page code was profiled or replaced.
 
 Run `python3 -B plan/verify.py` from the app directory to check the archived
 profile and memory evidence. See the [host commands](../README.md#host-evidence)
-for fresh measurements. B4–B8 remain unqualified.
+for fresh measurements. See below for the subsequent Wave 2 host results.
 
 ## Wave 2 scope and reproduction
 
@@ -79,3 +79,29 @@ and session revocation. A fifth tested owner-specific shutdown with a simulated
 backend. Only Health was authorized. **B6 graphical admission remains blocked**
 because the host lacks supported display/session grants and verified isolated
 launch and teardown. No boot, hardware or image qualification follows.
+
+## Wave 2 results
+
+**B4 and B5 passed their bounded Linux host checks. B6 is partial.** B7 can
+now test hardware; B8 still requires B6 and B7. No default changed. The
+release build passed 16 Rust tests, the prior tab and sandbox probes and the
+JS-off and renderer recovery cases. `python3 -B plan/verify_wave2.py` checks
+the archived reports; `python3 -B plan/test_wave2.py` exercises refusals.
+
+The [formatter profile](results/formatter.json) matched 4,096 inputs. Median
+time per 4,096-call batch was 6.736 ms in JSC including the bridge and 0.250 ms
+in Rust. This is an operation measurement, not a browser speed estimate.
+
+| Order | Default PSS with five inactive Homes | Budget PSS | Difference | Budget minus default after all sites live |
+|---|---:|---:|---:|---:|
+| [Default then budget](results/pressure-ab.json) | 392,795 KiB | 286,746 KiB | −27.0% | +11,299 KiB |
+| [Budget then default](results/pressure-ba.json) | 438,839 KiB | 280,890 KiB | −36.0% | −976 KiB |
+
+Both budget arms suspended and restored five Home views. All four sessions
+preserved the probe state, submitted exactly one POST and exited cleanly.
+The negative test observed zero suspensions after a website visit followed
+by Home. Its unbudgeted control required address navigation to revisit the
+site, so it does not establish Back restoration across that transition.
+Savings apply only during the controlled inactive-Home interval. Initial
+PSS also varied between arms. There is no demonstrated saving for eight
+live sites and no measured benefit for arbitrary website eviction.

@@ -7,7 +7,8 @@ session with up to 16 live tabs and native navigation controls. WebKit runs page
 web process using JavaScriptCore. There is no Node runtime, shell command
 handler or JavaScript bridge to OzmaOS. The UI does not acquire broker grants.
 
-See the [browser and JavaScript DAG](plan/README.md) and the [first-wave results](plan/README.md#wave-1-results).
+See the [browser and JavaScript DAG](plan/README.md), [first-wave results](plan/README.md#wave-1-results)
+and [pressure and admission results](plan/README.md#wave-2-results).
 
 ## Build and start
 
@@ -91,7 +92,7 @@ xvfb-run -a dbus-run-session -- python3 -B verify_sandbox.py "$PWD/target/releas
 ```
 
 On Linux x86-64 with WebKitGTK and JavaScriptCoreGTK 2.52.6 and GTK 3.24.41,
-the nine Rust tests, Clippy, staged binary self-test and desktop entry checks
+the Rust tests, Clippy, staged binary self-test and desktop entry checks
 passed. Local X11/XTest runs observed a DOM event, Promise and fetch callback,
 the redirected URL, history, reload, rejection of typed `javascript:` URLs,
 home navigation, retry after a disconnected response, navigation after

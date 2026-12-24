@@ -1,0 +1,36 @@
+{
+  "source_sha256": "d589128ced457b5d645289af63209b83c3bad14398e25e2c65203acabf4a148a",
+  "checks": {
+    "graph_sha256": "b38a54df5b8c0e14c52a68fd08f07609669e52e601d4298d16380a34d87a16dd",
+    "parity_cases": 4096,
+    "batch_checksum_fnv1a64": "692a24bae425684f"
+  },
+  "batches": 8,
+  "batch_iterations": 4096,
+  "warmup_iterations": 4096,
+  "order": "alternating_jsc_first",
+  "timing": {
+    "jsc_setup_ns": 3408432,
+    "jsc_batch_ns": [
+      6615253,
+      7873541,
+      7949202,
+      8171373,
+      6856595,
+      6478142,
+      6152150,
+      6039370
+    ],
+    "rust_batch_ns": [
+      249432,
+      256502,
+      291852,
+      302482,
+      244042,
+      242172,
+      245592,
+      249781
+    ]
+  },
+  "limitations": "Synthetic KiB inputs; sampled parity. Setup includes source verification and context creation. Warm calls include output ownership, checksum and drop; JSC includes the number/string bridge and two owned value handles per call. No isolated JS execution cost, browser performance or memory savings measured."
+}

@@ -1,0 +1,93 @@
+{
+  "inactive_homes": 5,
+  "hold_seconds": 12,
+  "budget_mib": 1,
+  "order": [
+    "budget",
+    "default"
+  ],
+  "scope": "Browser and descendants; smaps_rollup totals in KiB.",
+  "budget": {
+    "gui_passed": true,
+    "clean_exit": true,
+    "samples": [
+      {
+        "stage": "live pair",
+        "tabs": 2,
+        "processes": 14,
+        "pss_kib": 236289,
+        "rss_kib": 633280,
+        "missing_rollups": 0,
+        "complete": true
+      },
+      {
+        "stage": "inactive Homes",
+        "tabs": 8,
+        "processes": 20,
+        "pss_kib": 280890,
+        "rss_kib": 842528,
+        "missing_rollups": 0,
+        "complete": true
+      },
+      {
+        "stage": "revisited pair",
+        "tabs": 8,
+        "processes": 50,
+        "pss_kib": 458693,
+        "rss_kib": 1847548,
+        "missing_rollups": 0,
+        "complete": true
+      }
+    ],
+    "step": "complete",
+    "residency": {
+      "suspended": 5,
+      "restored": 5
+    },
+    "posts": 1,
+    "memory_complete": true
+  },
+  "default": {
+    "gui_passed": true,
+    "clean_exit": true,
+    "samples": [
+      {
+        "stage": "live pair",
+        "tabs": 2,
+        "processes": 14,
+        "pss_kib": 231982,
+        "rss_kib": 631692,
+        "missing_rollups": 0,
+        "complete": true
+      },
+      {
+        "stage": "inactive Homes",
+        "tabs": 8,
+        "processes": 50,
+        "pss_kib": 438839,
+        "rss_kib": 1777260,
+        "missing_rollups": 0,
+        "complete": true
+      },
+      {
+        "stage": "revisited pair",
+        "tabs": 8,
+        "processes": 50,
+        "pss_kib": 459669,
+        "rss_kib": 1845312,
+        "missing_rollups": 0,
+        "complete": true
+      }
+    ],
+    "step": "complete",
+    "residency": null,
+    "posts": 1,
+    "memory_complete": true
+  },
+  "budget_minus_default_pss_kib": {
+    "live pair": 4307,
+    "inactive Homes": -157949,
+    "revisited pair": -976
+  },
+  "passed": true
+}

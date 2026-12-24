@@ -3,6 +3,7 @@
 set -eu
 cd "$(dirname "$0")"
 python3 -B plan/check.py
+python3 -B plan/test_wave2.py
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
