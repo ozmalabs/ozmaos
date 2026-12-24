@@ -35,7 +35,9 @@ bus configuration, X11 and memory helpers and HTML document. Hashes identify
 the launch files, not entire dependency installations. Missing or changed
 inputs stop preflight. Firefox and Chrome versions come from `--version`.
 
-Verify the recorded run without launching browsers:
+Verify the recorded run without installing or launching browsers. This checks
+the helper files and document, and compares each archived binary digest to
+its pin. Fresh capture additionally checks the local executables themselves.
 
 ```sh
 python3 -B validate.py raw.jsonl

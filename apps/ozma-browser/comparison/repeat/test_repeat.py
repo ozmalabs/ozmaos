@@ -33,6 +33,8 @@ class Checks(unittest.TestCase):
                 validate(rows)
 
     def test_missing_binary(self):
+        with patch('capture.os.access', return_value=False):
+            self.assertEqual(summarize(self.path), json.loads((HERE/'summary.json').read_text()))
         with patch('capture.os.access', return_value=False), self.assertRaises(ValueError):
             capture.preflight()
 

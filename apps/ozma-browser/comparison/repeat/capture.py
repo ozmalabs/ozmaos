@@ -37,12 +37,16 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def preflight():
+def check_sources():
     for path, expected in INPUTS.items():
         if digest(control.HERE/path) != expected:
             raise ValueError('changed input: ' + path)
     if hashlib.sha256(control.DOC).hexdigest() != DOC:
         raise ValueError('changed document')
+
+
+def preflight():
+    check_sources()
     for key, (_, path, _, expected) in BUILDS.items():
         if not os.access(path, os.X_OK) or digest(path) != expected:
             raise ValueError('missing or changed executable: ' + key)

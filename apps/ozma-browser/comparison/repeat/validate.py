@@ -2,7 +2,7 @@ import json
 from statistics import median
 import sys
 
-from capture import BUILDS, DOC, HERE, ORDERS, control, digest, preflight
+from capture import BUILDS, DOC, HERE, ORDERS, control, digest, check_sources
 
 RESULTS = ['Done-1-2048-1399559695-ok', 'Done-2-2048-1395597926-ok',
            'Done-3-2048-1396965122-ok']
@@ -69,7 +69,7 @@ def validate(rows):
 
 
 def summarize(path):
-    preflight()
+    check_sources()
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     return dict(raw_sha256=digest(path), orders=list(ORDERS), pss_kib=validate(rows))
 
