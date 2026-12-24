@@ -135,3 +135,20 @@ access, real session revocation and cleanup, physical device results and an imag
 Run `python3 -B plan/verify_wave3.py` from the app directory to cross-check
 saved release identities, controls and host evidence. Reproduction commands
 and host requirements are in each linked study.
+
+### B7.3 · Local page controls
+
+The [comparison](../comparison/README.md) exercised the same loopback DOM
+and Promise workload. The available Chromium-family executable identified
+itself as Google Chrome for Testing. Keep unbranded Chromium coverage open.
+
+| Browser | One tab, tree PSS | Three tabs, tree PSS |
+|---|---:|---:|
+| Ozma Browser 0.1.0 / WebKitGTK 2.52.6 | 239.5 MiB | 338.6 MiB |
+| Firefox 146.0.1 | 431.1 MiB | 500.3 MiB |
+| Google Chrome for Testing 159.0.8154.6 | 497.7 MiB | 716.0 MiB |
+
+Each browser produced the expected page results at both milestones. All six
+samples had complete process rollups. These are snapshots of one run per
+browser, not peak measurements or evidence that a specific JS operation
+caused the differences. Browser features and process models differ.

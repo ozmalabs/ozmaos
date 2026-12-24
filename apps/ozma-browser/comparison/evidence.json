@@ -1,0 +1,132 @@
+{
+  "document_sha256": "04c78bf17b0d5035dac7f23710c5288542a73653bf8ca91ff4f7090fff500108",
+  "runs": [
+    {
+      "engine": "ozma",
+      "version": "0.1.0 (manifest), WebKitGTK 2.52.6",
+      "samples": {
+        "1": {
+          "processes": 8,
+          "pss_kib": 245257,
+          "rss_kib": 452752,
+          "missing_rollups": 0,
+          "complete": true,
+          "renderer_probe": {
+            "candidates": 1,
+            "seccomp_filter_and_no_new_privs": 1
+          }
+        },
+        "3": {
+          "processes": 20,
+          "pss_kib": 346730,
+          "rss_kib": 890284,
+          "missing_rollups": 0,
+          "complete": true,
+          "renderer_probe": {
+            "candidates": 3,
+            "seccomp_filter_and_no_new_privs": 3
+          }
+        }
+      },
+      "release_sha256": "8937661339fe15f9eb23e268d4f06016d9f5949e147b71450cf0dea95005e9cb",
+      "cleanup": {
+        "exit_code": 0,
+        "descendants_remaining": 0
+      },
+      "loads": [
+        1,
+        2,
+        3
+      ],
+      "results": [
+        "Done-1-2048-1399559695-ok",
+        "Done-2-2048-1395597926-ok",
+        "Done-3-2048-1396965122-ok"
+      ]
+    },
+    {
+      "engine": "firefox",
+      "version": "Mozilla Firefox 146.0.1",
+      "samples": {
+        "1": {
+          "processes": 7,
+          "pss_kib": 441412,
+          "rss_kib": 764460,
+          "missing_rollups": 0,
+          "complete": true,
+          "renderer_probe": {
+            "candidates": 1,
+            "seccomp_filter_and_no_new_privs": 1
+          }
+        },
+        "3": {
+          "processes": 10,
+          "pss_kib": 512257,
+          "rss_kib": 1107628,
+          "missing_rollups": 0,
+          "complete": true,
+          "renderer_probe": {
+            "candidates": 3,
+            "seccomp_filter_and_no_new_privs": 3
+          }
+        }
+      },
+      "cleanup": {
+        "exit_code": 0,
+        "descendants_remaining": 0
+      },
+      "loads": [
+        1,
+        2,
+        3
+      ],
+      "results": [
+        "Done-1-2048-1399559695-ok",
+        "Done-2-2048-1395597926-ok",
+        "Done-3-2048-1396965122-ok"
+      ]
+    },
+    {
+      "engine": "chromium",
+      "version": "Google Chrome for Testing 159.0.8154.6",
+      "samples": {
+        "1": {
+          "processes": 14,
+          "pss_kib": 509614,
+          "rss_kib": 1474068,
+          "missing_rollups": 0,
+          "complete": true,
+          "renderer_probe": {
+            "candidates": 5,
+            "seccomp_filter_and_no_new_privs": 5
+          }
+        },
+        "3": {
+          "processes": 20,
+          "pss_kib": 733196,
+          "rss_kib": 2342000,
+          "missing_rollups": 0,
+          "complete": true,
+          "renderer_probe": {
+            "candidates": 11,
+            "seccomp_filter_and_no_new_privs": 11
+          }
+        }
+      },
+      "cleanup": {
+        "exit_code": 0,
+        "descendants_remaining": 0
+      },
+      "loads": [
+        1,
+        2,
+        3
+      ],
+      "results": [
+        "Done-1-2048-1399559695-ok",
+        "Done-2-2048-1395597926-ok",
+        "Done-3-2048-1396965122-ok"
+      ]
+    }
+  ]
+}

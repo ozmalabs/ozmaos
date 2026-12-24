@@ -8,7 +8,8 @@ web process using JavaScriptCore. There is no Node runtime, shell command
 handler or JavaScript bridge to OzmaOS. The UI does not acquire broker grants.
 
 See the [browser and JavaScript DAG](plan/README.md), [first-wave results](plan/README.md#wave-1-results)
-and [pressure and admission results](plan/README.md#wave-2-results).
+[pressure and admission results](plan/README.md#wave-2-results), and
+[constrained Linux host trials](plan/README.md#wave-3-host-results).
 
 ## Build and start
 
