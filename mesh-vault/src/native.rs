@@ -273,6 +273,41 @@ impl Native {
         Ok(())
     }
 
+    /// Offline maintenance: replace the vault and all version keys together.
+    /// Retains revision numbers, history and tombstones. Requires a trusted
+    /// complete source and external coordination of replicas and backups.
+    pub fn rotate_keys(&mut self, passphrase: Secret) -> Result<u64> {
+        self.store.check()?;
+        let old = self.root.as_ref().ok_or(Error::Locked)?;
+        self.header.check(&self.conn)?;
+        let next = random(32)?;
+        let (salt, wrapped) = wrap(&self.scope, passphrase, &next)?;
+        self.store.check()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db)?;
+        self.header.check(&tx)?;
+        let count = rotate_rows(&tx, &self.scope, old, &next)?;
+        if tx
+            .execute(
+                "UPDATE vault SET salt=?1,wrapped=?2 WHERE id=1",
+                params![salt, wrapped],
+            )
+            .map_err(db)?
+            != 1
+        {
+            return Err(Error::Unavailable);
+        }
+        if tx.commit().is_err() {
+            self.root = None;
+            return Err(Error::OutcomeUnknown);
+        }
+        self.root = Some(next);
+        self.header = Header { salt, wrapped };
+        Ok(count)
+    }
+
     fn check(&self, key: &Reference) -> Result<()> {
         self.root.as_ref().ok_or(Error::Locked)?;
         if key
@@ -333,6 +368,74 @@ impl Native {
         tx.commit().map_err(|_| Error::OutcomeUnknown)?;
         Ok(rev)
     }
+}
+
+fn rotate_rows(tx: &Connection, scope: &str, old: &[u8], next: &[u8]) -> Result<u64> {
+    // Keyset pagination avoids retaining a vault's contents in memory or
+    // mutating a table while a SELECT cursor is still stepping through it.
+    let mut read=tx.prepare("SELECT item,rev,wrapped,payload FROM versions WHERE (item,rev)>(?1,?2) ORDER BY item,rev LIMIT 1").map_err(db)?;
+    let mut write = tx
+        .prepare("UPDATE versions SET wrapped=?1,payload=?2 WHERE item=?3 AND rev=?4")
+        .map_err(db)?;
+    let expected: u64 = tx
+        .query_row("SELECT count(*) FROM versions", [], |r| r.get(0))
+        .map_err(db)?;
+    let (mut item, mut revision, mut retired, mut count) = (String::new(), 0u64, false, 0u64);
+    while let Some((name, rev, wrapped, payload)) = read
+        .query_row(params![item, revision], |row| {
+            let name = row.get_ref(0)?.as_str()?;
+            let wrapped = row.get_ref(2)?.as_blob()?;
+            let payload = row.get_ref(3)?.as_blob()?;
+            if name.len() > MAX_SECRET
+                || wrapped.len() != 32 + OVERHEAD
+                || !(OVERHEAD..=MAX_SECRET + OVERHEAD).contains(&payload.len())
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok((
+                name.to_owned(),
+                row.get::<_, u64>(1)?,
+                wrapped.to_vec(),
+                payload.to_vec(),
+            ))
+        })
+        .optional()
+        .map_err(db)?
+    {
+        let key = Reference::parse(&name)?;
+        if name
+            .strip_prefix("vault://")
+            .and_then(|s| s.split('/').next())
+            != scope.rsplit('/').next()
+            || (name == item && (retired || rev != revision + 1))
+            || (name != item && rev != 1)
+        {
+            return Err(Error::Denied);
+        }
+        let aad = context(scope, &key, rev);
+        let key_context = format!("{aad}|key");
+        let value_context = format!("{aad}|value");
+        let previous = unseal(old, &key_context, &wrapped)?;
+        let data = unseal(&previous, &value_context, &payload)?;
+        let fresh = random(32)?;
+        let replacement = seal(next, &key_context, &fresh)?;
+        let encrypted = seal(&fresh, &value_context, &data)?;
+        if write
+            .execute(params![replacement, encrypted, name, rev])
+            .map_err(db)?
+            != 1
+        {
+            return Err(Error::Unavailable);
+        }
+        retired = data.is_empty();
+        item = name;
+        revision = rev;
+        count += 1;
+    }
+    if count != expected {
+        return Err(Error::Denied);
+    }
+    Ok(count)
 }
 
 fn context(scope: &str, key: &Reference, rev: u64) -> String {

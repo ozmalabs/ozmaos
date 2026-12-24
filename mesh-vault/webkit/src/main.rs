@@ -1,0 +1,212 @@
+//! Fixed in-memory pages only. No renderer bridge or vault operations.
+use ozma_mesh_vault::destination::{check, Document};
+use std::cell::Cell;
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
+use std::ptr::null_mut;
+
+const ORIGIN: &str = "https://trial.invalid";
+const ACTION: &str = "https://trial.invalid/submit";
+const PAGES: [&CStr; 2] = [c"https://trial.invalid/a", c"https://trial.invalid/b"];
+
+// URI and generation derive from live events. The caller labels the TLS
+// source; action, frame, mixed content and opacity are always fixtures.
+fn accepted(pending: u64, current: u64, uri: &str, tls_verified: bool) -> bool {
+    check(
+        ORIGIN,
+        pending,
+        Document {
+            committed: uri,
+            action: ACTION,
+            generation: current,
+            main_frame: true,
+            tls_verified,
+            mixed_content: false,
+            opaque: false,
+        },
+    )
+    .is_ok()
+}
+
+type Ptr = *mut c_void;
+#[link(name = "libgtk-3.so.0", kind = "dylib", modifiers = "+verbatim")]
+extern "C" {
+    fn gtk_init_check(argc: Ptr, argv: Ptr) -> c_int;
+    fn gtk_main();
+    fn gtk_main_quit();
+    fn gtk_window_new(kind: c_int) -> Ptr;
+    fn gtk_container_add(container: Ptr, child: Ptr);
+    fn gtk_widget_show_all(widget: Ptr);
+    fn gtk_widget_destroy(widget: Ptr);
+}
+#[link(name = "libgobject-2.0.so.0", kind = "dylib", modifiers = "+verbatim")]
+extern "C" {
+    fn g_object_unref(object: Ptr);
+    fn g_signal_connect_data(
+        object: Ptr,
+        signal: *const c_char,
+        callback: unsafe extern "C" fn(Ptr, c_int, Ptr),
+        data: Ptr,
+        destroy: Ptr,
+        flags: c_uint,
+    ) -> std::ffi::c_ulong;
+}
+#[link(
+    name = "libwebkit2gtk-4.1.so.0",
+    kind = "dylib",
+    modifiers = "+verbatim"
+)]
+extern "C" {
+    fn webkit_web_context_new_ephemeral() -> Ptr;
+    fn webkit_web_context_set_sandbox_enabled(context: Ptr, enabled: c_int);
+    fn webkit_web_context_get_sandbox_enabled(context: Ptr) -> c_int;
+    fn webkit_web_view_new_with_context(context: Ptr) -> Ptr;
+    fn webkit_web_view_is_ephemeral(view: Ptr) -> c_int;
+    fn webkit_web_view_get_settings(view: Ptr) -> Ptr;
+    fn webkit_settings_set_enable_javascript(settings: Ptr, enabled: c_int);
+    fn webkit_web_view_load_html(view: Ptr, html: *const c_char, base: *const c_char);
+    fn webkit_web_view_get_uri(view: Ptr) -> *const c_char;
+    fn webkit_web_view_get_tls_info(view: Ptr, certificate: *mut Ptr, errors: *mut c_uint)
+        -> c_int;
+}
+
+#[derive(Copy, Clone, Default)]
+struct Trial {
+    generation: u64,
+    pending: Option<u64>,
+    committed: bool,
+}
+
+impl Trial {
+    fn started(&mut self) {
+        self.generation = self.generation.checked_add(1).unwrap();
+        self.committed = false;
+    }
+
+    fn pending_valid(&self) -> bool {
+        self.committed && self.pending == Some(self.generation)
+    }
+}
+
+thread_local! { static STATE: Cell<Trial> = Cell::default(); }
+
+// GTK dispatches this signal on the main thread. Fail closed on unexpected
+// sequences; a failed assertion in this C callback aborts the trial.
+unsafe extern "C" fn load_changed(view: Ptr, event: c_int, _: Ptr) {
+    let mut state = STATE.get();
+    match event {
+        0 => {
+            // WEBKIT_LOAD_STARTED
+            state.started();
+            assert!(!state.pending_valid());
+            println!(
+                "observed: started generation={} pending_valid=false",
+                state.generation
+            );
+        }
+        2 => {
+            // WEBKIT_LOAD_COMMITTED
+            assert!(!state.committed);
+            let uri = webkit_web_view_get_uri(view);
+            assert!(!uri.is_null());
+            let uri = CStr::from_ptr(uri);
+            assert_eq!(uri, PAGES[state.generation as usize - 1]);
+            let uri = uri.to_str().unwrap();
+            let mut cert = null_mut();
+            let mut errors = 0;
+            let info = webkit_web_view_get_tls_info(view, &mut cert, &mut errors) != 0;
+            let verified = info && !cert.is_null() && errors == 0;
+            assert!(
+                !verified,
+                "in-memory document unexpectedly has TLS evidence"
+            );
+            let current = state.generation;
+            assert!(!accepted(current, current, uri, verified));
+            println!("observed: committed {uri} tls_info={info}; policy: denied");
+            state.committed = true;
+            // Flip only TLS for the positive control, then vary only generation.
+            assert!(accepted(current, current, uri, true));
+            if let Some(old) = state.pending {
+                assert!(!state.pending_valid());
+                assert!(!accepted(old, current, uri, true));
+                println!(
+                    "synthetic verified TLS: current accepted, pending generation {old} denied"
+                );
+            } else {
+                state.pending = Some(current);
+                assert!(state.pending_valid());
+                println!("synthetic verified TLS: staged mock approval generation {current}");
+            }
+        }
+        3 => {
+            // WEBKIT_LOAD_FINISHED
+            assert!(state.committed);
+            gtk_main_quit();
+        }
+        _ => panic!("unexpected redirect or load event"),
+    }
+    STATE.set(state);
+}
+
+fn main() {
+    assert!(std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").is_none());
+    // All GTK objects stay on this thread. The window owns the floating view;
+    // signal arguments and TLS certificate are borrowed only during callbacks.
+    unsafe {
+        assert_ne!(gtk_init_check(null_mut(), null_mut()), 0);
+        let context = webkit_web_context_new_ephemeral();
+        assert!(!context.is_null());
+        webkit_web_context_set_sandbox_enabled(context, 1);
+        assert_ne!(webkit_web_context_get_sandbox_enabled(context), 0);
+        let view = webkit_web_view_new_with_context(context);
+        assert!(!view.is_null());
+        assert_ne!(webkit_web_view_is_ephemeral(view), 0);
+        webkit_settings_set_enable_javascript(webkit_web_view_get_settings(view), 0);
+        let window = gtk_window_new(0);
+        gtk_container_add(window, view);
+        gtk_widget_show_all(window);
+        assert_ne!(
+            g_signal_connect_data(
+                view,
+                c"load-changed".as_ptr(),
+                load_changed,
+                null_mut(),
+                null_mut(),
+                0
+            ),
+            0
+        );
+        for (page, html) in PAGES.into_iter().zip([c"<p>First</p>", c"<p>Second</p>"]) {
+            webkit_web_view_load_html(view, html.as_ptr(), page.as_ptr());
+            gtk_main();
+        }
+        assert_eq!(STATE.get().generation, 2);
+        assert_eq!(STATE.get().pending, Some(1));
+        gtk_widget_destroy(window);
+        g_object_unref(context);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn independent_policy_gates() {
+        let uri = PAGES[1].to_str().unwrap();
+        assert!(accepted(2, 2, uri, true));
+        assert!(!accepted(1, 2, uri, true));
+        assert!(!accepted(2, 2, uri, false));
+    }
+    #[test]
+    fn invalid_even_before_new_commit() {
+        let mut state = Trial {
+            generation: 1,
+            pending: Some(1),
+            committed: true,
+        };
+        assert!(state.pending_valid());
+        state.started();
+        assert!(!state.pending_valid());
+        state.committed = true;
+        assert!(!state.pending_valid());
+    }
+}

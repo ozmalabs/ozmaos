@@ -1,5 +1,6 @@
-//! One disposable broker with five children. Fixed synthetic data only.
+//! One disposable broker with seven children. Fixed synthetic data only.
 mod admission;
+mod restricted;
 use ozma_mesh_vault::{
     broker::*,
     channel::Channel,
@@ -91,7 +92,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = UnixListener::bind(dir.path().join("broker.sock"))?;
     listener.set_nonblocking(true)?;
     let client = std::env::current_exe()?.with_file_name("client");
-    let mut admission = admission::Trial::new(digest(&File::open(&client)?)?)?;
+    let initial = digest(&File::open(&client)?)?;
+    let mut app = admission::Trial::new(admission::APP, initial)?;
+    let mut workload = admission::Trial::new(admission::WORKLOAD, initial)?;
+    let mut ai = admission::Trial::new(admission::AI, initial)?;
     let provider = Native::create(
         &dir.path().join("store"),
         "mesh/team/demo",
@@ -99,14 +103,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let mut broker = Broker::new(provider, "mesh", "team", "demo")?;
     let mut authority = SessionAuthority::new(SessionRegistry::default());
-    for (i, mode) in ["create", "unbound", "ungranted", "logout", "read"]
-        .iter()
-        .copied()
-        .enumerate()
+    for (i, mode) in [
+        "create",
+        "unbound",
+        "ungranted",
+        "logout",
+        "read",
+        "workload",
+        "ai",
+    ]
+    .iter()
+    .copied()
+    .enumerate()
     {
         // Resolve once per launch. A path replacement cannot redirect exec after verification.
         let executable = File::open(&client)?;
         let app_digest = digest(&executable)?;
+        let admission = match mode {
+            "workload" => &mut workload,
+            "ai" => &mut ai,
+            _ => &mut app,
+        };
         let launch = admission.authorize(app_digest, random(), i)?;
         let context = launch.context;
         let mut child = Guard(
@@ -134,86 +151,96 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .bind_verified(credentials, context.clone(), launch.operations)
                 .map_err(|_| "bind failed")?;
         }
-        let binding = Binding {
-            mesh: "mesh".into(),
-            tenant: "team".into(),
-            principal: context.owner.clone(),
-            device: "local".into(),
-            session_generation: i as u64 + 1,
-            app_digest,
-            instance: random(),
-            destination_id: [1; 16],
-            item: Reference::parse("vault://demo/i")?,
-            purpose: "demo-use".into(),
-            audience: "fixture".into(),
-            destination_generation: 1,
-            action: if mode == "create" {
-                Action::Create
-            } else {
-                Action::Deliver(1)
-            },
-        };
-        // Session liveness alone never authorizes vault use. Separate trial policy.
         broker.revoke_all();
-        if !matches!(mode, "unbound" | "ungranted") {
-            broker.install(vec![Grant {
-                binding: binding.clone(),
-                expires: deadline,
-            }])?;
-        }
-        let mut channel = Channel::default();
-        if !current(&mut authority, credentials, &context) {
-            assert_eq!(mode, "unbound");
-            send(&mut stream, b"denied")?;
-            // Drain the bounded synthetic client request before close.
-            recv(&mut stream)?;
-        } else {
-            let frame = recv(&mut stream)?;
-            let decision = channel.begin(&mut broker, &binding, true, &frame);
-            if mode == "ungranted" {
-                assert!(decision.is_err());
-                send(&mut stream, b"denied")?;
-            } else {
-                send(&mut stream, decision?.as_bytes())?;
-                if mode == "logout" {
-                    authority
-                        .revoke_session(&context.session)
-                        .map_err(|_| "logout failed")?;
-                    broker.revoke_all();
-                }
-                let consume = recv(&mut stream)?;
-                let live = current(
+        if launch.app_id != admission::APP {
+            restricted::run(&mut stream, &launch.app_id, deadline, |stream| {
+                Ok(current(
                     &mut authority,
-                    peer(&stream, &child.0, app_digest)?,
+                    peer(stream, &child.0, app_digest)?,
                     &context,
-                );
-                if !live {
-                    assert_eq!(mode, "logout");
-                    channel.close(&mut broker);
+                ))
+            })?;
+        } else {
+            let binding = Binding {
+                mesh: "mesh".into(),
+                tenant: "team".into(),
+                principal: context.owner.clone(),
+                device: "local".into(),
+                session_generation: i as u64 + 1,
+                app_digest,
+                instance: random(),
+                destination_id: [1; 16],
+                item: Reference::parse("vault://demo/i")?,
+                purpose: "demo-use".into(),
+                audience: "fixture".into(),
+                destination_generation: 1,
+                action: if mode == "create" {
+                    Action::Create
+                } else {
+                    Action::Deliver(1)
+                },
+            };
+            // Session liveness alone never authorizes vault use. Separate trial policy.
+            if !matches!(mode, "unbound" | "ungranted") {
+                broker.install(vec![Grant {
+                    binding: binding.clone(),
+                    expires: deadline,
+                }])?;
+            }
+            let mut channel = Channel::default();
+            if !current(&mut authority, credentials, &context) {
+                assert_eq!(mode, "unbound");
+                send(&mut stream, b"denied")?;
+                // Drain the bounded synthetic client request before close.
+                recv(&mut stream)?;
+            } else {
+                let frame = recv(&mut stream)?;
+                let decision = channel.begin(&mut broker, &binding, true, &frame);
+                if mode == "ungranted" {
+                    assert!(decision.is_err());
                     send(&mut stream, b"denied")?;
                 } else {
-                    let input = if mode == "create" {
-                        Some(Secret::new(b"fixture-only".to_vec())?)
-                    } else {
-                        None
-                    };
-                    match channel.finish(&mut broker, &binding, true, &consume, input)? {
-                        Outcome::Written(1) if mode == "create" => {}
-                        Outcome::Delivered(value)
-                            if mode == "read" && value.expose() == b"fixture-only" => {}
-                        _ => return Err("unexpected outcome".into()),
+                    send(&mut stream, decision?.as_bytes())?;
+                    if mode == "logout" {
+                        authority
+                            .revoke_session(&context.session)
+                            .map_err(|_| "logout failed")?;
+                        broker.revoke_all();
                     }
-                    send(&mut stream, b"verified")?;
-                    let replay = recv(&mut stream)?;
-                    assert!(channel
-                        .finish(&mut broker, &binding, true, &replay, None)
-                        .is_err());
-                    send(&mut stream, b"denied")?;
+                    let consume = recv(&mut stream)?;
+                    let live = current(
+                        &mut authority,
+                        peer(&stream, &child.0, app_digest)?,
+                        &context,
+                    );
+                    if !live {
+                        assert_eq!(mode, "logout");
+                        channel.close(&mut broker);
+                        send(&mut stream, b"denied")?;
+                    } else {
+                        let input = if mode == "create" {
+                            Some(Secret::new(b"fixture-only".to_vec())?)
+                        } else {
+                            None
+                        };
+                        match channel.finish(&mut broker, &binding, true, &consume, input)? {
+                            Outcome::Written(1) if mode == "create" => {}
+                            Outcome::Delivered(value)
+                                if mode == "read" && value.expose() == b"fixture-only" => {}
+                            _ => return Err("unexpected outcome".into()),
+                        }
+                        send(&mut stream, b"verified")?;
+                        let replay = recv(&mut stream)?;
+                        assert!(channel
+                            .finish(&mut broker, &binding, true, &replay, None)
+                            .is_err());
+                        send(&mut stream, b"denied")?;
+                    }
                 }
             }
+            channel.close(&mut broker);
+            broker.revoke_all();
         }
-        channel.close(&mut broker);
-        broker.revoke_all();
         authority
             .revoke_session(&context.session)
             .map_err(|_| "revoke failed")?;
@@ -234,6 +261,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(broker);
     drop(listener);
     dir.close()?;
-    println!("PASS cleanup; 5 processes, 2 dispatches");
+    println!("PASS cleanup; 7 processes, 2 dispatches");
     Ok(())
 }

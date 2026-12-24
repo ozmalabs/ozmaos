@@ -6,6 +6,11 @@ use std::{
     time::Duration,
 };
 
+// Exact wire literals: no payload, parameters or alternative encodings.
+pub const WORKLOAD_CHECK: &[u8] = b"v1 check-status demo/workload";
+pub const AI_CHECK: &[u8] = b"v1 check-status demo/ai";
+pub const STATUS: &[u8] = b"fixture-ready";
+
 pub fn bounded(stream: &UnixStream) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))

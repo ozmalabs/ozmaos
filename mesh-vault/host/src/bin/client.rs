@@ -1,13 +1,35 @@
 //! Fixture client. Receives a receipt only. No password input or output.
-use ozma_vault_host_trial::{bounded, recv, send};
+use ozma_vault_host_trial::{bounded, recv, send, AI_CHECK, STATUS, WORKLOAD_CHECK};
 use serde_json::json;
 use std::os::unix::net::UnixStream;
 
 fn main() -> std::io::Result<()> {
-    let mode = std::env::args().nth(1).unwrap();
+    let mut args = std::env::args().skip(1);
+    let (Some(mode), None) = (args.next(), args.next()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
     let mut stream = UnixStream::connect("broker.sock")?;
     bounded(&stream)?;
     let request = match mode.as_str() {
+        "workload" | "ai" => {
+            let (allowed, other) = if mode == "workload" {
+                (WORKLOAD_CHECK, AI_CHECK)
+            } else {
+                (AI_CHECK, WORKLOAD_CHECK)
+            };
+            let denied = b"denied".as_slice();
+            for (frame, expected) in [
+                (b"v1 read *".as_slice(), denied),
+                (other, denied),
+                (allowed, STATUS),
+                (allowed, denied), // replay
+                (allowed, denied), // revoked before use
+            ] {
+                send(&mut stream, frame)?;
+                assert_eq!(recv(&mut stream)?, expected);
+            }
+            return Ok(());
+        }
         "create" => {
             json!({"version":1,"op":"create","reference":"vault://demo/i","request_id":"save","kind":"password"})
         }

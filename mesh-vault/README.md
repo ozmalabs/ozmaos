@@ -19,7 +19,7 @@ python3 -B ../docs/mesh-vault/execute.py --sdk /path/to/ozma-sdk --controller /p
 ```
 
 Use Bash for the loop above. Full execution also requires the [GTK prerequisites](consent/README.md)
-and [Secret Service prerequisites](keychain/README.md). `--plan-only` requires neither checkout. The runner reads the actual draw.io
+and [Secret Service prerequisites](keychain/README.md), plus [WebKitGTK and namespace support](webkit/README.md). `--plan-only` requires neither checkout. The runner reads the actual draw.io
 edges and rejects cycles, unknown IDs, repeated edges and missing join inputs.
 V2 and V3 can be built independently; the local verifier serializes them so
 the broker can also run against the native provider. It executes tests only,
@@ -29,6 +29,21 @@ is a standalone, disposable integration example with no arguments.
 ## Executed gates
 
 ### Follow-up implementation
+
+* [Offline key rotation](NATIVE.md) replaces the vault key and all historical
+  data keys in one transaction. This is independent of account password rotation.
+* The [joined snapshot trial](join/trial.rs) transports a disposable encrypted
+  SQLite image over mutually authenticated loopback TLS. Six rejected transfers
+  leave empty destinations. The approved transfer requires a separately held
+  digest and authorized revision for restore. A retired item remains retired.
+  The controller also records durable deletion acknowledgements for verified
+  replica metadata. These checks do not establish remote erasure or failover.
+* The [seven-client host trial](host/README.md) includes signed workload and AI
+  profiles with one fixed status operation. Neither profile reads a vault item.
+* The [live WebKit trial](webkit/README.md) observes two real navigation
+  sequences and refuses documents without TLS evidence. Positive TLS flags
+  are synthetic controls. Only the local runner launches the sandboxed view;
+  CI runs the state tests. No browser password collection or fill is enabled.
 
 * [Signed host trial](host/README.md): the broker signs the local build with
   a disposable key, checks the signed manifest and launches each child through

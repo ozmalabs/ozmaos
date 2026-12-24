@@ -7,6 +7,86 @@ use ozma_mesh_vault::{
 };
 use std::time::{Duration, Instant};
 
+#[test]
+fn approved_replica_requires_independent_restore_evidence() {
+    use mesh_vault_transport_trial::{snapshot_trial, Case};
+    use ozma_mesh_vault::{
+        backup::{restore, snapshot},
+        contract::Provider,
+    };
+    use std::{fs::File, os::unix::fs::PermissionsExt};
+    const NS: &str = "mesh-100/tenant-200/v10";
+    const MARKER: &[u8] = b"disposable-joined-replication-trial";
+    let dir = || {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    };
+    let writer = dir();
+    let replica = dir();
+    let source = writer.path().join("active");
+    let image = writer.path().join("image");
+    let destination = replica.path().join("restored");
+    let factor = || Secret::new(b"disposable-test-factor".to_vec()).unwrap();
+    let item = mapped(&Scenario::personal()).unwrap().item;
+    let deleted = Reference::parse("vault://v10/retired").unwrap();
+    let mut native = Native::create(&source, NS, factor()).unwrap();
+    native
+        .put(&item, None, Secret::new(MARKER.to_vec()).unwrap())
+        .unwrap();
+    native.put(&deleted, None, factor()).unwrap();
+    native.delete(&deleted, 1).unwrap();
+    native.lock();
+    drop(native);
+    let expected = [(item.clone(), 1)];
+    let digest = snapshot(&source, &image, NS, factor(), &expected).unwrap();
+    let transfer = |case, path: &std::path::Path| {
+        snapshot_trial(
+            case,
+            File::open(&image).unwrap(),
+            File::create_new(path).unwrap(),
+        )
+    };
+    for case in [
+        Case::NoGrant,
+        Case::Revoked,
+        Case::RevokedBeforeDispatch,
+        Case::WrongPeer,
+        Case::WrongName,
+        Case::WrongAuthority,
+    ] {
+        let pending = tempfile::Builder::new().tempdir_in(replica.path()).unwrap();
+        let path = pending.path().join("refused");
+        assert!(transfer(case, &path).is_err());
+        assert_eq!(path.metadata().unwrap().len(), 0);
+    }
+    let received = replica.path().join("staged");
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&received)
+        .unwrap();
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .unwrap();
+    let count = snapshot_trial(Case::Allowed, File::open(&image).unwrap(), file).unwrap();
+    assert_eq!(count, image.metadata().unwrap().len());
+    assert!(!std::fs::read(&received)
+        .unwrap()
+        .windows(MARKER.len())
+        .any(|w| w == MARKER));
+    assert_eq!(
+        restore(&received, &destination, [0; 32], NS, factor(), &expected),
+        Err(Error::Denied)
+    );
+    assert!(!destination.exists());
+    restore(&received, &destination, digest, NS, factor(), &expected).unwrap();
+    let mut restored = Native::open(&destination, NS, factor()).unwrap();
+    assert!(restored.get(&item, 1).unwrap().expose() == MARKER);
+    assert_eq!(restored.put(&deleted, None, factor()), Err(Error::Conflict));
+    restored.lock();
+}
+
 fn mapped(s: &Scenario) -> Option<Binding> {
     let user = s.context.identity?;
     let Principal::User(id) = user.principal else {

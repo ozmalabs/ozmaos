@@ -1,5 +1,24 @@
 # V2.1 local provider — synthetic data only
 
+### Offline key rotation
+
+`Native::rotate_keys(new_passphrase)` creates a new vault key and fresh data
+keys for **every** retained version, including history and tombstones, in one
+SQLite write transaction. It preserves logical revisions and returns a row
+count. It uses the existing envelope format. Each iteration reads one record
+and advances by primary key; journal space and elapsed time grow with history.
+The integration test damages a later record, checks rollback of earlier changes,
+then verifies all four encrypted versions change on success, the old factor and
+other handles are refused, and a deleted item stays retired after reopening.
+
+Stop clients and maintenance, verify a complete trusted source and coordinate
+all backups and replicas separately. An uncertain commit locks the handle;
+require independent reconciliation before proceeding. This does not rotate
+upstream account credentials, erase old media, detect missing trailing rows,
+provide a monotonic epoch or retire copies made before rotation.
+
+### Opening and rewrapping
+
 Use a trusted private directory on a local filesystem with SQLite locking and
 durable sync. `Native::create` exclusively reserves a new file (0600 on Unix);
 interrupted initialization may leave an unusable file. `open` requires the
