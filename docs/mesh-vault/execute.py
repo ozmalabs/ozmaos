@@ -47,16 +47,20 @@ def main():
     if not args.sdk or not args.controller:
         parser.error('full checks require --sdk and --controller checkout paths')
     controller=args.controller.resolve()/'mesh-vault-policy'
+    transport=controller.parent/'mesh-vault-transport'
+    if not sys.platform.startswith('linux'):
+        parser.error('full checks require Linux')
+    run([sys.executable,'-B',HERE/'test_plan.py'],check=True)
     run([sys.executable,'-B',HERE/'verify_sdk.py',args.sdk.resolve()],check=True)
     with tempfile.TemporaryDirectory() as tmp:
         binary=Path(tmp)/'model'
         run(['rustc','--edition=2021','-Dwarnings','--test',HERE/'model.rs','-o',binary],check=True)
         run([binary],check=True)
-    for source in (APP,controller):
-        for cmd in [['fmt','--all','--check'],['clippy','--offline','--locked','--all-targets','--','-D','warnings']]:
+    for source in (APP,controller,transport,APP/'host',APP/'consent'):
+        for cmd in [['fmt','--all','--check'],['clippy','--offline','--locked','--all-targets','--no-deps','--','-D','warnings']]:
             run(['cargo',*cmd],cwd=source,check=True)
     tests = {'V1':['--test','wire','--','--include-ignored'], 'V2':['--test','native'],
-             'V3':['--test','broker'], 'V4':['--test','local'], 'V5':['--tests'],
+             'V3':['--test','broker'], 'V4':['--test','local'], 'V5':['--test','simulation'],
              'V6':['--lib'], 'V7':['--doc']}
     for stage in stages[1:]:
         for node in stage:
@@ -65,6 +69,14 @@ def main():
                 cwd=controller if node in ('V5','V7') else APP,check=True)
             if node=='V4':
                 run(['cargo','run','--offline','--locked','--example','local_demo'],cwd=APP,check=True)
+                run(['cargo','test','--offline','--locked'],cwd=APP/'host',check=True)
+            elif node=='V5':
+                run(['cargo','test','--offline','--locked'],cwd=transport,check=True)
+            elif node=='V6':
+                run(['sh','verify.sh'],cwd=APP/'consent',check=True)
+                run([sys.executable,'-B','keychain/linux.py'],cwd=APP,check=True)
+            elif node=='V7':
+                run(['cargo','test','--offline','--locked','--lib','--test','local'],cwd=controller,check=True)
     print('Local prototype checks passed. V2–V7 release gates remain open.')
 
 

@@ -1,0 +1,242 @@
+//! One disposable broker with five children. Fixed synthetic data only.
+use ozma_mesh_vault::{
+    broker::*,
+    channel::Channel,
+    contract::{Reference, Secret},
+    native::Native,
+};
+use ozma_vault_host_trial::{bounded, recv, send};
+use ozmad::app_session::{AppSessionContext, SessionAuthority, SessionRegistry};
+use ozmad::broker::{
+    BrokerRequest, Operation, PeerCredentials, RequestAuthorizer, StrictJson, PROTOCOL_VERSION,
+};
+use rand::{rngs::OsRng, RngCore};
+use rustix::{
+    net::sockopt::socket_peercred,
+    process::{getgid, getuid},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{self, Read},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+struct Guard(Child);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn digest(path: impl AsRef<Path>) -> io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = [0; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hash.finalize().into())
+}
+fn peer(stream: &UnixStream, child: &Child, expected: [u8; 32]) -> io::Result<PeerCredentials> {
+    let p = socket_peercred(stream)?;
+    if p.pid.as_raw_pid() as u32 != child.id()
+        || p.uid != getuid()
+        || p.gid != getgid()
+        || digest(format!("/proc/{}/exe", child.id()))? != expected
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(PeerCredentials {
+        pid: child.id(),
+        uid: p.uid.as_raw(),
+        gid: p.gid.as_raw(),
+    })
+}
+fn current(
+    auth: &mut SessionAuthority,
+    peer: PeerCredentials,
+    expected: &AppSessionContext,
+) -> bool {
+    let probe = BrokerRequest {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: "check".into(),
+        operation: Operation::Health,
+        payload: StrictJson(serde_json::json!({})),
+    };
+    auth.preflight(peer).is_ok() && auth.authorize(peer, &probe).as_ref() == Ok(expected)
+}
+fn random<const N: usize>() -> [u8; N] {
+    let mut data = [0; N];
+    OsRng.fill_bytes(&mut data);
+    data
+}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os().len() != 1 {
+        return Err("no arguments accepted".into());
+    }
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let listener = UnixListener::bind(dir.path().join("broker.sock"))?;
+    listener.set_nonblocking(true)?;
+    let client = std::env::current_exe()?.with_file_name("client");
+    let app_digest = digest(&client)?;
+    let provider = Native::create(
+        &dir.path().join("store"),
+        "mesh/team/demo",
+        Secret::new(random::<32>().to_vec())?,
+    )?;
+    let mut broker = Broker::new(provider, "mesh", "team", "demo")?;
+    let mut authority = SessionAuthority::new(SessionRegistry::default());
+    for (i, mode) in ["create", "unbound", "ungranted", "logout", "read"]
+        .iter()
+        .copied()
+        .enumerate()
+    {
+        let mut child = Guard(
+            Command::new(&client)
+                .arg(mode)
+                .current_dir(dir.path())
+                .env_clear()
+                .stdin(Stdio::null())
+                .spawn()?,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        bounded(&stream)?;
+        let credentials = peer(&stream, &child.0, app_digest)?;
+        let context = AppSessionContext {
+            app_instance: format!("client-{i}"),
+            session: format!("trial-{i}"),
+            owner: "demo-user".into(),
+            artifact_sha256: Some(app_digest.iter().map(|b| format!("{b:02x}")).collect()),
+            session_log_limits: None,
+            settings: None,
+        };
+        if mode != "unbound" {
+            authority
+                .bind_verified(credentials, context.clone(), vec![Operation::Health])
+                .map_err(|_| "bind failed")?;
+        }
+        let binding = Binding {
+            mesh: "mesh".into(),
+            tenant: "team".into(),
+            principal: context.owner.clone(),
+            device: "local".into(),
+            session_generation: i as u64 + 1,
+            app_digest,
+            instance: random(),
+            destination_id: [1; 16],
+            item: Reference::parse("vault://demo/i")?,
+            purpose: "demo-use".into(),
+            audience: "fixture".into(),
+            destination_generation: 1,
+            action: if mode == "create" {
+                Action::Create
+            } else {
+                Action::Deliver(1)
+            },
+        };
+        // Session liveness alone never authorizes vault use. Separate trial policy.
+        broker.revoke_all();
+        if !matches!(mode, "unbound" | "ungranted") {
+            broker.install(vec![Grant {
+                binding: binding.clone(),
+                expires: deadline,
+            }])?;
+        }
+        let mut channel = Channel::default();
+        if !current(&mut authority, credentials, &context) {
+            assert_eq!(mode, "unbound");
+            send(&mut stream, b"denied")?;
+            // Drain the bounded synthetic client request before close.
+            recv(&mut stream)?;
+        } else {
+            let frame = recv(&mut stream)?;
+            let decision = channel.begin(&mut broker, &binding, true, &frame);
+            if mode == "ungranted" {
+                assert!(decision.is_err());
+                send(&mut stream, b"denied")?;
+            } else {
+                send(&mut stream, decision?.as_bytes())?;
+                if mode == "logout" {
+                    authority
+                        .revoke_session(&context.session)
+                        .map_err(|_| "logout failed")?;
+                    broker.revoke_all();
+                }
+                let consume = recv(&mut stream)?;
+                let live = current(
+                    &mut authority,
+                    peer(&stream, &child.0, app_digest)?,
+                    &context,
+                );
+                if !live {
+                    assert_eq!(mode, "logout");
+                    channel.close(&mut broker);
+                    send(&mut stream, b"denied")?;
+                } else {
+                    let input = if mode == "create" {
+                        Some(Secret::new(b"fixture-only".to_vec())?)
+                    } else {
+                        None
+                    };
+                    match channel.finish(&mut broker, &binding, true, &consume, input)? {
+                        Outcome::Written(1) if mode == "create" => {}
+                        Outcome::Delivered(value)
+                            if mode == "read" && value.expose() == b"fixture-only" => {}
+                        _ => return Err("unexpected outcome".into()),
+                    }
+                    send(&mut stream, b"verified")?;
+                    let replay = recv(&mut stream)?;
+                    assert!(channel
+                        .finish(&mut broker, &binding, true, &replay, None)
+                        .is_err());
+                    send(&mut stream, b"denied")?;
+                }
+            }
+        }
+        channel.close(&mut broker);
+        broker.revoke_all();
+        authority
+            .revoke_session(&context.session)
+            .map_err(|_| "revoke failed")?;
+        drop(stream);
+        while child.0.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                return Err("client timeout".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !child.0.wait()?.success() {
+            return Err("client failed".into());
+        }
+        println!("PASS {mode}");
+    }
+    assert_eq!(broker.counters().dispatched, 2);
+    broker.lock();
+    drop(broker);
+    drop(listener);
+    dir.close()?;
+    println!("PASS cleanup; 5 processes, 2 dispatches");
+    Ok(())
+}

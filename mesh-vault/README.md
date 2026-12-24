@@ -11,12 +11,15 @@ OzmaOS and Ozma at `research/ozma-mesh-vault-v1` and ozma-sdk at
 `a397fc56b2155cba12318827a370391642e1b87d`. From this directory:
 
 ```sh
-cargo fetch --locked
+for manifest in Cargo.toml host/Cargo.toml consent/Cargo.toml /path/to/ozma/mesh-vault-{policy,transport}/Cargo.toml; do
+    cargo fetch --locked --manifest-path "$manifest"
+done
 python3 -B ../docs/mesh-vault/test_plan.py
 python3 -B ../docs/mesh-vault/execute.py --sdk /path/to/ozma-sdk --controller /path/to/ozma
 ```
 
-`--plan-only` requires neither checkout. The runner reads the actual draw.io
+Use Bash for the loop above. Full execution also requires the [GTK prerequisites](consent/README.md)
+and [Secret Service prerequisites](keychain/README.md). `--plan-only` requires neither checkout. The runner reads the actual draw.io
 edges and rejects cycles, unknown IDs, repeated edges and missing join inputs.
 V2 and V3 can be built independently; the local verifier serializes them so
 the broker can also run against the native provider. It executes tests only,
@@ -24,6 +27,21 @@ never production operations. `cargo run --locked --offline --example local_demo`
 is a standalone, disposable integration example with no arguments.
 
 ## Executed gates
+
+### Follow-up implementation
+
+* V2.1: stale unlock checks, private file/sidecar checks, database replacement
+  detection and a real process-death recovery test. See [storage limits](NATIVE.md).
+* V3.1/V4.1: the [separate Linux integration](host/README.md) adds five real
+  child processes and an OzmaOS session registry to the original local model.
+* V3.2/V6.1: the [GTK dialog](consent/README.md) exercises allow-once, denial,
+  closure and timeouts. It cannot grant access. The [keychain trial](keychain/README.md)
+  uses only a new disposable session.
+* V5.1: the [transport fixture](https://github.com/ozmalabs/ozma/tree/research/ozma-mesh-vault-v1/mesh-vault-transport)
+  exercises six TLS and policy outcomes over loopback. V7 adds restartable
+  metadata journals in separate directories with a surviving in-memory witness.
+
+### Original prototype coverage
 
 | Node | Executed on Linux | Remaining for release |
 |---|---|---|

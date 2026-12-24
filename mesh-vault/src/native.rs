@@ -4,7 +4,10 @@ use aes_gcm::{aead::AeadInPlace, Aes256Gcm, KeyInit, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
-use std::{fs::OpenOptions, path::Path};
+use std::{
+    fs::OpenOptions,
+    path::{Path, PathBuf},
+};
 use zeroize::Zeroizing;
 
 type Bytes = Zeroizing<Vec<u8>>;
@@ -79,29 +82,118 @@ fn validate(scope: &str) -> Result<()> {
     Ok(())
 }
 
-fn connect(path: &Path) -> Result<Connection> {
+struct Store {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+#[cfg(unix)]
+fn inspect(path: &Path, creating: bool) -> Result<Option<(u64, u64)>> {
+    use std::{fs::symlink_metadata, os::unix::fs::MetadataExt, path::Component};
+    let uid = rustix::process::geteuid().as_raw();
+    let parent = path.parent().ok_or(Error::Denied)?;
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err(Error::Denied);
+    }
+    for dir in parent.ancestors() {
+        let meta = symlink_metadata(dir).map_err(|_| Error::Unavailable)?;
+        if !meta.is_dir() || (dir == parent && (meta.uid() != uid || meta.mode() & 0o077 != 0)) {
+            return Err(Error::Denied);
+        }
+    }
+    let mut identity = None;
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let meta = match symlink_metadata(name) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(Error::Unavailable),
+        };
+        if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+            return Err(Error::Denied);
+        }
+        if creating {
+            return Err(Error::Conflict);
+        }
+        if suffix.is_empty() {
+            identity = Some((meta.dev(), meta.ino()));
+        }
+    }
+    Ok(identity)
+}
+
+impl Store {
+    fn new(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        let identity = inspect(path, false)?.ok_or(Error::Unavailable)?;
+        Ok(Self {
+            path: path.to_owned(),
+            #[cfg(unix)]
+            identity,
+        })
+    }
+
+    fn check(&self) -> Result<()> {
+        #[cfg(unix)]
+        if inspect(&self.path, false)? != Some(self.identity) {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+}
+
+fn connect(path: &Path) -> Result<(Connection, Store)> {
+    let store = Store::new(path)?;
     let conn = Connection::open_with_flags(
-        path,
+        &store.path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(db)?;
+    store.check()?;
     conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")
         .map_err(db)?;
-    Ok(conn)
+    Ok((conn, store))
+}
+
+struct Header {
+    salt: Vec<u8>,
+    wrapped: Vec<u8>,
+}
+
+impl Header {
+    fn check(&self, conn: &Connection) -> Result<()> {
+        conn.query_row(
+            "SELECT 1 FROM vault WHERE id=1 AND salt=?1 AND wrapped=?2",
+            params![self.salt, self.wrapped],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(db)?
+        .ok_or(Error::Locked)
+    }
 }
 
 pub struct Native {
     conn: Connection,
+    store: Store,
     scope: String,
     root: Option<Bytes>,
-    wrapped: Vec<u8>,
+    header: Header,
 }
 
 impl Native {
     pub fn create(path: &Path, namespace: &str, passphrase: Secret) -> Result<Self> {
         validate(namespace)?;
+        let path = std::path::absolute(path).map_err(|_| Error::Unavailable)?;
+        #[cfg(unix)]
+        inspect(&path, true)?;
         let root = random(32)?;
         let (salt, wrapped) = wrap(namespace, passphrase, &root)?;
+        // Derivation can be slow; check again before reserving the file.
+        #[cfg(unix)]
+        inspect(&path, true)?;
         let mut opts = OpenOptions::new();
         #[cfg(unix)]
         {
@@ -110,12 +202,12 @@ impl Native {
         }
         opts.write(true)
             .create_new(true)
-            .open(path)
+            .open(&path)
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::AlreadyExists => Error::Conflict,
                 _ => Error::Unavailable,
             })?;
-        let mut conn = connect(path)?;
+        let (mut conn, store) = connect(&path)?;
         let tx = conn.transaction().map_err(db)?;
         tx.execute_batch("CREATE TABLE vault(id INTEGER PRIMARY KEY CHECK(id=1), salt BLOB NOT NULL, wrapped BLOB NOT NULL) STRICT;
             CREATE TABLE versions(item TEXT NOT NULL, rev INTEGER NOT NULL CHECK(rev>0), wrapped BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(item,rev)) STRICT;").map_err(db)?;
@@ -124,15 +216,17 @@ impl Native {
         tx.commit().map_err(|_| Error::OutcomeUnknown)?;
         Ok(Self {
             conn,
+            store,
             scope: namespace.into(),
             root: Some(root),
-            wrapped,
+            header: Header { salt, wrapped },
         })
     }
 
     pub fn open(path: &Path, namespace: &str, passphrase: Secret) -> Result<Self> {
         validate(namespace)?;
-        let conn = connect(path)?;
+        let path = std::path::absolute(path).map_err(|_| Error::Unavailable)?;
+        let (conn, store) = connect(&path)?;
         let (salt, wrapped): (Vec<u8>, Vec<u8>) = conn
             .query_row(HEADER, [], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(db)?;
@@ -141,36 +235,41 @@ impl Native {
             &format!("{FORMAT}|{namespace}|root"),
             &wrapped,
         )?;
+        // A rewrap may have committed while deriving the unlock key.
+        let header = Header { salt, wrapped };
+        store.check()?;
+        header.check(&conn)?;
         Ok(Self {
             conn,
+            store,
             scope: namespace.into(),
             root: Some(root),
-            wrapped,
+            header,
         })
     }
 
     pub fn rewrap(&mut self, passphrase: Secret) -> Result<()> {
-        let (salt, wrapped) = wrap(
-            &self.scope,
-            passphrase,
-            self.root.as_ref().ok_or(Error::Locked)?,
-        )?;
+        let root = self.root.as_ref().ok_or(Error::Locked)?;
+        self.store.check()?;
+        self.header.check(&self.conn)?;
+        let (salt, wrapped) = wrap(&self.scope, passphrase, root)?;
+        self.store.check()?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
         if tx
             .execute(
-                "UPDATE vault SET salt=?1,wrapped=?2 WHERE id=1 AND wrapped=?3",
-                params![salt, wrapped, self.wrapped],
+                "UPDATE vault SET salt=?1,wrapped=?2 WHERE id=1 AND wrapped=?3 AND salt=?4",
+                params![salt, wrapped, self.header.wrapped, self.header.salt],
             )
             .map_err(db)?
             != 1
         {
-            return Err(Error::Conflict);
+            return Err(Error::Locked);
         }
         tx.commit().map_err(|_| Error::OutcomeUnknown)?;
-        self.wrapped = wrapped;
+        self.header = Header { salt, wrapped };
         Ok(())
     }
 
@@ -184,19 +283,23 @@ impl Native {
         {
             return Err(Error::Denied);
         }
-        Ok(())
+        self.store.check()
     }
 
     fn read(&self, key: &Reference) -> Result<(u64, Bytes)> {
         self.check(key)?;
-        latest(
-            &self.conn,
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        self.header.check(&tx)?;
+        let result = latest(
+            &tx,
             &self.scope,
             self.root.as_ref().ok_or(Error::Locked)?,
             key,
         )?
         .filter(|(_, data)| !data.is_empty())
-        .ok_or(Error::Unavailable)
+        .ok_or(Error::Unavailable)?;
+        tx.commit().map_err(db)?;
+        Ok(result)
     }
 
     fn append(&mut self, key: &Reference, expected: Option<u64>, data: &[u8]) -> Result<u64> {
@@ -206,6 +309,7 @@ impl Native {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db)?;
+        self.header.check(&tx)?;
         let current = match latest(&tx, &self.scope, root, key)? {
             Some((_, data)) if data.is_empty() => return Err(Error::Conflict),
             row => row.map(|(rev, _)| rev),

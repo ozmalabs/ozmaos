@@ -26,3 +26,11 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --offline -- --include-ignored
           cargo run --locked --offline --example local_demo
+      - name: Linux process binding and consent fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-0t64 libx11-dev libxtst6 xauth xvfb gnome-keyring libsecret-1-0 libglib2.0-bin dbus-daemon
+          cargo test --manifest-path host/Cargo.toml --locked
+          cargo fetch --manifest-path consent/Cargo.toml --locked
+          sh consent/verify.sh
+          python3 -B keychain/linux.py
