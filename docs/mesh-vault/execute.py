@@ -59,7 +59,7 @@ def main():
     for source in (APP,controller,transport,APP/'host',APP/'consent'):
         for cmd in [['fmt','--all','--check'],['clippy','--offline','--locked','--all-targets','--no-deps','--','-D','warnings']]:
             run(['cargo',*cmd],cwd=source,check=True)
-    tests = {'V1':['--test','wire','--','--include-ignored'], 'V2':['--test','native'],
+    tests = {'V1':['--test','wire','--','--include-ignored'], 'V2':['--test','native','--test','backup'],
              'V3':['--test','broker'], 'V4':['--test','local'], 'V5':['--test','simulation'],
              'V6':['--lib'], 'V7':['--doc']}
     for stage in stages[1:]:
@@ -77,7 +77,11 @@ def main():
                 run(['sh','verify.sh'],cwd=APP/'consent',check=True)
                 run([sys.executable,'-B','keychain/linux.py'],cwd=APP,check=True)
             elif node=='V7':
-                run(['cargo','test','--offline','--locked','--lib','--test','local'],cwd=controller,check=True)
+                recovery=['--lib']
+                for suite in sorted((controller/'tests').glob('*.rs')):
+                    if suite.stem!='simulation':
+                        recovery.extend(['--test',suite.stem])
+                run(['cargo','test','--offline','--locked',*recovery],cwd=controller,check=True)
     print('Local prototype checks passed. V2–V7 release gates remain open.')
 
 

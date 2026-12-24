@@ -23,7 +23,8 @@ publish = false
 tempfile = "3"
 ozma-mesh-vault = { path = %s }
 mesh-vault-policy = { path = %s }
-''' % (json.dumps(str(here.parent)), json.dumps(str(controller))))
+mesh-vault-transport-trial = { path = %s }
+''' % tuple(json.dumps(str(p)) for p in (here.parent, controller, controller.parent/'mesh-vault-transport')))
     shutil.copyfile(here/'Cargo.lock', root/'Cargo.lock')
     for command in [['fmt','--check'], ['clippy','--offline','--locked','--tests','--no-deps','--','-D','warnings'],
                     ['test','--offline','--locked']]:

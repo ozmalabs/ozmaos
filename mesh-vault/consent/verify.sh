@@ -7,7 +7,7 @@ export TMPDIR="$PWD/target/tmp"
 timeout 120 cargo build --locked --offline
 cc -Wall -Wextra -Werror input.c -o target/input -lX11 -l:libXtst.so.6
 export GDK_BACKEND=x11 NO_AT_BRIDGE=1 GTK_THEME=Adwaita LC_ALL=C.UTF-8
-timeout -k 2 45 xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' python3 - <<'PY'
+timeout -k 2 90 xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' python3 - <<'PY'
 import os, subprocess, time
 
 def test(args, action, env=None):
@@ -34,4 +34,17 @@ for fixture in ('desktop', 'browser'):
 for args in ([], ['other'], ['desktop', 'extra']):
     test(args, None)
 test(['browser'], None, dict(os.environ, DISPLAY=''))
+for actions in [['allow']*5, ['allow','deny']]:
+    with subprocess.Popen(['target/debug/consent-demo','vault'],stdout=subprocess.PIPE) as app:
+        try:
+            for action in actions:
+                subprocess.run(['target/input','Consent demo - Vault',action],check=True,timeout=12)
+            output,_=app.communicate(timeout=4)
+        finally:
+            if app.poll() is None:
+                app.kill()
+        expected=(0,b'SIMULATION lifecycle verified\n') if len(actions)==5 else (1,b'SIMULATION stopped\n')
+        if (app.returncode,output)!=expected:
+            raise RuntimeError((actions,app.returncode,output))
+        print('PASS vault',actions)
 PY

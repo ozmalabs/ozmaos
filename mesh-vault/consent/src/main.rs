@@ -1,4 +1,5 @@
 use ozma_mesh_vault::destination::{check, Document};
+mod lifecycle;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::process::ExitCode;
 use std::ptr::null_mut;
@@ -22,6 +23,7 @@ extern "C" {
     fn gtk_dialog_set_default_response(dialog: Widget, response: c_int);
     fn gtk_widget_grab_focus(widget: Widget);
     fn gtk_widget_show_all(widget: Widget);
+    fn gtk_widget_destroy(widget: Widget);
     fn gtk_dialog_run(dialog: Widget) -> c_int;
     fn gtk_dialog_response(dialog: Widget, response: c_int);
 }
@@ -31,22 +33,26 @@ extern "C" {
     fn g_timeout_add(ms: u32, callback: unsafe extern "C" fn(Widget) -> c_int, data: Widget)
         -> u32;
     fn alarm(seconds: u32) -> u32;
+    fn g_source_remove(id: u32) -> c_int;
 }
 
 unsafe extern "C" fn expire(dialog: Widget) -> c_int {
     gtk_dialog_response(dialog, DENY);
-    0 // remove source
+    1 // kept until gtk_dialog_run returns and the caller removes it
 }
 
+#[derive(Clone, Copy)]
 enum Fixture {
     Desktop,
     Browser,
+    Trial(lifecycle::Step),
 }
 
 impl Fixture {
     fn valid(&self) -> bool {
         match self {
             Self::Desktop => true,
+            Self::Trial(_) => lifecycle::valid(1),
             Self::Browser => check(
                 "https://login.example.test",
                 1,
@@ -66,6 +72,7 @@ impl Fixture {
 
     fn labels(&self) -> (&'static CStr, &'static CStr) {
         match self {
+            Self::Trial(step) => (c"Consent demo - Vault",step.label()),
             Self::Desktop => (
                 c"Consent demo - Desktop",
                 c"Desktop app: Example Notes (test.example.Notes)\nRequest: simulate signing in to Example Sync once.",
@@ -83,8 +90,7 @@ fn prompt(fixture: Fixture) -> bool {
         return false;
     }
     let (title, request) = fixture.labels();
-    // Single GTK thread, one process-lifetime dialog. No event loop after run;
-    // the timeout never sees a freed dialog or stack data.
+    // Single GTK thread. Remove the timer before destroying each dialog.
     unsafe {
         if gtk_init_check(null_mut(), null_mut()) == 0 {
             return false;
@@ -105,11 +111,16 @@ fn prompt(fixture: Fixture) -> bool {
         gtk_dialog_set_default_response(dialog, DENY);
         gtk_widget_grab_focus(deny);
         let start = Instant::now();
-        if g_timeout_add(LIMIT.as_millis() as u32, expire, dialog) == 0 {
+        let timer = g_timeout_add(LIMIT.as_millis() as u32, expire, dialog);
+        if timer == 0 {
+            gtk_widget_destroy(dialog);
             return false;
         }
         gtk_widget_show_all(dialog);
-        gtk_dialog_run(dialog) == ONCE && fixture.valid() && start.elapsed() < LIMIT
+        let response = gtk_dialog_run(dialog);
+        g_source_remove(timer);
+        gtk_widget_destroy(dialog);
+        response == ONCE && fixture.valid() && start.elapsed() < LIMIT
     }
 }
 
@@ -118,6 +129,7 @@ fn main() -> ExitCode {
     unsafe { alarm(15) };
     let mut args = std::env::args_os().skip(1);
     let fixture = match (args.next().as_deref(), args.next()) {
+        (Some(arg), None) if arg == "vault" => return lifecycle::run(),
         (Some(arg), None) if arg == "desktop" => Some(Fixture::Desktop),
         (Some(arg), None) if arg == "browser" => Some(Fixture::Browser),
         _ => None,

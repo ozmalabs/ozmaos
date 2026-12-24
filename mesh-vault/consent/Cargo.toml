@@ -8,3 +8,5 @@ publish = false
 
 [dependencies]
 ozma-mesh-vault = { path = ".." }
+tempfile = "3"
+rand = "0.8"

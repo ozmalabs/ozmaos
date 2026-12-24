@@ -18,9 +18,19 @@ The desktop app ID is a label. Browser mode calls the parent library's
 `destination::check` before display and again on Allow once using constant HTTPS
 page, form, TLS, frame and generation observations. No browser supplies these
 values; this cannot detect a real navigation or verify an app's identity.
-The demo never opens a vault, accepts credentials, fills forms, persists choices,
-or issues grants. Its output and exit status must never authorize anything.
+The `desktop` and `browser` modes never open a vault. Their output and exit
+status must never authorize anything.
 X11 clients can synthesize input; there is no trusted input or display path.
+
+`cargo run --locked --offline -- vault` creates an isolated encrypted store
+with a random disposable unlock factor. Five prompts exercise creation, update,
+simulated navigation refusal, internal verification and deletion. Each step
+requires its own choice and an independent synthetic grant. The navigation
+step changes a synthetic generation for one attempt. The demo stops on denial
+and removes the fixture on normal exit. The sequence has a 75-second alarm;
+forced termination can leave temporary files. No mode accepts user secrets,
+interacts with WebKit or fills a form. The automated suite tests completion
+and cancellation during update in addition to the original 16 cases.
 
 ## Verification
 

@@ -30,6 +30,16 @@ is a standalone, disposable integration example with no arguments.
 
 ### Follow-up implementation
 
+* [Signed host trial](host/README.md): the broker signs the local build with
+  a disposable key, checks the signed manifest and launches each child through
+  its admitted descriptor. This tests the launch mechanism, not build provenance.
+* [Recovery](BACKUP.md): the offline snapshot and guarded restore trial uses
+  independently retained evidence. The controller's metadata witness can now
+  survive a full process restart in a separately provisioned directory. It
+  assumes protected storage and cannot detect rollback of all stores together.
+* [GTK lifecycle](consent/README.md): five sequential prompts drive a temporary
+  encrypted provider. Synthetic browser observations stay inside the trial.
+
 * V2.1: stale unlock checks, private file/sidecar checks, database replacement
   detection and a real process-death recovery test. See [storage limits](NATIVE.md).
 * V3.1/V4.1: the [separate Linux integration](host/README.md) adds five real
@@ -38,14 +48,16 @@ is a standalone, disposable integration example with no arguments.
   closure and timeouts. It cannot grant access. The [keychain trial](keychain/README.md)
   uses only a new disposable session.
 * V5.1: the [transport fixture](https://github.com/ozmalabs/ozma/tree/research/ozma-mesh-vault-v1/mesh-vault-transport)
-  exercises six TLS and policy outcomes over loopback. V7 adds restartable
-  metadata journals in separate directories with a surviving in-memory witness.
+  exercises seven TLS and policy outcomes over loopback. V7 adds restartable
+  metadata journals in separate directories.
 * The [two-repository integration](join/trial.rs) builds the controller policy
   and native broker together in a temporary Cargo workspace. It checks a live
   authorization twice, requires an independent local grant and refuses changes
   in reachability, membership, expiry, lock state, audience, tenant or destination
   before dispatch. This is an in-process mapping for the synthetic personal
-  fixture. The TLS experiment is separate. SDK and joined checks require the
+  fixture. A second test runs the broker inside the TLS authority callback
+  with eight combinations of transport, device and local authorization. Only
+  the fully approved check succeeds. SDK and joined checks require the
   local multi-repository runner; neither CI workflow has cross-repo access.
 
 ### Original prototype coverage

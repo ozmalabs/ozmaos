@@ -35,7 +35,7 @@ int main(int argc, char **argv) {
     Display *d = XOpenDisplay(NULL);
     assert(d);
     Window w = None;
-    for (int i = 0; i < 150 && !w; ++i) {
+    for (int i = 0; i < 500 && !w; ++i) {
         usleep(20000);
         w = find_dialog(d, argv[1]);
     }

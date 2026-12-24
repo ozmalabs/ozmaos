@@ -1,4 +1,5 @@
 //! One disposable broker with five children. Fixed synthetic data only.
+mod admission;
 use ozma_mesh_vault::{
     broker::*,
     channel::Channel,
@@ -19,11 +20,11 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, Read},
+    os::fd::AsRawFd,
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
-    path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -35,8 +36,7 @@ impl Drop for Guard {
         let _ = self.0.wait();
     }
 }
-fn digest(path: impl AsRef<Path>) -> io::Result<[u8; 32]> {
-    let mut file = File::open(path)?;
+fn digest(mut file: &File) -> io::Result<[u8; 32]> {
     let mut hash = Sha256::new();
     let mut buf = [0; 65536];
     loop {
@@ -53,7 +53,7 @@ fn peer(stream: &UnixStream, child: &Child, expected: [u8; 32]) -> io::Result<Pe
     if p.pid.as_raw_pid() as u32 != child.id()
         || p.uid != getuid()
         || p.gid != getgid()
-        || digest(format!("/proc/{}/exe", child.id()))? != expected
+        || digest(&File::open(format!("/proc/{}/exe", child.id()))?)? != expected
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -91,7 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = UnixListener::bind(dir.path().join("broker.sock"))?;
     listener.set_nonblocking(true)?;
     let client = std::env::current_exe()?.with_file_name("client");
-    let app_digest = digest(&client)?;
+    let mut admission = admission::Trial::new(digest(&File::open(&client)?)?)?;
     let provider = Native::create(
         &dir.path().join("store"),
         "mesh/team/demo",
@@ -104,8 +104,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .copied()
         .enumerate()
     {
+        // Resolve once per launch. A path replacement cannot redirect exec after verification.
+        let executable = File::open(&client)?;
+        let app_digest = digest(&executable)?;
+        let launch = admission.authorize(app_digest, random(), i)?;
+        let context = launch.context;
         let mut child = Guard(
-            Command::new(&client)
+            Command::new(format!("/proc/self/fd/{}", executable.as_raw_fd()))
                 .arg(mode)
                 .current_dir(dir.path())
                 .env_clear()
@@ -124,17 +129,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         bounded(&stream)?;
         let credentials = peer(&stream, &child.0, app_digest)?;
-        let context = AppSessionContext {
-            app_instance: format!("client-{i}"),
-            session: format!("trial-{i}"),
-            owner: "demo-user".into(),
-            artifact_sha256: Some(app_digest.iter().map(|b| format!("{b:02x}")).collect()),
-            session_log_limits: None,
-            settings: None,
-        };
         if mode != "unbound" {
             authority
-                .bind_verified(credentials, context.clone(), vec![Operation::Health])
+                .bind_verified(credentials, context.clone(), launch.operations)
                 .map_err(|_| "bind failed")?;
         }
         let binding = Binding {

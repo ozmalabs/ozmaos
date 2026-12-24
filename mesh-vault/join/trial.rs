@@ -34,6 +34,81 @@ fn mapped(s: &Scenario) -> Option<Binding> {
 }
 
 #[test]
+fn authenticated_transport_to_encrypted_store() {
+    use mesh_vault_transport_trial::{trial, Case};
+    use std::sync::{Arc, Mutex};
+    let mut temp = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = temp.tempdir().unwrap();
+    let native = Native::create(
+        &dir.path().join("db"),
+        "mesh-100/tenant-200/v10",
+        Secret::new(vec![1; 32]).unwrap(),
+    )
+    .unwrap();
+    let mut broker = Broker::new(native, "mesh-100", "tenant-200", "v10").unwrap();
+    let expected = mapped(&Scenario::personal()).unwrap();
+    let mut create = expected.clone();
+    create.action = Action::Create;
+    let grant = |binding| Grant {
+        binding,
+        expires: Instant::now() + Duration::from_secs(60),
+    };
+    broker.install(vec![grant(create.clone())]).unwrap();
+    let write = broker.authorize(&create, true).unwrap();
+    broker
+        .consume(
+            &write,
+            &create,
+            true,
+            Some(Secret::new(b"test-only".to_vec()).unwrap()),
+        )
+        .unwrap();
+    let shared = Arc::new(Mutex::new(broker));
+    for (case, local) in [
+        (Case::Allowed, false),
+        (Case::NoGrant, true),
+        (Case::WrongPeer, true),
+        (Case::WrongAuthority, true),
+        (Case::WrongName, true),
+        (Case::Revoked, true),
+        (Case::RevokedBeforeDispatch, true),
+        (Case::Allowed, true),
+    ] {
+        shared
+            .lock()
+            .unwrap()
+            .install(if local {
+                vec![grant(expected.clone())]
+            } else {
+                vec![]
+            })
+            .unwrap();
+        let server = shared.clone();
+        let result = trial(case, move |s| {
+            assert_eq!(case, Case::Allowed);
+            let binding = mapped(s).unwrap();
+            let mut b = server.lock().unwrap();
+            let Ok(handle) = b.authorize(&binding, true) else {
+                return false;
+            };
+            let verified = matches!(b.consume(&handle,&binding,mapped(s).as_ref()==Some(&binding),None),Ok(Outcome::Delivered(v)) if v.expose()==b"test-only");
+            assert!(matches!(
+                b.consume(&handle, &binding, true, None),
+                Err(Error::Spent)
+            ));
+            verified
+        });
+        assert_eq!(result, case == Case::Allowed && local);
+    }
+    assert_eq!(shared.lock().unwrap().counters().dispatched, 2);
+}
+
+#[test]
 fn controller_and_store_must_both_authorize() {
     let mut temp = tempfile::Builder::new();
     #[cfg(unix)]
