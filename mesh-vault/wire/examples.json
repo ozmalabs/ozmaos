@@ -1,0 +1,15 @@
+[
+  {"version":1,"request_id":"r1","op":"capabilities"},
+  {"version":1,"request_id":"r2","op":"status"},
+  {"version":1,"request_id":"r3","op":"create","reference":"vault://v.1/i-1","kind":"password"},
+  {"version":1,"request_id":"r4","op":"replace","reference":"vault://v.1/i-1","kind":"api-key","expected_revision":1},
+  {"version":1,"request_id":"r5","op":"choose","purpose":"p1","audience":"a1","destination_id":"0123456789abcdef0123456789abcdef","destination_generation":1},
+  {"version":1,"request_id":"r6","op":"authorize","reference":"vault://v.1/i-1","revision":2,"action":"deliver_once","purpose":"p1","audience":"a1","destination_id":"0123456789abcdef0123456789abcdef","destination_generation":1,"ttl_seconds":30},
+  {"version":1,"request_id":"r7","op":"consume","handle_id":"h1"},
+  {"version":1,"request_id":"r8","op":"rotate","reference":"vault://v.1/i-1","expected_revision":2},
+  {"version":1,"request_id":"r9","op":"revoke","reference":"vault://v.1/i-1","expected_revision":3},
+  {"version":1,"request_id":"r10","op":"delete","reference":"vault://v.1/i-1","expected_revision":4},
+  {"version":1,"request_id":"r11","op":"lock","vault_id":"v.1"},
+  {"version":1,"request_id":"r12","op":"release","handle_id":"h2"},
+  {"version":1,"request_id":"r13","op":"watch","reference":"vault://v.1/i-1"}
+]

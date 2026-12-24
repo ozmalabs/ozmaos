@@ -1,0 +1,28 @@
+name: Mesh Vault prototype
+on:
+  push:
+    paths: ['mesh-vault/**', 'docs/mesh-vault/**', '.github/workflows/mesh-vault.yml']
+  pull_request:
+    paths: ['mesh-vault/**', 'docs/mesh-vault/**', '.github/workflows/mesh-vault.yml']
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: mesh-vault
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -B ../docs/mesh-vault/test_plan.py
+      - run: python3 -m venv "$RUNNER_TEMP/mesh-env"
+      - run: |
+          source "$RUNNER_TEMP/mesh-env/bin/activate"
+          python3 -m pip install 'jsonschema==4.25.1'
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --offline -- --include-ignored
+          cargo run --locked --offline --example local_demo

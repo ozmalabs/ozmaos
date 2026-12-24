@@ -1,0 +1,72 @@
+"""Validate dependencies from draw.io and run local evidence, never grant access."""
+from argparse import ArgumentParser
+from graphlib import TopologicalSorter
+from pathlib import Path
+from subprocess import run
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+HERE = Path(__file__).resolve().parent
+APP = HERE.parents[1] / 'mesh-vault'
+EXPECTED = {'V0': set(), 'V1': {'V0'}, 'V2': {'V1'}, 'V3': {'V1'}, 'V4': {'V2','V3'},
+            'V5': {'V4'}, 'V6': {'V4','V5'}, 'V7': {'V5','V6'}}
+
+
+def schedule(path):
+    cells = ET.parse(path).findall('.//mxCell')
+    ids = [c.attrib['id'] for c in cells]
+    if len(ids) != len(set(ids)):
+        raise ValueError('duplicate cell')
+    deps = {c.get('id'):set() for c in cells if c.get('vertex') == '1' and c.get('id') not in ('frame','title','legend')}
+    for edge in (c for c in cells if c.get('edge') == '1'):
+        a,b = edge.get('source'),edge.get('target')
+        if a not in deps or b not in deps or a in deps[b]:
+            raise ValueError('unknown or duplicate edge')
+        deps[b].add(a)
+    graph = TopologicalSorter(deps)
+    graph.prepare()
+    if deps != EXPECTED:
+        raise ValueError('missing or extra dependency')
+    while graph.is_active():
+        stage = sorted(graph.get_ready())
+        yield stage
+        graph.done(*stage)
+
+
+def main():
+    parser=ArgumentParser(description=__doc__)
+    parser.add_argument('--sdk', type=Path)
+    parser.add_argument('--controller', type=Path)
+    parser.add_argument('--plan-only', action='store_true')
+    args=parser.parse_args()
+    stages=list(schedule(HERE/'plan.drawio'))
+    print(' → '.join(' + '.join(s) for s in stages),flush=True)
+    if args.plan_only:
+        return
+    if not args.sdk or not args.controller:
+        parser.error('full checks require --sdk and --controller checkout paths')
+    controller=args.controller.resolve()/'mesh-vault-policy'
+    run([sys.executable,'-B',HERE/'verify_sdk.py',args.sdk.resolve()],check=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        binary=Path(tmp)/'model'
+        run(['rustc','--edition=2021','-Dwarnings','--test',HERE/'model.rs','-o',binary],check=True)
+        run([binary],check=True)
+    for source in (APP,controller):
+        for cmd in [['fmt','--all','--check'],['clippy','--offline','--locked','--all-targets','--','-D','warnings']]:
+            run(['cargo',*cmd],cwd=source,check=True)
+    tests = {'V1':['--test','wire','--','--include-ignored'], 'V2':['--test','native'],
+             'V3':['--test','broker'], 'V4':['--test','local'], 'V5':['--tests'],
+             'V6':['--lib'], 'V7':['--doc']}
+    for stage in stages[1:]:
+        for node in stage:
+            print(node,'prototype check',flush=True)
+            run(['cargo','test','--offline','--locked',*tests[node]],
+                cwd=controller if node in ('V5','V7') else APP,check=True)
+            if node=='V4':
+                run(['cargo','run','--offline','--locked','--example','local_demo'],cwd=APP,check=True)
+    print('Local prototype checks passed. V2–V7 release gates remain open.')
+
+
+if __name__=='__main__':
+    main()

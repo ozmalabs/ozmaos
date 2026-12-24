@@ -1,5 +1,14 @@
 # Ozma Mesh Vault: proposed implementation
 
+![Mesh Vault dependency graph](plan.drawio.png)
+
+[Editable DAG](plan.drawio) · [Run the prototype](../../mesh-vault/README.md) ·
+[Controller policy simulation](https://github.com/ozmalabs/ozma/tree/research/ozma-mesh-vault-v1/mesh-vault-policy)
+
+The implementation below is a design target. The standalone Rust research
+workspaces now execute synthetic checks at each node. Green, blue and amber
+denote work categories. Production gates remain separate from test results.
+
 **Decision proposed for review:** ship an Ozma-owned credential store as the
 first provider behind a shared Rust broker. Use one contract for personal
 logins, team resources, native applications, CLI tools, unattended workloads

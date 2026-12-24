@@ -1,0 +1,81 @@
+<mxfile host="app.diagrams.net">
+  <diagram name="Delivery dependencies" id="mesh-vault">
+    <mxGraphModel page="0" defaultFontFamily="Inter" grid="1">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="frame" parent="1" vertex="1" value="" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#050505;strokeColor=#141414;strokeWidth=2;fontColor=#141414;fontFamily=Inter;fontSize=16;fontStyle=1;arcSize=3;">
+          <mxGeometry x="8" y="8" width="1064" height="902" as="geometry" />
+        </mxCell>
+        <mxCell id="title" parent="1" vertex="1" value="OZMA  /  MESH VAULT     ·     Delivery dependencies" style="rounded=1;whiteSpace=wrap;html=1;fillColor=none;strokeColor=#f0fdf6;strokeWidth=2;fontColor=#f0fdf6;fontFamily=Inter;fontSize=25;fontStyle=1;strokeColor=none;align=left;">
+          <mxGeometry x="50" y="36" width="980" height="48" as="geometry" />
+        </mxCell>
+        <mxCell id="e01" parent="1" source="V0" target="V1" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#4ae0a4;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e12" parent="1" source="V1" target="V2" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#4ae0a4;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e13" parent="1" source="V1" target="V3" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#4ae0a4;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e24" parent="1" source="V2" target="V4" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#4ae0a4;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e34" parent="1" source="V3" target="V4" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#4ae0a4;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e45" parent="1" source="V4" target="V5" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#4ae0a4;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e46" parent="1" source="V4" target="V6" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#4ae0a4;strokeWidth=2;endArrow=block;endFill=1;exitX=0;exitY=0.5;entryX=0;entryY=0.5;">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="115" y="464" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e56" parent="1" source="V5" target="V6" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#4ae0a4;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e57" parent="1" source="V5" target="V7" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#4ae0a4;strokeWidth=2;endArrow=block;endFill=1;exitX=1;exitY=0.5;entryX=1;entryY=0.5;">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="965" y="571" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="e67" parent="1" source="V6" target="V7" edge="1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;strokeColor=#4ae0a4;strokeWidth=2;endArrow=block;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="V0" parent="1" vertex="1" value="V0 · Design and SDK graph&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#f0fdf6;font-weight:normal&quot;&gt;Synthetic references · custody · release modes&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0d2e1f;strokeColor=#4ae0a4;strokeWidth=2;fontColor=#4ae0a4;fontFamily=Inter;fontSize=16;fontStyle=1;">
+          <mxGeometry x="296" y="101" width="488" height="68" as="geometry" />
+        </mxCell>
+        <mxCell id="V1" parent="1" vertex="1" value="V1 · Provider-neutral contract&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#f0fdf6;font-weight:normal&quot;&gt;Bounded wire format · typed errors · volatile provider&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0d2e1f;strokeColor=#4ae0a4;strokeWidth=2;fontColor=#4ae0a4;fontFamily=Inter;fontSize=16;fontStyle=1;">
+          <mxGeometry x="296" y="206" width="488" height="68" as="geometry" />
+        </mxCell>
+        <mxCell id="V2" parent="1" vertex="1" value="V2 · Native store&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#f0fdf6;font-weight:normal&quot;&gt;Encrypted records · revision checks · recovery&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0d1a2e;strokeColor=#5b9aff;strokeWidth=2;fontColor=#5b9aff;fontFamily=Inter;fontSize=16;fontStyle=1;">
+          <mxGeometry x="53" y="317" width="463" height="68" as="geometry" />
+        </mxCell>
+        <mxCell id="V3" parent="1" vertex="1" value="V3 · Local authority&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#f0fdf6;font-weight:normal&quot;&gt;Peer binding · consent · single-use leases&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0d1a2e;strokeColor=#5b9aff;strokeWidth=2;fontColor=#5b9aff;fontFamily=Inter;fontSize=16;fontStyle=1;">
+          <mxGeometry x="564" y="317" width="463" height="68" as="geometry" />
+        </mxCell>
+        <mxCell id="V4" parent="1" vertex="1" value="V4 · Local clients&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#f0fdf6;font-weight:normal&quot;&gt;Desktop · CLI · service integration&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0d1a2e;strokeColor=#5b9aff;strokeWidth=2;fontColor=#5b9aff;fontFamily=Inter;fontSize=16;fontStyle=1;">
+          <mxGeometry x="296" y="430" width="488" height="68" as="geometry" />
+        </mxCell>
+        <mxCell id="V5" parent="1" vertex="1" value="V5 · Mesh authority&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#f0fdf6;font-weight:normal&quot;&gt;Device delegation · policy epochs · partitions&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0d1a2e;strokeColor=#5b9aff;strokeWidth=2;fontColor=#5b9aff;fontFamily=Inter;fontSize=16;fontStyle=1;">
+          <mxGeometry x="296" y="537" width="488" height="68" as="geometry" />
+        </mxCell>
+        <mxCell id="V6" parent="1" vertex="1" value="V6 · Client and adapter coverage&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#f0fdf6;font-weight:normal&quot;&gt;Browser · workload rotation · external providers&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#241b0e;strokeColor=#f5a623;strokeWidth=2;fontColor=#f5a623;fontFamily=Inter;fontSize=16;fontStyle=1;">
+          <mxGeometry x="296" y="644" width="488" height="68" as="geometry" />
+        </mxCell>
+        <mxCell id="V7" parent="1" vertex="1" value="V7 · Replication and deployment&lt;br&gt;&lt;span style=&quot;font-size:14px;color:#f0fdf6;font-weight:normal&quot;&gt;Trusted restore · revocation · signed rollback&lt;/span&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#241b0e;strokeColor=#f5a623;strokeWidth=2;fontColor=#f5a623;fontFamily=Inter;fontSize=16;fontStyle=1;">
+          <mxGeometry x="296" y="751" width="488" height="68" as="geometry" />
+        </mxCell>
+        <mxCell id="legend" parent="1" vertex="1" value="Green: foundation     ·     Blue: implementation     ·     Amber: qualification     ·     Arrow: prerequisite" style="rounded=1;whiteSpace=wrap;html=1;fillColor=none;strokeColor=#8aaa97;strokeWidth=2;fontColor=#8aaa97;fontFamily=Inter;fontSize=15;fontStyle=1;strokeColor=none;">
+          <mxGeometry x="48" y="843" width="984" height="40" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

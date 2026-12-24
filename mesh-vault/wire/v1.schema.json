@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Mesh Vault V1 control request or neutral error (syntax only)",
+  "oneOf": [{"$ref":"#/$defs/request"}, {"$ref":"#/$defs/error"}],
+  "$defs": {
+    "id": {"type":"string", "maxLength":128, "pattern":"^[a-z0-9-]+(?:[.][a-z0-9-]+)*(?![\\s\\S])"},
+    "ref": {"type":"string", "maxLength":265, "pattern":"^vault://(?=[a-z0-9.-]{1,128}/)[a-z0-9-]+(?:[.][a-z0-9-]+)*/(?=[a-z0-9.-]{1,128}(?![\\s\\S]))[a-z0-9-]+(?:[.][a-z0-9-]+)*(?![\\s\\S])"},
+    "positive": {"type":"integer", "minimum":1, "maximum":9007199254740991},
+    "kind": {"enum":["password","api-key","ssh-key"]},
+    "scope": {
+      "required":["purpose","audience","destination_id","destination_generation"],
+      "properties":{
+        "purpose":{"$ref":"#/$defs/id"}, "audience":{"$ref":"#/$defs/id"},
+        "destination_id":{"type":"string","pattern":"^[0-9a-f]{32}(?![\\s\\S])"},
+        "destination_generation":{"$ref":"#/$defs/positive"}
+      }
+    },
+    "request": {
+      "type":"object", "unevaluatedProperties":false,
+      "required":["version","request_id","op"],
+      "properties":{"version":{"const":1},"request_id":{"$ref":"#/$defs/id"}},
+      "oneOf":[
+        {"properties":{"op":{"enum":["capabilities","status"]}}},
+        {"required":["reference","kind"],"properties":{
+          "op":{"const":"create"},"reference":{"$ref":"#/$defs/ref"},"kind":{"$ref":"#/$defs/kind"}}},
+        {"required":["reference","kind","expected_revision"],"properties":{
+          "op":{"const":"replace"},"reference":{"$ref":"#/$defs/ref"},"kind":{"$ref":"#/$defs/kind"},"expected_revision":{"$ref":"#/$defs/positive"}}},
+        {"$ref":"#/$defs/scope","properties":{"op":{"const":"choose"}}},
+        {"$ref":"#/$defs/scope","required":["reference","revision","action","ttl_seconds"],"properties":{
+          "op":{"const":"authorize"},"reference":{"$ref":"#/$defs/ref"},"revision":{"$ref":"#/$defs/positive"},
+          "action":{"enum":["deliver_once","sign","delegate"]},"ttl_seconds":{"type":"integer","minimum":1,"maximum":30}}},
+        {"required":["handle_id"],"properties":{"op":{"enum":["consume","release"]},"handle_id":{"$ref":"#/$defs/id"}}},
+        {"required":["reference","expected_revision"],"properties":{
+          "op":{"enum":["rotate","revoke","delete"]},"reference":{"$ref":"#/$defs/ref"},"expected_revision":{"$ref":"#/$defs/positive"}}},
+        {"required":["vault_id"],"properties":{"op":{"const":"lock"},"vault_id":{"$ref":"#/$defs/id"}}},
+        {"required":["reference"],"properties":{"op":{"const":"watch"},"reference":{"$ref":"#/$defs/ref"}}}
+      ]
+    },
+    "error": {
+      "type":"object", "additionalProperties":false,"required":["version","error"],
+      "properties":{"version":{"const":1},"error":{"enum":["denied","locked","unsupported","unavailable","conflict","expired","revoked","rate_limited","invalid_request","outcome_unknown"]}}
+    }
+  }
+}
