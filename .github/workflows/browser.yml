@@ -31,7 +31,9 @@ jobs:
       - name: Build, verify JS equivalence and stage a private desktop tree
         run: sh check.sh
       - name: Exercise web content and native controls
-        run: python3 -B tests/smoke.py "$PWD/target/release/ozma-browser"
+        run: |
+          python3 -B tests/smoke.py "$PWD/target/release/ozma-browser"
+          python3 -B tests/home_probe.py "$PWD/target/release/ozma-browser"
       - name: Verify web process sandbox and page JavaScript
         run: xvfb-run -a dbus-run-session -- python3 -B verify_sandbox.py "$PWD/target/release/ozma-browser"
       - name: Exercise tab lifecycle and record process memory
@@ -46,5 +48,6 @@ jobs:
         run: |
           cargo fetch --locked --manifest-path admission/Cargo.toml
           python3 -B admission/report.py target/release/ozma-browser
+          cargo test --manifest-path admission/Cargo.toml --locked --offline --test owner -- --ignored
           B6_BROWSER="$PWD/target/release/ozma-browser" cargo test --manifest-path admission/Cargo.toml --locked --offline --test staging -- --ignored
           python3 -B admission/display.py target/release/ozma-browser

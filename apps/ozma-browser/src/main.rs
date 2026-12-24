@@ -4,10 +4,12 @@ mod memory_format;
 mod policy;
 mod ui;
 
-const USAGE: &str = "ozma-browser [--no-js] [--native-start] [--memory-budget-mib N] [URL]
+const USAGE: &str =
+    "ozma-browser [--no-js] [--native-start] [--native-home] [--memory-budget-mib N] [URL]
 Ozma Browser for Linux · ephemeral web session
   --no-js                  Disable JavaScript in web content
   --native-start           Request reviewed native formatting
+  --native-home            Show new Home tabs in GTK until navigation
   --memory-budget-mib N    Reclaim inactive pristine Home views under pressure
   --self-test              Check the owned JS operation without a display
   --profile-js             Profile only the built-in greeting and emit JSON
@@ -42,6 +44,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         return Ok(());
     }
     let mut native = false;
+    let mut native_home = false;
     let mut javascript = true;
     let mut initial = None;
     let mut budget = None;
@@ -54,6 +57,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 return Ok(());
             }
             "--native-start" => native = true,
+            "--native-home" if !native_home => native_home = true,
             "--memory-status" if !status => status = true,
             "--memory-budget-mib" if budget.is_none() => {
                 let limit = args
@@ -72,7 +76,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
     }
     if status {
-        if initial.is_some() || budget.is_some() || !javascript {
+        if initial.is_some() || budget.is_some() || !javascript || native_home {
             return Err(USAGE.into());
         }
         let kib = memory::tree_pss_kib().ok_or("Process tree memory unavailable")?;
@@ -87,15 +91,11 @@ fn run(args: Vec<String>) -> Result<(), String> {
     }
     ui::run(
         initial,
-        || {
-            let greeting = engine::greeting(local_minute(), native)?;
-            Ok(include_str!("home.html")
-                .replace("{{greeting}}", &greeting)
-                .replace("{{js}}", if javascript { "Enabled" } else { "Disabled" }))
-        },
+        || engine::greeting(local_minute(), native),
         javascript,
         budget,
         native,
+        native_home,
     )
 }
 
@@ -121,6 +121,9 @@ mod tests {
             vec!["--memory-budget-mib", "-1"],
             vec!["--memory-budget-mib", "16", "--memory-budget-mib", "32"],
             vec!["--memory-status", "a.org"],
+            vec!["--memory-status", "--native-home"],
+            vec!["--native-home", "--native-home"],
+            vec!["--native-home", "javascript:alert(1)"],
             vec!["--profile-memory-format", "a.org"],
             vec!["--self-test", "--no-js"],
             vec!["a.org", "b.org"],

@@ -1,0 +1,409 @@
+{
+  "sha256": "d2ff1cd7f42114eaf95727da8c7ae9303af1d0812b78e89d976069f5674fa527",
+  "homes": 5,
+  "hold_seconds": 12,
+  "runs": [
+    {
+      "mode": "default",
+      "gui_passed": true,
+      "clean_exit": true,
+      "samples": [
+        {
+          "stage": "live pair",
+          "tabs": 2,
+          "processes": 14,
+          "pss_kib": 219089,
+          "rss_kib": 632780,
+          "missing_rollups": 0,
+          "complete": true
+        },
+        {
+          "stage": "inactive Homes",
+          "tabs": 8,
+          "processes": 50,
+          "pss_kib": 451663,
+          "rss_kib": 1779572,
+          "missing_rollups": 0,
+          "complete": true
+        },
+        {
+          "stage": "revisited pair",
+          "tabs": 8,
+          "processes": 50,
+          "pss_kib": 477441,
+          "rss_kib": 1848628,
+          "missing_rollups": 0,
+          "complete": true
+        }
+      ],
+      "step": "complete",
+      "activation_ns": [
+        {
+          "switch_to_title": 12283777,
+          "address_entry": 376885713,
+          "return_to_probe": 200843880
+        },
+        {
+          "switch_to_title": 12207658,
+          "address_entry": 375696306,
+          "return_to_probe": 202699761
+        },
+        {
+          "switch_to_title": 12219407,
+          "address_entry": 377381807,
+          "return_to_probe": 210656235
+        },
+        {
+          "switch_to_title": 12204168,
+          "address_entry": 375901978,
+          "return_to_probe": 200790701
+        },
+        {
+          "switch_to_title": 12200498,
+          "address_entry": 376746714,
+          "return_to_probe": 200846451
+        }
+      ],
+      "residency": null,
+      "posts": 1,
+      "memory_complete": true
+    },
+    {
+      "mode": "budget",
+      "gui_passed": true,
+      "clean_exit": true,
+      "samples": [
+        {
+          "stage": "live pair",
+          "tabs": 2,
+          "processes": 14,
+          "pss_kib": 263299,
+          "rss_kib": 634556,
+          "missing_rollups": 0,
+          "complete": true
+        },
+        {
+          "stage": "inactive Homes",
+          "tabs": 8,
+          "processes": 20,
+          "pss_kib": 303978,
+          "rss_kib": 842908,
+          "missing_rollups": 0,
+          "complete": true
+        },
+        {
+          "stage": "revisited pair",
+          "tabs": 8,
+          "processes": 50,
+          "pss_kib": 478230,
+          "rss_kib": 1851264,
+          "missing_rollups": 0,
+          "complete": true
+        }
+      ],
+      "step": "complete",
+      "activation_ns": [
+        {
+          "switch_to_title": 363912374,
+          "address_entry": 388712584,
+          "return_to_probe": 200815073
+        },
+        {
+          "switch_to_title": 363193691,
+          "address_entry": 377260281,
+          "return_to_probe": 201426297
+        },
+        {
+          "switch_to_title": 363246762,
+          "address_entry": 376312446,
+          "return_to_probe": 202730245
+        },
+        {
+          "switch_to_title": 363220093,
+          "address_entry": 377656395,
+          "return_to_probe": 201365937
+        },
+        {
+          "switch_to_title": 363301795,
+          "address_entry": 378209668,
+          "return_to_probe": 200798745
+        }
+      ],
+      "residency": {
+        "suspended": 5,
+        "restored": 5
+      },
+      "posts": 1,
+      "memory_complete": true
+    },
+    {
+      "mode": "native",
+      "gui_passed": true,
+      "clean_exit": true,
+      "samples": [
+        {
+          "stage": "live pair",
+          "tabs": 2,
+          "processes": 14,
+          "pss_kib": 261940,
+          "rss_kib": 633564,
+          "missing_rollups": 0,
+          "complete": true
+        },
+        {
+          "stage": "inactive Homes",
+          "tabs": 8,
+          "processes": 20,
+          "pss_kib": 296632,
+          "rss_kib": 840384,
+          "missing_rollups": 0,
+          "complete": true
+        },
+        {
+          "stage": "revisited pair",
+          "tabs": 8,
+          "processes": 50,
+          "pss_kib": 473620,
+          "rss_kib": 1838972,
+          "missing_rollups": 0,
+          "complete": true
+        }
+      ],
+      "step": "complete",
+      "activation_ns": [
+        {
+          "switch_to_title": 12273180,
+          "address_entry": 376975021,
+          "return_to_probe": 553282177
+        },
+        {
+          "switch_to_title": 12267159,
+          "address_entry": 376898601,
+          "return_to_probe": 502650012
+        },
+        {
+          "switch_to_title": 12242489,
+          "address_entry": 375789736,
+          "return_to_probe": 451454603
+        },
+        {
+          "switch_to_title": 12220809,
+          "address_entry": 376594471,
+          "return_to_probe": 454722673
+        },
+        {
+          "switch_to_title": 12267780,
+          "address_entry": 378991174,
+          "return_to_probe": 451648527
+        }
+      ],
+      "residency": {
+        "suspended": 0,
+        "restored": 0
+      },
+      "posts": 1,
+      "memory_complete": true
+    },
+    {
+      "mode": "native",
+      "gui_passed": true,
+      "clean_exit": true,
+      "samples": [
+        {
+          "stage": "live pair",
+          "tabs": 2,
+          "processes": 14,
+          "pss_kib": 261809,
+          "rss_kib": 633216,
+          "missing_rollups": 0,
+          "complete": true
+        },
+        {
+          "stage": "inactive Homes",
+          "tabs": 8,
+          "processes": 20,
+          "pss_kib": 303294,
+          "rss_kib": 840168,
+          "missing_rollups": 0,
+          "complete": true
+        },
+        {
+          "stage": "revisited pair",
+          "tabs": 8,
+          "processes": 50,
+          "pss_kib": 474717,
+          "rss_kib": 1837664,
+          "missing_rollups": 0,
+          "complete": true
+        }
+      ],
+      "step": "complete",
+      "activation_ns": [
+        {
+          "switch_to_title": 12298260,
+          "address_entry": 375980716,
+          "return_to_probe": 451569558
+        },
+        {
+          "switch_to_title": 12245150,
+          "address_entry": 376478280,
+          "return_to_probe": 456247465
+        },
+        {
+          "switch_to_title": 13296186,
+          "address_entry": 376008678,
+          "return_to_probe": 455735593
+        },
+        {
+          "switch_to_title": 12246220,
+          "address_entry": 377376316,
+          "return_to_probe": 457001322
+        },
+        {
+          "switch_to_title": 12275580,
+          "address_entry": 377590357,
+          "return_to_probe": 451526512
+        }
+      ],
+      "residency": {
+        "suspended": 0,
+        "restored": 0
+      },
+      "posts": 1,
+      "memory_complete": true
+    },
+    {
+      "mode": "budget",
+      "gui_passed": true,
+      "clean_exit": true,
+      "samples": [
+        {
+          "stage": "live pair",
+          "tabs": 2,
+          "processes": 14,
+          "pss_kib": 263069,
+          "rss_kib": 634348,
+          "missing_rollups": 0,
+          "complete": true
+        },
+        {
+          "stage": "inactive Homes",
+          "tabs": 8,
+          "processes": 20,
+          "pss_kib": 304450,
+          "rss_kib": 842972,
+          "missing_rollups": 0,
+          "complete": true
+        },
+        {
+          "stage": "revisited pair",
+          "tabs": 8,
+          "processes": 50,
+          "pss_kib": 478862,
+          "rss_kib": 1850300,
+          "missing_rollups": 0,
+          "complete": true
+        }
+      ],
+      "step": "complete",
+      "activation_ns": [
+        {
+          "switch_to_title": 366104691,
+          "address_entry": 377521486,
+          "return_to_probe": 201561993
+        },
+        {
+          "switch_to_title": 364204820,
+          "address_entry": 391295657,
+          "return_to_probe": 201877134
+        },
+        {
+          "switch_to_title": 363949630,
+          "address_entry": 378153962,
+          "return_to_probe": 201561242
+        },
+        {
+          "switch_to_title": 363522787,
+          "address_entry": 376553274,
+          "return_to_probe": 200945320
+        },
+        {
+          "switch_to_title": 363350947,
+          "address_entry": 379708872,
+          "return_to_probe": 201053901
+        }
+      ],
+      "residency": {
+        "suspended": 5,
+        "restored": 5
+      },
+      "posts": 1,
+      "memory_complete": true
+    },
+    {
+      "mode": "default",
+      "gui_passed": true,
+      "clean_exit": true,
+      "samples": [
+        {
+          "stage": "live pair",
+          "tabs": 2,
+          "processes": 14,
+          "pss_kib": 262129,
+          "rss_kib": 632748,
+          "missing_rollups": 0,
+          "complete": true
+        },
+        {
+          "stage": "inactive Homes",
+          "tabs": 8,
+          "processes": 50,
+          "pss_kib": 450954,
+          "rss_kib": 1779756,
+          "missing_rollups": 0,
+          "complete": true
+        },
+        {
+          "stage": "revisited pair",
+          "tabs": 8,
+          "processes": 50,
+          "pss_kib": 477114,
+          "rss_kib": 1848912,
+          "missing_rollups": 0,
+          "complete": true
+        }
+      ],
+      "step": "complete",
+      "activation_ns": [
+        {
+          "switch_to_title": 12259221,
+          "address_entry": 375611906,
+          "return_to_probe": 200782279
+        },
+        {
+          "switch_to_title": 12232461,
+          "address_entry": 375854278,
+          "return_to_probe": 200832929
+        },
+        {
+          "switch_to_title": 12202481,
+          "address_entry": 377314457,
+          "return_to_probe": 200923260
+        },
+        {
+          "switch_to_title": 12280411,
+          "address_entry": 376241741,
+          "return_to_probe": 200957641
+        },
+        {
+          "switch_to_title": 12619843,
+          "address_entry": 378892947,
+          "return_to_probe": 251236894
+        }
+      ],
+      "residency": null,
+      "posts": 1,
+      "memory_complete": true
+    }
+  ]
+}

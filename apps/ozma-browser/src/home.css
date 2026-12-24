@@ -1,0 +1,19 @@
+#ozma-native-home { background: #101925; color: #eef6f7; font: 17px sans-serif; }
+#ozma-home-column { min-width: 610px; margin-top: 80px; }
+#ozma-mark {
+    min-width: 26px; min-height: 26px;
+    border: 5px solid #7ee6cb; border-radius: 50%;
+    box-shadow: inset 0 0 0 3px #101925, inset -7px -5px #30948f;
+}
+#ozma-brand { font-size: 13px; font-weight: bold; letter-spacing: 2px; }
+#ozma-greeting { font-size: 58px; font-weight: bold; letter-spacing: -2.5px; margin: 41px 0 10px; }
+#ozma-hint { color: #becdd9; }
+#ozma-key { font-size: 15px; border: 1px solid #526475; border-radius: 5px; padding: 2px 6px; color: #f2fcff; }
+#ozma-links { margin-top: 32px; }
+#ozma-start-link {
+    background: transparent; box-shadow: none; text-shadow: none;
+    padding: 0; border: none; border-bottom: 1px solid #3d796f; border-radius: 0;
+    color: #8be9d1; font: 17px sans-serif;
+}
+#ozma-start-link:hover, #ozma-start-link:focus { color: white; border-color: white; }
+#ozma-footer { margin-top: 64px; border-top: 1px solid #314254; padding-top: 16px; color: #a9bbcc; font-size: 14px; }

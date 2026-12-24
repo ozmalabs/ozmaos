@@ -5,6 +5,8 @@ cd "$(dirname "$0")"
 python3 -B plan/check.py
 python3 -B plan/test_wave2.py
 python3 -B plan/activation.py
+python3 -B plan/test_native_home.py
+python3 -B scaling/test_scale.py
 python3 -B limits/test_run.py
 python3 -B costs/test_diagnose.py
 python3 -B plan/verify_wave3.py

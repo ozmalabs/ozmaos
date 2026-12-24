@@ -197,3 +197,48 @@ was about 351 ms in both orders. Median time from the address helper returning
 to the first probe title was 200.8–200.9 ms in all four sessions. These host
 results support keeping Home reclamation optional. Run `python3 -B plan/activation.py`
 without arguments to check the retained observations.
+
+## Native Home and live tabs
+
+`--native-home` gives pristine tabs a GTK representation. The greeting still
+comes from the chosen execution path; GTK owns the presentation until an
+accepted navigation creates the WebKit view. The GTK controls use the normal
+HTTP(S) policy. Historical pages stay in WebKit. The [GUI probe](../tests/home_probe.py)
+checked for zero WebKit web processes at 1, 2 and 16 pristine tabs and verified
+promotion, redirects, switching, closed-address recovery and JS-off behavior.
+
+The [matched trial](results/native-home.json) ran default, budget, native,
+native, budget, default on the [same release](results/native-admission.json).
+Budget and native both used the 1 MiB application trigger. Each session held
+five inactive Homes with three live sites, then navigated each Home to its own
+loopback probe. All sessions retained form and JS state and submitted one POST.
+Budget restored all five views each time. GTK Home required no suspensions.
+
+| Mode, in order | Inactive PSS MiB | Switch → title ms | After Return → JS title ms | Full interaction ms |
+|---|---:|---:|---:|---:|
+| Default | 441.1 | 12.2 | 200.8 | 590.0 |
+| Budget | 296.9 | 363.2 | 201.4 | 942.3 |
+| Native | 289.7 | 12.3 | 454.7 | 843.5 |
+| Native | 296.2 | 12.3 | 455.7 | 845.0 |
+| Budget | 297.3 | 363.9 | 201.6 | 944.1 |
+| Default | 440.4 | 12.3 | 200.9 | 589.5 |
+
+Times are medians of five observations. The full interval includes XTest
+address entry (~377 ms) and a page timer. The first default two-site baseline
+was 214 MiB versus 255.7–257.1 MiB in the other sessions. Other host activity
+and shared pages affect PSS. The observed 32.7–34.3% difference vs default
+applies only during inactivity. After all eight sites were live, PSS ranged
+from 462.5 to 467.6 MiB. GTK saves the wait on selection but delays first
+navigation. Keep this mode opt-in.
+
+```sh
+python3 -B tests/home_probe.py target/release/ozma-browser
+python3 -B plan/native_home.py plan/results/native-home.json
+python3 -B plan/native_home.py --binary target/release/ozma-browser target/new-trial.json
+```
+
+The [16-tab ledger exercise](../scaling/README.md) found smaller Ozma tree
+PSS than Firefox through five tabs, then larger totals at 8, 12 and 16.
+All builds retained edits across 45 checks per session. Keep the two Ozma
+builds separate. [Desktop integration gates](../admission/desktop-gates.md)
+remain open for authenticated graphical authority, device and image testing.

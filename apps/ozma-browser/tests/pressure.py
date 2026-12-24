@@ -108,8 +108,10 @@ def residency(log, enabled):
     return dict(suspended=suspended, restored=restored)
 
 
-def exercise(binary, enabled, report):
+def exercise(binary, enabled, report, native_home=False):
     args = ['--memory-budget-mib', '1'] if enabled else []
+    if native_home:
+        args.append('--native-home')
     with fixture() as (base, hits), tempfile.TemporaryFile() as log:
         x = Display()
         browser = subprocess.Popen([binary, *args, base + 'live'], stderr=log)
@@ -196,7 +198,10 @@ def exercise(binary, enabled, report):
                 raise RuntimeError('unexpected request counts')
             report['step'] = 'residency'
             counts = report['residency'] = residency(log, enabled)
-            if enabled:
+            if native_home:
+                if counts != dict(restored=0, suspended=0):
+                    raise RuntimeError('native Home unexpectedly reclaimed')
+            elif enabled:
                 if not 0 < counts['restored'] == counts['suspended'] <= HOMES:
                     raise RuntimeError('expected paired Home transitions')
             elif counts and any(counts.values()):
@@ -211,10 +216,10 @@ def exercise(binary, enabled, report):
             x.close(x.d)
 
 
-def worker(binary, enabled):
+def worker(binary, enabled, native_home=False):
     report = dict(gui_passed=False, clean_exit=False, samples=[], step='startup')
     try:
-        exercise(binary, enabled, report)
+        exercise(binary, enabled, report, native_home)
     except Exception as exc:
         report['error'] = type(exc).__name__
     samples = report['samples']
@@ -223,6 +228,8 @@ def worker(binary, enabled):
 
 
 def run(binary, mode):
+    if mode not in ('default', 'budget', 'native'):
+        raise ValueError('unknown pressure mode')
     with tempfile.TemporaryDirectory(prefix='ozma-pressure-', dir='/tmp') as home:
         env = dict(PATH='/usr/bin:/bin', HOME=home, LANG='C.UTF-8', GDK_BACKEND='x11',
                    GSETTINGS_BACKEND='memory', GIO_USE_VFS='local', NO_AT_BRIDGE='1',
@@ -233,7 +240,7 @@ def run(binary, mode):
             os.mkdir(env[key], 0o700)
         command = ['xvfb-run', '-a', 'dbus-run-session', '--', sys.executable, '-IB', '-c',
                    'import sys; sys.path.insert(0, sys.argv[1]); import pressure; '
-                   'pressure.worker(sys.argv[2], sys.argv[3] == "budget")',
+                   'pressure.worker(sys.argv[2], sys.argv[3] != "default", sys.argv[3] == "native")',
                    str(Path(__file__).resolve().parent), binary, mode]
         runner = subprocess.Popen(command, cwd=home, env=env, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

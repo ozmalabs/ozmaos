@@ -65,6 +65,17 @@ unsafe extern "C" {
     pub fn gtk_container_add(parent: Obj, child: Obj);
     pub fn gtk_container_set_border_width(container: Obj, width: u32);
     pub fn gtk_widget_set_name(widget: Obj, name: Str);
+    pub fn gtk_widget_set_halign(widget: Obj, align: i32);
+    pub fn gtk_widget_set_can_focus(widget: Obj, focus: i32);
+    pub fn gtk_widget_get_screen(widget: Obj) -> Obj;
+    pub fn gtk_css_provider_new() -> Obj;
+    pub fn gtk_css_provider_load_from_data(
+        provider: Obj,
+        data: Str,
+        len: isize,
+        error: *mut *mut GError,
+    ) -> i32;
+    pub fn gtk_style_context_add_provider_for_screen(screen: Obj, provider: Obj, priority: u32);
     pub fn gtk_widget_set_tooltip_text(widget: Obj, text: Str);
     pub fn gtk_widget_set_sensitive(widget: Obj, sensitive: i32);
     pub fn gtk_widget_show_all(widget: Obj);

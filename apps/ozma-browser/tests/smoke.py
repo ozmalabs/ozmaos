@@ -132,6 +132,8 @@ def exercise(binary, disabled):
 
 
 def run(binary, mode):
+    if mode not in ('--on', '--off', '--native-home', '--native-home-off'):
+        raise ValueError('unknown smoke mode')
     with tempfile.TemporaryDirectory(prefix='ozma-smoke-', dir='/tmp') as home:
         env = dict(PATH='/usr/bin:/bin', HOME=home, LANG='C.UTF-8', GDK_BACKEND='x11',
                    GSETTINGS_BACKEND='memory', GIO_USE_VFS='local', NO_AT_BRIDGE='1',
@@ -140,9 +142,10 @@ def run(binary, mode):
                     'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'TMPDIR'):
             env[key] = os.path.join(home, key)
             os.mkdir(env[key], 0o700)
+        module = 'home_probe' if mode.startswith('--native-home') else 'smoke'
         command = ['xvfb-run', '-a', 'dbus-run-session', '--', sys.executable, '-IB', '-c',
-                   'import sys; sys.path.insert(0, sys.argv[1]); import smoke; '
-                   'smoke.exercise(sys.argv[2], sys.argv[3] == "--off")',
+                   f'import sys; sys.path.insert(0, sys.argv[1]); import {module} as probe; '
+                   'probe.exercise(sys.argv[2], sys.argv[3].endswith("-off"))',
                    str(Path(__file__).resolve().parent), binary, mode]
         with tempfile.TemporaryFile(dir=home) as log:
             runner = subprocess.Popen(command, cwd=home, env=env, stdin=subprocess.DEVNULL,

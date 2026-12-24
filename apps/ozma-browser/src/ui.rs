@@ -26,6 +26,7 @@ struct Browser {
     context: Obj,
     javascript: bool,
     home: CString,
+    native_home: Option<CString>,
     alive: Cell<bool>,
     tabs: RefCell<Tabs<Rc<Slot>>>,
     pressure: Option<RefCell<Pressure>>,
@@ -47,6 +48,8 @@ struct Ui {
     root: Obj,
     label: Obj,
     view: Obj,
+    // A native shell is replaced wholesale on first accepted navigation.
+    native: bool,
     back: Obj,
     forward: Obj,
     reload: Obj,
@@ -107,9 +110,101 @@ unsafe fn button(row: Obj, name: &CStr, label: &CStr, tip: &CStr) -> Obj {
     widget
 }
 
+#[derive(Debug, PartialEq)]
+enum Shell<'a> {
+    Native(&'a CStr),
+    Web,
+    Restore,
+}
+
+impl<'a> Shell<'a> {
+    fn new(heading: Option<&'a CStr>, initial: Option<&str>) -> Self {
+        match (heading, initial) {
+            (Some(heading), None) => Self::Native(heading),
+            _ => Self::Web,
+        }
+    }
+}
+
+fn js_status(enabled: bool) -> &'static str {
+    if enabled {
+        "Enabled"
+    } else {
+        "Disabled"
+    }
+}
+
+const LINKS: [(&CStr, &str); 3] = [
+    (c"OzmaOS", "https://github.com/ozmalabs/ozmaos"),
+    (c"MDN Web Docs", "https://developer.mozilla.org/"),
+    (c"Wikipedia", "https://www.wikipedia.org/"),
+];
+
+unsafe fn style_home(window: Obj) {
+    let provider = gtk_css_provider_new();
+    let css = include_str!("home.css");
+    gtk_css_provider_load_from_data(
+        provider,
+        css.as_ptr().cast(),
+        css.len() as isize,
+        ptr::null_mut(),
+    );
+    gtk_style_context_add_provider_for_screen(gtk_widget_get_screen(window), provider, 600);
+    g_object_unref(provider);
+}
+
+unsafe fn build_home(ui: &Rc<Ui>, heading: &CStr, javascript: bool) {
+    unsafe fn label(parent: Obj, name: &CStr, value: &CStr) {
+        let child = named(gtk_label_new(value.as_ptr()), name);
+        gtk_label_set_xalign(child, 0.0);
+        gtk_box_pack_start(parent, child, 0, 1, 0);
+    }
+    gtk_widget_set_can_focus(ui.view, 1);
+    let column = named(gtk_box_new(1, 0), c"ozma-home-column");
+    gtk_widget_set_halign(column, 3); // GTK_ALIGN_CENTER
+    gtk_box_pack_start(ui.view, column, 0, 1, 0);
+    let brand = gtk_box_new(0, 14);
+    gtk_box_pack_start(column, brand, 0, 1, 0);
+    label(brand, c"ozma-mark", c"");
+    label(brand, c"ozma-brand", c"OZMA BROWSER");
+    label(column, c"ozma-greeting", heading);
+    let hint = gtk_box_new(0, 5);
+    gtk_box_pack_start(column, hint, 0, 1, 0);
+    label(hint, c"ozma-hint", c"Press");
+    label(hint, c"ozma-key", c"Ctrl");
+    label(hint, c"ozma-hint", c"+");
+    label(hint, c"ozma-key", c"L");
+    label(hint, c"ozma-hint", c"to enter a web address.");
+    let nav = named(gtk_box_new(0, 16), c"ozma-links");
+    gtk_box_pack_start(column, nav, 0, 1, 0);
+    // Ordinary buttons keep activation inside the shell's HTTP(S) policy.
+    macro_rules! link {
+        ($i:literal) => {{
+            let (caption, uri) = LINKS[$i];
+            let link = button(
+                nav,
+                c"ozma-start-link",
+                caption,
+                &CString::new(uri).unwrap(),
+            );
+            on!(ui, link, "clicked", |s| -> () { s.navigate(LINKS[$i].1) });
+        }};
+    }
+    link!(0);
+    link!(1);
+    link!(2);
+    let footer = CString::new(format!(
+        "Temporary session   ·   Page JavaScript: {}",
+        js_status(javascript)
+    ))
+    .unwrap();
+    label(column, c"ozma-footer", &footer);
+}
+
 impl Ui {
     unsafe fn eligible(&self) -> bool {
         self.alive.get()
+            && !self.native
             && self.home.get() == Home::Ready
             && !self.loading_home.get()
             && !self.provisional.get()
@@ -124,7 +219,12 @@ impl Ui {
     }
 
     unsafe fn title(&self, active: bool) {
-        let title: String = text(webkit_web_view_get_title(self.view))
+        let raw = if self.native {
+            "Home".into()
+        } else {
+            text(webkit_web_view_get_title(self.view))
+        };
+        let title: String = raw
             .chars()
             .filter(|c| {
                 !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
@@ -183,6 +283,11 @@ impl Ui {
     }
 
     unsafe fn controls(&self) {
+        if self.native {
+            gtk_widget_set_sensitive(self.back, 0);
+            gtk_widget_set_sensitive(self.forward, 0);
+            return;
+        }
         gtk_widget_set_sensitive(self.back, webkit_web_view_can_go_back(self.view));
         gtk_widget_set_sensitive(self.forward, webkit_web_view_can_go_forward(self.view));
         let busy = webkit_web_view_is_loading(self.view) != 0;
@@ -202,6 +307,20 @@ impl Ui {
         self.home.set(Home::Protected);
         if !policy::allowed(uri) {
             self.message("Blocked address. Only HTTP and HTTPS are available.");
+            return;
+        }
+        if self.native {
+            let Some(browser) = self.browser.upgrade() else {
+                return;
+            };
+            let Some(slot) = browser.find(self.page) else {
+                return;
+            };
+            self.alive.set(false);
+            let web = browser.populate(&slot, Shell::Web);
+            gtk_widget_destroy(self.root);
+            web.title(browser.current_page() == self.page);
+            web.navigate(uri);
             return;
         }
         if let Ok(uri) = CString::new(uri) {
@@ -228,6 +347,12 @@ impl Ui {
     }
 
     unsafe fn load_home(&self) {
+        if self.native {
+            self.message("");
+            self.restore_address();
+            self.focus_address();
+            return;
+        }
         webkit_web_view_stop_loading(self.view);
         self.loading_home.set(true);
         let Some(browser) = self.browser.upgrade() else {
@@ -252,6 +377,9 @@ impl Ui {
     }
 
     unsafe fn history(&self, back: bool) {
+        if self.native {
+            return;
+        }
         self.home.set(Home::Protected);
         gtk_widget_grab_focus(self.view);
         if back {
@@ -274,7 +402,7 @@ impl Ui {
                 if gtk_widget_has_focus(self.address) != 0 {
                     self.restore_address();
                     gtk_widget_grab_focus(self.view);
-                } else if webkit_web_view_is_loading(self.view) != 0 {
+                } else if !self.native && webkit_web_view_is_loading(self.view) != 0 {
                     self.home.set(Home::Protected);
                     webkit_web_view_stop_loading(self.view);
                 } else {
@@ -318,7 +446,7 @@ impl Ui {
 }
 
 unsafe fn connect(ui: &Rc<Ui>, home: Obj, go: Obj) {
-    if ui.home.get() == Home::Requested {
+    if !ui.native && ui.home.get() == Home::Requested {
         on!(ui, ui.address, "changed", |s| -> () {
             if !text(gtk_entry_get_text(s.address)).is_empty() {
                 s.home.set(Home::Protected);
@@ -355,12 +483,15 @@ unsafe fn connect(ui: &Rc<Ui>, home: Obj, go: Obj) {
     on!(ui, ui.forward, "clicked", |s| -> () { s.history(false) });
     on!(ui, ui.reload, "clicked", |s| -> () {
         s.home.set(Home::Protected);
-        if webkit_web_view_is_loading(s.view) != 0 {
+        if !s.native && webkit_web_view_is_loading(s.view) != 0 {
             webkit_web_view_stop_loading(s.view);
         } else {
             s.reload();
         }
     });
+    if ui.native {
+        return;
+    }
     let view = ui.view;
     on!(ui, view, "focus-in-event", |s, _event: Obj| -> i32 {
         s.restore_address();
@@ -572,10 +703,11 @@ unsafe fn monitor(browser: &Rc<Browser>, label: Obj, native: bool) {
 /// Called once from main. GTK owns the widget tree until window destruction.
 pub fn run(
     initial: Option<String>,
-    home_html: impl FnOnce() -> Result<String, String>,
+    greeting: impl FnOnce() -> Result<String, String>,
     javascript: bool,
     budget_mib: Option<u32>,
     native_format: bool,
+    native_home: bool,
 ) -> Result<(), String> {
     unsafe {
         if gtk_init_check(ptr::null_mut(), ptr::null_mut()) == 0 {
@@ -588,9 +720,16 @@ pub fn run(
             return Err("WebKit sandbox unavailable.".into());
         }
         // WebKit must initialize its main-loop integration before standalone JSC.
-        let markup = match home_html()
-            .and_then(|s| CString::new(s).map_err(|_| "Invalid home markup".into()))
-        {
+        let (markup, heading) = match greeting().and_then(|s| {
+            let html = include_str!("home.html")
+                .replace("{{greeting}}", &s)
+                .replace("{{js}}", js_status(javascript));
+            let markup = CString::new(html).map_err(|_| "Invalid home markup")?;
+            Ok((
+                markup,
+                native_home.then(|| CString::new(format!("{s}.")).unwrap()),
+            ))
+        }) {
             Ok(value) => value,
             Err(error) => {
                 g_object_unref(context);
@@ -600,6 +739,9 @@ pub fn run(
         let manager = webkit_web_context_get_website_data_manager(context);
         webkit_website_data_manager_set_tls_errors_policy(manager, 1); // FAIL
         let window = named(gtk_window_new(0), c"ozma-browser");
+        if native_home {
+            style_home(window);
+        }
         gtk_window_set_title(window, c"Ozma Browser".as_ptr());
         gtk_window_set_default_size(window, 1100, 760);
         let book = named(gtk_notebook_new(), c"ozma-tabs");
@@ -626,6 +768,7 @@ pub fn run(
             context,
             javascript,
             home: markup,
+            native_home: heading,
             alive: Cell::new(true),
             tabs: RefCell::default(),
             pressure: budget_mib.map(|mib| RefCell::new(Pressure::new(mib))),
@@ -706,7 +849,7 @@ impl Browser {
                 if let Some(ui) = tab.ui() {
                     ui.title(true);
                 } else if let Some(p) = &s.pressure {
-                    s.populate(&tab, true);
+                    s.populate(&tab, Shell::Restore);
                     p.borrow_mut().restored += 1;
                 }
             }
@@ -714,7 +857,7 @@ impl Browser {
         on!(Browser; self, self.context, "download-started", |s, download: Obj| -> () {
             let view = webkit_download_get_web_view(download);
             webkit_download_cancel(download);
-            let tab = s.tabs.borrow().live().iter().filter_map(|tab| tab.ui()).find(|tab| tab.view == view);
+            let tab = s.tabs.borrow().live().iter().filter_map(|tab| tab.ui()).find(|tab| !tab.native && tab.view == view);
             if let Some(tab) = tab { tab.message("Downloads are disabled."); }
         });
     }
@@ -797,7 +940,10 @@ impl Browser {
         on!(Slot; &slot, close, "clicked", |s| -> () {
             if let Some(browser) = s.browser.upgrade() { browser.close(&s); }
         });
-        let ui = self.populate(&slot, false);
+        let ui = self.populate(
+            &slot,
+            Shell::new(self.native_home.as_deref(), initial.as_deref()),
+        );
         gtk_widget_show_all(header);
         gtk_widget_show(page);
         self.tabs.borrow_mut().push(slot);
@@ -810,7 +956,7 @@ impl Browser {
         }
     }
 
-    unsafe fn populate(self: &Rc<Self>, slot: &Slot, restoring: bool) -> Rc<Ui> {
+    unsafe fn web_view(&self) -> Obj {
         let view = named(
             webkit_web_view_new_with_context(self.context),
             c"ozma-web-view",
@@ -822,7 +968,16 @@ impl Browser {
         webkit_settings_set_enable_fullscreen(settings, 0);
         webkit_settings_set_javascript_can_open_windows_automatically(settings, 0);
         webkit_settings_set_javascript_can_access_clipboard(settings, 0);
+        view
+    }
 
+    unsafe fn populate(self: &Rc<Self>, slot: &Slot, shell: Shell<'_>) -> Rc<Ui> {
+        let native = matches!(shell, Shell::Native(_));
+        let view = if native {
+            named(gtk_box_new(1, 0), c"ozma-native-home")
+        } else {
+            self.web_view()
+        };
         let root = named(gtk_box_new(1, 0), c"ozma-shell");
         gtk_box_pack_start(slot.page, root, 1, 1, 0);
         let row = named(gtk_box_new(0, 6), c"ozma-navigation");
@@ -855,6 +1010,7 @@ impl Browser {
             root,
             label: slot.label,
             view,
+            native,
             back,
             forward,
             reload,
@@ -863,7 +1019,7 @@ impl Browser {
             status,
             alive: Cell::new(true),
             loading_home: Cell::new(false),
-            home: Cell::new(if self.pressure.is_some() {
+            home: Cell::new(if !native && self.pressure.is_some() {
                 Home::Requested
             } else {
                 Home::Protected
@@ -874,13 +1030,45 @@ impl Browser {
         });
         slot.content.replace(Some(ui.clone()));
         connect(&ui, home, go);
+        if let Shell::Native(heading) = shell {
+            build_home(&ui, heading, self.javascript);
+        }
         ui.controls();
         gtk_widget_show_all(root);
         gtk_widget_hide(status);
-        if restoring {
+        if matches!(shell, Shell::Restore) {
             ui.title(true);
             ui.load_home();
         }
         ui
+    }
+}
+
+#[cfg(test)]
+mod home_tests {
+    use super::*;
+
+    #[test]
+    fn only_opted_in_new_blank_tabs_start_native() {
+        let heading = c"Good morning.";
+        assert_eq!(Shell::new(Some(heading), None), Shell::Native(heading));
+        assert_eq!(Shell::new(None, None), Shell::Web);
+        assert_eq!(
+            Shell::new(Some(heading), Some("https://example.org/")),
+            Shell::Web
+        );
+    }
+
+    #[test]
+    fn start_links_match_web_home_and_pass_policy() {
+        let html = include_str!("home.html");
+        assert_eq!(html.matches("<a href=").count(), LINKS.len());
+        for (caption, uri) in LINKS {
+            assert!(policy::allowed(uri));
+            assert!(html.contains(&format!(
+                "<a href=\"{uri}\">{}</a>",
+                caption.to_str().unwrap()
+            )));
+        }
     }
 }

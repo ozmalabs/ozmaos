@@ -7,7 +7,7 @@ session with up to 16 live tabs and native navigation controls. WebKit runs page
 web process using JavaScriptCore. There is no Node runtime, shell command
 handler or JavaScript bridge to OzmaOS. The UI does not acquire broker grants.
 
-See the [browser and JavaScript DAG](plan/README.md), [first-wave results](plan/README.md#wave-1-results)
+See the [browser and JavaScript DAG](plan/README.md), [first-wave results](plan/README.md#wave-1-results),
 [pressure and admission results](plan/README.md#wave-2-results), and
 [constrained Linux host trials](plan/README.md#wave-3-host-results).
 
@@ -48,6 +48,20 @@ features may not work. Network navigation uses WebKit's TLS validation.
 ## Scope and verification
 
 ### Experimental memory controls
+
+`--native-home` displays a GTK start page for pristine tabs. On HTTP(S)
+navigation the tab gets a WebKit view with the usual private context and page
+settings. Returning Home after visiting a website retains the existing WebKit
+path. This option is independent of `--native-start`, which selects the
+implementation of the greeting and memory formatter. The normal launch
+continues to use WebKit for Home.
+
+![GTK Home with the page JavaScript setting enabled](native-home.png)
+
+In the [six-session trial](plan/README.md#native-home-and-live-tabs), the GTK
+page kept switching fast and deferred renderer startup to first navigation.
+The [live-tab test](scaling/README.md) covers the separate cost of keeping
+JavaScript-heavy sites open.
 
 Use `--memory-budget-mib 384` to request a soft process-tree PSS threshold
 of 384 MiB. The default has no budget. Only inactive pristine Home pages
@@ -92,6 +106,7 @@ policy. Keep the sandbox enabled and use a compatible host.
 bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc /usr/bin/true
 sh check.sh
 python3 -B tests/smoke.py "$PWD/target/release/ozma-browser"
+python3 -B tests/home_probe.py "$PWD/target/release/ozma-browser"
 python3 -B tests/tabs.py "$PWD/target/release/ozma-browser" --output target/tabs.json
 ./target/release/ozma-browser --profile-js > target/profile.json
 python3 -B plan/verify.py target
