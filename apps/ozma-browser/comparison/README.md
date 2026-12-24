@@ -1,5 +1,7 @@
 # B7.3 · Local browser controls
 
+See also the [nine-session repeat](repeat/README.md) with rotated launch orders.
+
 `evidence.json` records one sequential Linux host exercise per browser. The
 `chromium` slot used **Google Chrome for Testing 159.0.8154.6**, the full GUI
 binary in Playwright's Chromium cache (revision 1255). The exact unbranded

@@ -8,6 +8,7 @@ python3 -B limits/test_run.py
 python3 -B costs/test_diagnose.py
 python3 -B plan/verify_wave3.py
 python3 -B comparison/test_control.py
+python3 -B comparison/repeat/test_repeat.py
 python3 -B churn/test_trial.py
 (cd teardown && python3 -B -m unittest)
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"

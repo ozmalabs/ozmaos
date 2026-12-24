@@ -1,0 +1,130 @@
+{
+  "raw_sha256": "1c6678afdd4c185d13318a4cac32eb110bdb6ea5a46a5ad3d83c5f3eae61d994",
+  "orders": [
+    "OFC",
+    "FCO",
+    "COF"
+  ],
+  "pss_kib": {
+    "O": {
+      "version": "0.1.0 (manifest), WebKitGTK 2.52.6",
+      "blocks": [
+        {
+          "block": 1,
+          "one": 245065,
+          "three": 347774,
+          "three_minus_one": 102709
+        },
+        {
+          "block": 2,
+          "one": 245069,
+          "three": 347778,
+          "three_minus_one": 102709
+        },
+        {
+          "block": 3,
+          "one": 244611,
+          "three": 347569,
+          "three_minus_one": 102958
+        }
+      ],
+      "summary": {
+        "one": {
+          "median": 245065,
+          "min": 244611,
+          "max": 245069
+        },
+        "three": {
+          "median": 347774,
+          "min": 347569,
+          "max": 347778
+        },
+        "three_minus_one": {
+          "median": 102709,
+          "min": 102709,
+          "max": 102958
+        }
+      }
+    },
+    "F": {
+      "version": "Mozilla Firefox 146.0.1",
+      "blocks": [
+        {
+          "block": 1,
+          "one": 444128,
+          "three": 513163,
+          "three_minus_one": 69035
+        },
+        {
+          "block": 2,
+          "one": 441659,
+          "three": 510267,
+          "three_minus_one": 68608
+        },
+        {
+          "block": 3,
+          "one": 441031,
+          "three": 512727,
+          "three_minus_one": 71696
+        }
+      ],
+      "summary": {
+        "one": {
+          "median": 441659,
+          "min": 441031,
+          "max": 444128
+        },
+        "three": {
+          "median": 512727,
+          "min": 510267,
+          "max": 513163
+        },
+        "three_minus_one": {
+          "median": 69035,
+          "min": 68608,
+          "max": 71696
+        }
+      }
+    },
+    "C": {
+      "version": "Google Chrome for Testing 159.0.8154.6",
+      "blocks": [
+        {
+          "block": 1,
+          "one": 515326,
+          "three": 740365,
+          "three_minus_one": 225039
+        },
+        {
+          "block": 2,
+          "one": 515221,
+          "three": 734535,
+          "three_minus_one": 219314
+        },
+        {
+          "block": 3,
+          "one": 509737,
+          "three": 739391,
+          "three_minus_one": 229654
+        }
+      ],
+      "summary": {
+        "one": {
+          "median": 515221,
+          "min": 509737,
+          "max": 515326
+        },
+        "three": {
+          "median": 739391,
+          "min": 734535,
+          "max": 740365
+        },
+        "three_minus_one": {
+          "median": 225039,
+          "min": 219314,
+          "max": 229654
+        }
+      }
+    }
+  }
+}

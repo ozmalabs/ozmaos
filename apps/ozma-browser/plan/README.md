@@ -152,3 +152,22 @@ Each browser produced the expected page results at both milestones. All six
 samples had complete process rollups. These are snapshots of one run per
 browser, not peak measurements or evidence that a specific JS operation
 caused the differences. Browser features and process models differ.
+
+### Rotated browser orders
+
+The [repeat experiment](../comparison/repeat/README.md) used three fresh
+blocks, rotating the launch order so each browser ran first, second and last
+once. All nine sessions passed the page, renderer and cleanup checks. These
+medians exclude the original observation above. The last column takes the
+median of within-session differences, so it may differ from subtracting the
+two displayed medians.
+
+| Browser | One tab PSS | Three tabs PSS | Increase for two more tabs |
+|---|---:|---:|---:|
+| Ozma Browser | 239.3 MiB | 339.6 MiB | 100.3 MiB |
+| Firefox | 431.3 MiB | 500.7 MiB | 67.4 MiB |
+| Google Chrome for Testing | 503.1 MiB | 722.1 MiB | 219.8 MiB |
+
+Ozma had the lowest observed totals. Firefox had the smallest increase in
+each block. The small local document cannot predict memory growth for
+arbitrary websites, longer sessions or more tabs.
