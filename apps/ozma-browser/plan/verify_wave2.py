@@ -21,12 +21,18 @@ def formatter(report):
         require(len(times) == 8 and all(type(t) is int and t > 0 for t in times), 'invalid times')
 
 
-def pressure(report, order):
+def pressure(report, order, require_timing=False):
     require(report['order'] == order and report['passed'] is True, 'pair order or outcome')
     require((report['budget_mib'], report['inactive_homes'], report['hold_seconds']) == (1, 5, 12), 'workload')
     stages = ['live pair', 'inactive Homes', 'revisited pair']
     for name in order:
         arm = report[name]
+        if require_timing or 'activation_ns' in arm:
+            rows = arm['activation_ns']
+            require(len(rows) == 5, 'activation coverage')
+            for row in rows:
+                require(set(row) == {'switch_to_title', 'address_entry', 'return_to_probe'} and
+                        all(type(t) is int and t > 0 for t in row.values()), 'activation timing')
         for key in ('clean_exit', 'memory_complete', 'gui_passed'):
             require(arm[key] is True, name + ': ' + key)
         require(type(arm['posts']) is int and arm['posts'] == 1 and arm['step'] == 'complete', 'POST or incomplete GUI')
@@ -52,4 +58,5 @@ if __name__ == '__main__':
     folder = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'plan/results'
     formatter(json.loads((folder / 'formatter.json').read_bytes()))
     for key, order in [('ab', ['default', 'budget']), ('ba', ['budget', 'default'])]:
-        print(key, pressure(json.loads((folder / f'pressure-{key}.json').read_bytes()), order))
+        print(key, pressure(json.loads((folder / f'pressure-{key}.json').read_bytes()), order,
+                            require_timing=len(sys.argv) > 1))

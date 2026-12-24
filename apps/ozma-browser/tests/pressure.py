@@ -167,11 +167,18 @@ def exercise(binary, enabled, report):
 
             # Each transition starts on a distinct live document. Using the
             # selected Home also prevents it being suspended a second time.
+            report['activation_ns'] = []
             for name in DESTINATIONS:
+                start = time.monotonic_ns()
                 x.keys('Control_L', 'Page_Up')
                 home()
+                title = time.monotonic_ns()
                 x.address(base + name)
+                sent = time.monotonic_ns()
                 page(name)
+                report['activation_ns'].append(dict(
+                    switch_to_title=title - start, address_entry=sent - title,
+                    return_to_probe=time.monotonic_ns() - sent))
             x.keys('Control_L', 'Page_Up')
             page('receipt', receipt)
             x.keys('Control_L', 'Page_Up')

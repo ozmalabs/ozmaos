@@ -171,3 +171,29 @@ two displayed medians.
 Ozma had the lowest observed totals. Firefox had the smallest increase in
 each block. The small local document cannot predict memory growth for
 arbitrary websites, longer sessions or more tabs.
+
+### Home activation observations
+
+`sh tests/wave2.sh` also records five selections per arm. Run
+`python3 -B plan/activation.py DIRECTORY` on the printed evidence directory.
+The original Wave 2 files predate this instrumentation and remain unchanged.
+
+The first interval begins before Ctrl+PageUp and ends when the X11 window
+title contains Home. The next interval includes typing the loopback URL and
+pressing Return. The last begins when the key helper returns and ends on the
+first matching JS title. The helper sleeps 12 ms per chord; the title poll
+can add 50 ms, and the new document updates its title on a 200 ms timer.
+The Home title may precede rendering, and work can overlap address entry.
+These are coarse interaction observations, not paint times or a measurement
+of reconstruction cost alone.
+
+| Order | Default switch to title, median | Budget switch to title, median | Budget minus default PSS during inactivity |
+|---|---:|---:|---:|
+| [Default first](results/activation/pressure-ab.json) | 12.2 ms | 363.3 ms | −146,054 KiB |
+| [Budget first](results/activation/pressure-ba.json) | 12.3 ms | 363.5 ms | −130,666 KiB |
+
+Both budget arms restored five of five views. The additional observed delay
+was about 351 ms in both orders. Median time from the address helper returning
+to the first probe title was 200.8–200.9 ms in all four sessions. These host
+results support keeping Home reclamation optional. Run `python3 -B plan/activation.py`
+without arguments to check the retained observations.

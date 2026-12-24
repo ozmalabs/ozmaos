@@ -83,13 +83,20 @@ system default browser.
 
 ## Host evidence
 
+Use Python 3.11 or later for the evidence checks. Browser GUI tests require
+unprivileged user namespaces for WebKit's sandbox. A denied UID map during
+the Bubblewrap check means the host cannot run this suite with its current
+policy. Keep the sandbox enabled and use a compatible host.
+
 ```sh
+bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc /usr/bin/true
 sh check.sh
 python3 -B tests/smoke.py "$PWD/target/release/ozma-browser"
 python3 -B tests/tabs.py "$PWD/target/release/ozma-browser" --output target/tabs.json
 ./target/release/ozma-browser --profile-js > target/profile.json
 python3 -B plan/verify.py target
 xvfb-run -a dbus-run-session -- python3 -B verify_sandbox.py "$PWD/target/release/ozma-browser"
+sh tests/wave2.sh
 ```
 
 On Linux x86-64 with WebKitGTK and JavaScriptCoreGTK 2.52.6 and GTK 3.24.41,
@@ -100,8 +107,12 @@ home navigation, retry after a disconnected response, navigation after
 terminating the test renderer, and a `noscript` request in page-JS-off mode.
 The independent renderer probe observed a different mount namespace,
 `Seccomp=2`, `NoNewPrivs=1` and a JavaScript callback. This is evidence for
-the tested host only. Public sites, TLS failure handling, Wayland, all denied
-permission flows and OzmaOS image integration have not been qualified.
+the tested host only. The OpenSSL loopback probe observed a ClientHello and
+no HTTP request with an untrusted self-signed certificate, followed by successful
+navigation. A separate client that explicitly trusted the certificate received
+HTTP 204. The server may see a reset instead of a specific TLS alert. Public
+sites, other TLS failures, Wayland, comprehensive permission denial and OzmaOS
+image integration remain unqualified.
 
 Startup order matters: initializing the standalone JSC greeting context
 before WebKit stalled the initial request on this host. The ephemeral WebKit

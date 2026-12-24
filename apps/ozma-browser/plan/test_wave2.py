@@ -10,6 +10,20 @@ def archived(name):
 
 
 class Evidence(unittest.TestCase):
+    def test_activation_observations(self):
+        data = archived('pressure-ab.json')
+        for arm in data['order']:
+            data[arm]['activation_ns'] = [dict(switch_to_title=1, address_entry=2,
+                                               return_to_probe=3) for _ in range(5)]
+        pressure(data, data['order'], True)
+        for invalid in (0, -1, True, '3'):
+            data['budget']['activation_ns'][0]['return_to_probe'] = invalid
+            with self.assertRaises(ValueError):
+                pressure(data, data['order'], True)
+        data['budget']['activation_ns'].pop(0)
+        with self.assertRaises(ValueError):
+            pressure(data, data['order'], True)
+
     def test_formatter_pin(self):
         data = archived('formatter.json')
         formatter(data)

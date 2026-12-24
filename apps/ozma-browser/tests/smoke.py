@@ -106,6 +106,11 @@ def exercise(binary, disabled):
                 server.recover = True
                 x.keys('Control_L', 'r')
                 title('Retry worked')
+                from tls_probe import untrusted
+                untrusted(x, wait)
+                x.address(url + '/dom')
+                title('DOM ready 42')
+                print('PASS: no HTTP request over untrusted TLS and navigation recovered')
                 crash_renderer(browser)
                 time.sleep(0.8)
                 x.address(url + '/second')
