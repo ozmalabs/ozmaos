@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "ozma-browser-admission"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+ozmad = { path = "../../../core/ozmad" }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+serde_json = "1"
+sha2 = "0.10"

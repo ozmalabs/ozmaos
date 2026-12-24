@@ -1,0 +1,28 @@
+{
+  "stage": "B6",
+  "input_elf_sha256": "8937661339fe15f9eb23e268d4f06016d9f5949e147b71450cf0dea95005e9cb",
+  "manifest": "synthetic org.ozma.browser / reusable v3 / disposable ML-DSA-65",
+  "passed": {
+    "host_library": [
+      "health_only_revocation_and_logout",
+      "local_policy_intersection",
+      "missing_session_and_display_fail_closed",
+      "signed_browser_binding_and_replay"
+    ],
+    "simulated_backend": [
+      "modeled_logout_holds_capacity_until_exact_owner_stop"
+    ]
+  },
+  "authorized_operations": [
+    "Health"
+  ],
+  "peer": "test process, in-memory registry",
+  "graphical_admission": "blocked: no supported display/session grants or demonstrated isolation",
+  "unverified": [
+    "launcher logout orchestration",
+    "process-tree teardown",
+    "compositor",
+    "hardware",
+    "desktop image"
+  ]
+}
