@@ -270,6 +270,23 @@ struct DesktopSessionLogoutPlan {
     pids: Vec<u32>,
 }
 
+// The workload stopper operates on an owner, so two active sessions cannot
+// safely share that identifier. Multiple apps in one session remain valid.
+fn check_session_owner(
+    session: &str,
+    owner: &str,
+    other_session: &str,
+    other_owner: &str,
+) -> io::Result<()> {
+    match (session == other_session, owner == other_owner) {
+        (true, false) => Err(invalid("desktop session is bound to multiple owners")),
+        (false, true) => Err(invalid(
+            "workload owner is bound to multiple desktop sessions",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn desktop_session_logout_plan(
     active: impl IntoIterator<Item = (u32, String, String)>,
     session: &str,
@@ -277,27 +294,24 @@ fn desktop_session_logout_plan(
     if session.is_empty() || session.len() > 128 || session.bytes().any(|b| b.is_ascii_control()) {
         return Err(invalid("invalid desktop session identifier"));
     }
-    let mut owner: Option<String> = None;
+    let active: Vec<_> = active.into_iter().collect();
+    let owner = active
+        .iter()
+        .find(|(_, id, _)| id == session)
+        .map(|(_, _, owner)| owner.clone())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "desktop session has no active apps",
+            )
+        })?;
     let mut pids = Vec::new();
     for (pid, app_session, app_owner) in active {
-        if app_session != session {
-            continue;
+        check_session_owner(session, &owner, &app_session, &app_owner)?;
+        if app_session == session {
+            pids.push(pid);
         }
-        if owner
-            .as_deref()
-            .is_some_and(|existing| existing != app_owner)
-        {
-            return Err(invalid("desktop session is bound to multiple owners"));
-        }
-        owner = Some(app_owner);
-        pids.push(pid);
     }
-    let owner = owner.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "desktop session has no active apps",
-        )
-    })?;
     Ok(DesktopSessionLogoutPlan { owner, pids })
 }
 
@@ -434,6 +448,14 @@ impl TrustedAppLauncher {
             .authorize_launch(app_id)
             .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "app launch denied"))?;
         validate_authorization(app_id, &spec, &authorization)?;
+        for app in self.active.values() {
+            check_session_owner(
+                &authorization.context.session,
+                &authorization.context.owner,
+                &app.session,
+                &app.owner,
+            )?;
+        }
         let executable = open_verified_executable(&spec)
             .map_err(|error| launch_stage_error("verify executable", error))?;
         let launch_id =
@@ -1127,6 +1149,24 @@ mod tests {
         .unwrap();
         assert_eq!(plan.pids, [11, 13]);
         assert_eq!(plan.owner, "user-a-session-a");
+    }
+
+    #[test]
+    fn desktop_session_logout_plan_rejects_shared_owner_in_either_order() {
+        for session in ["session-a", "session-b"] {
+            let err = desktop_session_logout_plan(
+                [
+                    (11, "session-a".into(), "shared".into()),
+                    (12, "session-b".into(), "shared".into()),
+                ],
+                session,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "workload owner is bound to multiple desktop sessions"
+            );
+        }
     }
 
     #[test]
