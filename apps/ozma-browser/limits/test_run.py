@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import unittest
 
@@ -46,11 +47,20 @@ class Evidence(unittest.TestCase):
 
     def test_records(self):
         self.assertEqual(run.ARMS, (4096, 2048, 1024, 512))
+        app = run.HERE.parent
+        artifact = json.loads((app / 'admission/report.json').read_bytes())['input_elf_sha256']
+        display = json.loads((app / 'admission/display.json').read_bytes())
+        self.assertEqual(display['input_elf_sha256'], artifact)
+        self.assertIs(display['supervisor_graphical_grant'], False)
+        self.assertIs(display['browser_mismatch_refused'], True)
+        self.assertEqual(self.good['sha256']['ozma-browser'], artifact)
+        self.assertEqual(self.good['sha256']['tabs.py'], hashlib.sha256((app / 'tests/tabs.py').read_bytes()).hexdigest())
         for mib in run.ARMS:
             r = json.loads((run.HERE / f'results/{mib}.json').read_text())
             self.assertEqual(r['sha256'], self.good['sha256'])
             self.assertEqual(r['mib'], mib)
             self.assertIs(r['passed'], bool(run.passed(r)))
+            self.assertTrue(r['passed'])
 
 
 if __name__ == '__main__':

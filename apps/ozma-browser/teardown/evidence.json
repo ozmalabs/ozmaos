@@ -1,0 +1,115 @@
+{
+  "scope": "Linux host test harness; no OzmaOS Supervisor",
+  "binary_sha256": "8937661339fe15f9eb23e268d4f06016d9f5949e147b71450cf0dea95005e9cb",
+  "unprivileged": true,
+  "passed": true,
+  "arms": [
+    {
+      "action": "wm_delete_window",
+      "passed": true,
+      "js_dom_callback": true,
+      "window_pid_verified": true,
+      "sentinel_before": true,
+      "exit_code": 0,
+      "subtree_empty": true,
+      "tracked_absent": true,
+      "sentinel_after": true,
+      "observed": [
+        {
+          "pid": 2572676,
+          "start_ticks": 182116923,
+          "role": "browser"
+        },
+        {
+          "pid": 2572734,
+          "start_ticks": 182116964,
+          "role": "network"
+        },
+        {
+          "pid": 2572779,
+          "start_ticks": 182116991,
+          "role": "bubblewrap"
+        },
+        {
+          "pid": 2572780,
+          "start_ticks": 182116991,
+          "role": "bubblewrap"
+        },
+        {
+          "pid": 2572784,
+          "start_ticks": 182116996,
+          "role": "bus_proxy"
+        },
+        {
+          "pid": 2572787,
+          "start_ticks": 182116997,
+          "role": "bubblewrap"
+        },
+        {
+          "pid": 2572788,
+          "start_ticks": 182116997,
+          "role": "bubblewrap"
+        },
+        {
+          "pid": 2572802,
+          "start_ticks": 182117004,
+          "role": "web"
+        }
+      ]
+    },
+    {
+      "action": "simulated_revocation_cgroup_kill",
+      "passed": true,
+      "js_dom_callback": true,
+      "window_pid_verified": true,
+      "sentinel_before": true,
+      "exit_code": -9,
+      "subtree_empty": true,
+      "tracked_absent": true,
+      "sentinel_after": true,
+      "observed": [
+        {
+          "pid": 2572933,
+          "start_ticks": 182117089,
+          "role": "browser"
+        },
+        {
+          "pid": 2572989,
+          "start_ticks": 182117124,
+          "role": "network"
+        },
+        {
+          "pid": 2573011,
+          "start_ticks": 182117146,
+          "role": "bubblewrap"
+        },
+        {
+          "pid": 2573012,
+          "start_ticks": 182117146,
+          "role": "bubblewrap"
+        },
+        {
+          "pid": 2573017,
+          "start_ticks": 182117151,
+          "role": "bus_proxy"
+        },
+        {
+          "pid": 2573020,
+          "start_ticks": 182117151,
+          "role": "bubblewrap"
+        },
+        {
+          "pid": 2573021,
+          "start_ticks": 182117151,
+          "role": "bubblewrap"
+        },
+        {
+          "pid": 2573032,
+          "start_ticks": 182117158,
+          "role": "web"
+        }
+      ]
+    }
+  ],
+  "private_home_removed": true
+}

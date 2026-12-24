@@ -1,0 +1,139 @@
+{
+  "scope": "offline release microprofiles under shared load",
+  "fresh_process_pairs": 6,
+  "alternating_batches_per_arm": 8,
+  "spread_order": [
+    "min",
+    "median",
+    "max"
+  ],
+  "start": {
+    "source_sha256": "9771263a74981476244c6a5d63462daeb0589cf66aa5c9a8b8c214bd7645b55f",
+    "tree_sha256": "aa548f8b0616d10e4170c04a511ea622da5fe36c2392fc49d83f2b6371aa22a8",
+    "batch_checksum_fnv1a64": "1902af0e2390a665",
+    "calls_per_batch": 5760,
+    "movement_per_arm_per_process": {
+      "basis": "observed separate pass",
+      "calls": 46080,
+      "utf8_output_bytes": 576000,
+      "jsc_value_handles": {
+        "jsc": 92160,
+        "rust": 0
+      }
+    },
+    "warm_ns_per_call": {
+      "jsc": [
+        1242.504,
+        1288.478,
+        1482.672
+      ],
+      "rust": [
+        17.945,
+        19.693,
+        22.443
+      ]
+    },
+    "paired_jsc_over_rust": [
+      58.571,
+      66.885,
+      75.317
+    ],
+    "paired_ratio_by_first_arm": {
+      "jsc": [
+        58.962,
+        66.166,
+        75.317
+      ],
+      "rust": [
+        58.571,
+        67.17,
+        73.847
+      ]
+    },
+    "process_medians_ns_per_call": {
+      "jsc": [
+        1286.445,
+        1278.479,
+        1314.315,
+        1300.516,
+        1271.433,
+        1272.317
+      ],
+      "rust": [
+        19.652,
+        20.359,
+        19.1,
+        19.518,
+        19.098,
+        19.914
+      ]
+    }
+  },
+  "memory": {
+    "source_sha256": "d589128ced457b5d645289af63209b83c3bad14398e25e2c65203acabf4a148a",
+    "tree_sha256": "b38a54df5b8c0e14c52a68fd08f07609669e52e601d4298d16380a34d87a16dd",
+    "batch_checksum_fnv1a64": "692a24bae425684f",
+    "calls_per_batch": 4096,
+    "movement_per_arm_per_process": {
+      "basis": "derived for timed batches",
+      "calls": 32768,
+      "utf8_output_bytes": 374624,
+      "jsc_value_handles": {
+        "jsc": 65536,
+        "rust": 0
+      }
+    },
+    "warm_ns_per_call": {
+      "jsc": [
+        1413.202,
+        1551.284,
+        3709.952
+      ],
+      "rust": [
+        58.147,
+        60.276,
+        113.629
+      ]
+    },
+    "paired_jsc_over_rust": [
+      16.091,
+      25.454,
+      47.486
+    ],
+    "paired_ratio_by_first_arm": {
+      "jsc": [
+        16.091,
+        24.79,
+        47.486
+      ],
+      "rust": [
+        20.777,
+        26.619,
+        31.73
+      ]
+    },
+    "process_medians_ns_per_call": {
+      "jsc": [
+        1472.379,
+        1486.331,
+        2319.161,
+        1597.161,
+        1527.518,
+        1498.664
+      ],
+      "rust": [
+        60.135,
+        58.843,
+        78.61,
+        60.849,
+        60.712,
+        58.72
+      ]
+    },
+    "jsc_setup_ms": [
+      2.753,
+      2.858,
+      3.062
+    ]
+  }
+}

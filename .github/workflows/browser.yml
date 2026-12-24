@@ -39,6 +39,5 @@ jobs:
         run: |
           cargo fetch --locked --manifest-path admission/Cargo.toml
           python3 -B admission/report.py target/release/ozma-browser
-          rustc --edition=2021 --test admission/display_model.rs -o target/display-model
-          ./target/display-model
+          B6_BROWSER="$PWD/target/release/ozma-browser" cargo test --manifest-path admission/Cargo.toml --locked --offline --test staging -- --ignored
           python3 -B admission/display.py target/release/ozma-browser

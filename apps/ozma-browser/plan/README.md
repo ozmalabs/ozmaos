@@ -105,3 +105,33 @@ site, so it does not establish Back restoration across that transition.
 Savings apply only during the controlled inactive-Home interval. Initial
 PSS also varied between arms. There is no demonstrated saving for eight
 live sites and no measured benefit for arbitrary website eviction.
+
+## Wave 3 host results
+
+**B7 is partial.** Four [Linux cgroup trials](../limits/README.md) passed
+with 4,096, 2,048, 1,024 and 512 MiB effective limits and zero swap. Each
+recorded all five tab milestones, the browser and both WebKit process types,
+and a clean scope exit. Scope peaks were 218.3–219.7 MiB, with no OOM events.
+The scope includes test infrastructure and charges shared pages differently
+from PSS. The short workload did not reach its limits. It cannot establish a
+minimum device size or replace target-board testing.
+
+Both [1 GiB churn attempts](../churn/README.md) completed six suspend/restore
+cycles with one POST, live edits preserved and no OOM. They overlapped in
+separate scopes; use them for functionality only. The 1 MiB application
+threshold forced transitions. [Six fresh JS profile pairs](../costs/README.md)
+measure two owned operations including bridge overhead. No inference about
+whole-page speed or web content allocation follows.
+
+**B6 remains partial.** The [display model and probes](../admission/README.md)
+denied crossed X credentials. [Two real teardown cases](../teardown/README.md)
+drained all eight observed process identities each while preserving an
+unrelated process. The forced case used a private cgroup, not the Supervisor.
+The [staging test](../admission/staging/README.md) verified a detached
+signature over the release executable, launcher and icon with a disposable
+key. It is not a production package. B8 still needs authenticated compositor
+access, real session revocation and cleanup, physical device results and an image.
+
+Run `python3 -B plan/verify_wave3.py` from the app directory to cross-check
+saved release identities, controls and host evidence. Reproduction commands
+and host requirements are in each linked study.

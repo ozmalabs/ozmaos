@@ -1,0 +1,194 @@
+{
+  "passed": true,
+  "budget_mib": 1,
+  "cycles": 6,
+  "hold_seconds": 8,
+  "memory.max": 1073741824,
+  "memory.swap.max": 0,
+  "before": {
+    "low": 0,
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0,
+    "oom_group_kill": 0
+  },
+  "sha256": "8937661339fe15f9eb23e268d4f06016d9f5949e147b71450cf0dea95005e9cb",
+  "browser": {
+    "step": "complete",
+    "cycles": [
+      {
+        "live_tick": 20,
+        "receipt_tick": 57,
+        "posts": 1
+      },
+      {
+        "live_tick": 34,
+        "receipt_tick": 114,
+        "posts": 1
+      },
+      {
+        "live_tick": 48,
+        "receipt_tick": 170,
+        "posts": 1
+      },
+      {
+        "live_tick": 61,
+        "receipt_tick": 226,
+        "posts": 1
+      },
+      {
+        "live_tick": 75,
+        "receipt_tick": 283,
+        "posts": 1
+      },
+      {
+        "live_tick": 88,
+        "receipt_tick": 339,
+        "posts": 1
+      }
+    ],
+    "samples": [
+      {
+        "stage": "initial pair",
+        "processes": 14,
+        "pss_kib": 175431,
+        "rss_kib": 633128,
+        "missing_rollups": 0,
+        "complete": true,
+        "in_scope": true
+      },
+      {
+        "stage": "inactive Home",
+        "processes": 14,
+        "pss_kib": 163667,
+        "rss_kib": 631816,
+        "missing_rollups": 0,
+        "complete": true,
+        "in_scope": true
+      },
+      {
+        "stage": "after close",
+        "processes": 14,
+        "pss_kib": 182726,
+        "rss_kib": 634792,
+        "missing_rollups": 0,
+        "complete": true,
+        "in_scope": true
+      },
+      {
+        "stage": "inactive Home",
+        "processes": 14,
+        "pss_kib": 252120,
+        "rss_kib": 633196,
+        "missing_rollups": 0,
+        "complete": true,
+        "in_scope": true
+      },
+      {
+        "stage": "after close",
+        "processes": 14,
+        "pss_kib": 246158,
+        "rss_kib": 637460,
+        "missing_rollups": 0,
+        "complete": true,
+        "in_scope": true
+      },
+      {
+        "stage": "inactive Home",
+        "processes": 14,
+        "pss_kib": 260986,
+        "rss_kib": 637904,
+        "missing_rollups": 0,
+        "complete": true,
+        "in_scope": true
+      },
+      {
+        "stage": "after close",
+        "processes": 14,
+        "pss_kib": 258800,
+        "rss_kib": 640748,
+        "missing_rollups": 0,
+        "complete": true,
+        "in_scope": true
+      },
+      {
+        "stage": "inactive Home",
+        "processes": 14,
+        "pss_kib": 179379,
+        "rss_kib": 637872,
+        "missing_rollups": 0,
+        "complete": true,
+        "in_scope": true
+      },
+      {
+        "stage": "after close",
+        "processes": 14,
+        "pss_kib": 191119,
+        "rss_kib": 640748,
+        "missing_rollups": 0,
+        "complete": true,
+        "in_scope": true
+      },
+      {
+        "stage": "inactive Home",
+        "processes": 14,
+        "pss_kib": 179245,
+        "rss_kib": 637924,
+        "missing_rollups": 0,
+        "complete": true,
+        "in_scope": true
+      },
+      {
+        "stage": "after close",
+        "processes": 14,
+        "pss_kib": 189242,
+        "rss_kib": 640816,
+        "missing_rollups": 0,
+        "complete": true,
+        "in_scope": true
+      },
+      {
+        "stage": "inactive Home",
+        "processes": 14,
+        "pss_kib": 177628,
+        "rss_kib": 640536,
+        "missing_rollups": 0,
+        "complete": true,
+        "in_scope": true
+      },
+      {
+        "stage": "after close",
+        "processes": 14,
+        "pss_kib": 189158,
+        "rss_kib": 643688,
+        "missing_rollups": 0,
+        "complete": true,
+        "in_scope": true
+      }
+    ],
+    "cycle": 6,
+    "exit": 0,
+    "transitions": {
+      "suspended": 6,
+      "restored": 6
+    },
+    "requests": {
+      "live": 1,
+      "submit": 1,
+      "receipt": 1
+    }
+  },
+  "cleanup": true,
+  "after": {
+    "low": 0,
+    "high": 0,
+    "max": 0,
+    "oom": 0,
+    "oom_kill": 0,
+    "oom_group_kill": 0
+  },
+  "peak_bytes": 224935936,
+  "swap_peak_bytes": 0,
+  "elapsed_seconds": 73.11
+}

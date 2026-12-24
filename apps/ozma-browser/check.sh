@@ -4,6 +4,11 @@ set -eu
 cd "$(dirname "$0")"
 python3 -B plan/check.py
 python3 -B plan/test_wave2.py
+python3 -B limits/test_run.py
+python3 -B costs/test_diagnose.py
+python3 -B plan/verify_wave3.py
+python3 -B churn/test_trial.py
+(cd teardown && python3 -B -m unittest)
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
@@ -20,6 +25,8 @@ fi
 sh packaging/test.sh
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
+rustc --edition=2021 --test admission/display_model.rs -o "$root/display-model"
+"$root/display-model"
 DESTDIR="$root/stage" sh packaging/stage.sh "$browser"
 cmp "$browser" "$root/stage/usr/bin/ozma-browser"
 "$root/stage/usr/bin/ozma-browser" --self-test
