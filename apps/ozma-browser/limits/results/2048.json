@@ -1,0 +1,127 @@
+{
+  "mib": 2048,
+  "joint_observations": 91,
+  "roles": [
+    "browser",
+    "network",
+    "web"
+  ],
+  "before": {
+    "max_bytes": 2147483648,
+    "effective_bytes": 2147483648,
+    "swap_max_bytes": 0,
+    "current_bytes": 7925760,
+    "peak_bytes": 8347648,
+    "events": {
+      "low": 0,
+      "high": 0,
+      "max": 0,
+      "oom": 0,
+      "oom_kill": 0,
+      "oom_group_kill": 0
+    }
+  },
+  "joint_current_bytes": 225095680,
+  "tabs_exit": 0,
+  "after": {
+    "max_bytes": 2147483648,
+    "effective_bytes": 2147483648,
+    "swap_max_bytes": 0,
+    "current_bytes": 8187904,
+    "peak_bytes": 228909056,
+    "events": {
+      "low": 0,
+      "high": 0,
+      "max": 0,
+      "oom": 0,
+      "oom_kill": 0,
+      "oom_group_kill": 0
+    }
+  },
+  "scope_exit": 0,
+  "drained": true,
+  "tabs": {
+    "gui_passed": true,
+    "samples": [
+      {
+        "processes": 8,
+        "pss_kib": 220358,
+        "rss_kib": 428308,
+        "missing_rollups": 0,
+        "complete": true,
+        "stage": "one",
+        "tabs": 1,
+        "delta_from_previous": {
+          "processes": 0,
+          "pss_kib": 0,
+          "rss_kib": 0
+        }
+      },
+      {
+        "processes": 14,
+        "pss_kib": 258560,
+        "rss_kib": 626516,
+        "missing_rollups": 0,
+        "complete": true,
+        "stage": "two",
+        "tabs": 2,
+        "delta_from_previous": {
+          "processes": 6,
+          "pss_kib": 38202,
+          "rss_kib": 198208
+        }
+      },
+      {
+        "processes": 20,
+        "pss_kib": 288096,
+        "rss_kib": 824268,
+        "missing_rollups": 0,
+        "complete": true,
+        "stage": "three",
+        "tabs": 3,
+        "delta_from_previous": {
+          "processes": 6,
+          "pss_kib": 29536,
+          "rss_kib": 197752
+        }
+      },
+      {
+        "processes": 14,
+        "pss_kib": 253849,
+        "rss_kib": 628500,
+        "missing_rollups": 0,
+        "complete": true,
+        "stage": "closed third",
+        "tabs": 2,
+        "delta_from_previous": {
+          "processes": -6,
+          "pss_kib": -34247,
+          "rss_kib": -195768
+        }
+      },
+      {
+        "processes": 8,
+        "pss_kib": 214876,
+        "rss_kib": 430392,
+        "missing_rollups": 0,
+        "complete": true,
+        "stage": "closed to one",
+        "tabs": 1,
+        "delta_from_previous": {
+          "processes": -6,
+          "pss_kib": -38973,
+          "rss_kib": -198108
+        }
+      }
+    ],
+    "step": "Ctrl+Q",
+    "scope": "Browser and descendants; smaps_rollup totals in KiB. RSS can double-count shared pages. Deltas are whole-tree changes, not exclusive per-tab memory. First delta is zero by definition.",
+    "memory_complete": true
+  },
+  "seconds": 10.71,
+  "passed": true,
+  "sha256": {
+    "ozma-browser": "8937661339fe15f9eb23e268d4f06016d9f5949e147b71450cf0dea95005e9cb",
+    "tabs.py": "015a559c586dd9aeda6c38d65d6a4b79bb32adf09cc05cad13c5886fa9f13980"
+  }
+}

@@ -20,7 +20,7 @@ jobs:
       - name: Install host runtime and test tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-0 bubblewrap xdg-dbus-proxy desktop-file-utils xvfb xauth libxtst6 dbus-daemon
+          sudo apt-get install -y libwebkit2gtk-4.1-0 bubblewrap xdg-dbus-proxy desktop-file-utils xvfb xauth x11-utils libxtst6 dbus-daemon
       - name: Build, verify JS equivalence and stage a private desktop tree
         run: sh check.sh
       - name: Exercise web content and native controls
@@ -39,3 +39,6 @@ jobs:
         run: |
           cargo fetch --locked --manifest-path admission/Cargo.toml
           python3 -B admission/report.py target/release/ozma-browser
+          rustc --edition=2021 --test admission/display_model.rs -o target/display-model
+          ./target/display-model
+          python3 -B admission/display.py target/release/ozma-browser

@@ -51,6 +51,31 @@ without `B6_BROWSER` uses synthetic bytes for development only.
   Backend security capabilities are simulated. Session revocation and workload
   stop are exercised separately; no launcher orchestration or OS cleanup proven.
 
+## Display and session boundary
+
+Run these from the application directory with `xauth`, `xdpyinfo`, Xvfb,
+XTest and D-Bus installed. No active desktop or system credentials are used.
+
+```sh
+rustc --edition=2021 --test admission/display_model.rs -o target/display-model
+./target/display-model
+python3 -B admission/display.py target/release/ozma-browser
+```
+
+The [model](display_model.rs) checks the proposed intersection of host
+support, signed request, local policy, isolated compositor, accepted binary,
+instance and exact session identity. A reused display with a new generation
+requires a new binding. The positive test uses hypothetical grants only.
+
+The [live display test](display.json) starts two private X servers without
+TCP listeners. Matching cookies worked; absent and crossed cookies failed
+in both directions. The release browser refused the mismatched endpoint and
+opened Home on its own display. The other server remained usable after quit.
+This measures X server authentication. Same-UID clients can potentially
+read each other's files, and X11 clients sharing a display are not isolated.
+The probe does not establish an authenticated desktop session or a production
+compositor boundary. The browser still has no graphical Supervisor grant.
+
 ## Remaining gates
 
 * **B7:** independent hardware and matched browser workload evidence remains open.

@@ -1,0 +1,13 @@
+{
+  "scope": "disposable Xvfb display authorization only",
+  "input_elf_sha256": "8937661339fe15f9eb23e268d4f06016d9f5949e147b71450cf0dea95005e9cb",
+  "private_servers": 2,
+  "matching_connections": 2,
+  "missing_cookie_denials": 2,
+  "crossed_display_denials": 2,
+  "browser_mismatch_refused": true,
+  "browser_home_and_quit": true,
+  "independent_server_survived": true,
+  "supervisor_graphical_grant": false,
+  "compositor_isolation_proven": false
+}
