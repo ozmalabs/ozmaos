@@ -1,0 +1,30 @@
+"""Build both checkouts together without a permanent cross-repository dependency."""
+import json
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+
+here = Path(__file__).resolve().parent
+controller = (Path(sys.argv[1]) / 'mesh-vault-policy').resolve(strict=True)
+with tempfile.TemporaryDirectory(prefix='ozma-join-') as d:
+    root = Path(d)
+    (root/'tests').mkdir()
+    shutil.copyfile(here/'trial.rs', root/'tests/trial.rs')
+    (root/'Cargo.toml').write_text('''[workspace]
+[package]
+name = "mesh-vault-join"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+tempfile = "3"
+ozma-mesh-vault = { path = %s }
+mesh-vault-policy = { path = %s }
+''' % (json.dumps(str(here.parent)), json.dumps(str(controller))))
+    shutil.copyfile(here/'Cargo.lock', root/'Cargo.lock')
+    for command in [['fmt','--check'], ['clippy','--offline','--locked','--tests','--no-deps','--','-D','warnings'],
+                    ['test','--offline','--locked']]:
+        sp.run(['cargo',*command],cwd=root,check=True)

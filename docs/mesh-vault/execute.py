@@ -72,6 +72,7 @@ def main():
                 run(['cargo','test','--offline','--locked'],cwd=APP/'host',check=True)
             elif node=='V5':
                 run(['cargo','test','--offline','--locked'],cwd=transport,check=True)
+                run([sys.executable,'-B','join/verify.py',controller.parent],cwd=APP,check=True)
             elif node=='V6':
                 run(['sh','verify.sh'],cwd=APP/'consent',check=True)
                 run([sys.executable,'-B','keychain/linux.py'],cwd=APP,check=True)
