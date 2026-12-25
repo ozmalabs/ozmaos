@@ -86,7 +86,20 @@ fn control_only_two_local_connections() {
         };
         let request = exchange(&mut client, &mut server, frame);
         assert!(channel.begin(&mut broker, &scope, false, &request).is_err());
+        let first = channel.begin(&mut broker, &scope, true, &request).unwrap();
+        let release = exchange(
+            &mut client,
+            &mut server,
+            json!({"version":1,"op":"release","request_id":"cancel","handle_id":first}),
+        );
+        assert_eq!(
+            Channel::default().release(&mut broker, &release),
+            Err(Error::Denied)
+        );
+        channel.release(&mut broker, &release).unwrap();
+        assert_eq!(channel.release(&mut broker, &release), Err(Error::Denied));
         let id = channel.begin(&mut broker, &scope, true, &request).unwrap();
+        assert_eq!(channel.release(&mut broker, &release), Err(Error::Denied));
         server.write_all(id.as_bytes()).unwrap();
         let mut token = [0; 32];
         client.read_exact(&mut token).unwrap();

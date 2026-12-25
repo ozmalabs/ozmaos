@@ -10,6 +10,14 @@ URL `https://127.0.0.1:8443/a` is eligible. Save, update, internal verification,
 delete and a new save use fixed markers. Moving to `/b` invalidates the trial
 and a new operation is refused. Normal builds omit this control.
 
+The native GTK dialog identifies the exact fixed URL and intended operation.
+Every step requires **Allow once**. Deny is the default; Escape, dismissal or
+a ten-second timeout cancel the request. The view is checked again after the
+dialog exits. The driver verifies default denial, Escape and timeout before
+the first helper starts, then refuses an update and verifies the original
+revision is still available for a separately approved update. This verifies
+the UI state machine; X11 input is simulated and is not proof of user identity.
+
 The optional browser build spawns one disposable child of the same executable
 for the encrypted provider. Key derivation and storage run in that child. The
 GTK side uses a nonblocking private Unix socket, checks the live view before

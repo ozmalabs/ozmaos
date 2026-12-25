@@ -7,4 +7,6 @@ pub mod contract;
 pub mod destination;
 pub mod memory;
 pub mod native;
+pub mod pinned;
+pub mod routing;
 pub mod wire;

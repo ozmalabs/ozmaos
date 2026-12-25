@@ -94,15 +94,30 @@ impl Channel {
         let Operation::Consume { handle_id } = wire::decode_request(raw)?.operation else {
             return Err(Error::Unsupported);
         };
-        if !self
-            .pending
-            .as_ref()
-            .is_some_and(|(id, _)| id == &handle_id)
-        {
+        let h = self.take(&handle_id)?;
+        broker.consume(&h, observed, approved, input)
+    }
+
+    /// Cancel this connection's pending alias without granting or dispatching
+    /// any operation. A different connection cannot release another's handle.
+    pub fn release<P: Provider>(
+        &mut self,
+        broker: &mut Broker<P>,
+        raw: &[u8],
+    ) -> Result<(), Error> {
+        let Operation::Release { handle_id } = wire::decode_request(raw)?.operation else {
+            return Err(Error::Unsupported);
+        };
+        broker.release(&self.take(&handle_id)?);
+        Ok(())
+    }
+
+    fn take(&mut self, handle_id: &str) -> Result<Handle, Error> {
+        if !self.pending.as_ref().is_some_and(|(id, _)| id == handle_id) {
             return Err(Error::Denied);
         }
         let (_, h) = self.pending.take().ok_or(Error::Denied)?;
-        broker.consume(&h, observed, approved, input)
+        Ok(h)
     }
     pub fn close<P: Provider>(&mut self, broker: &mut Broker<P>) {
         if let Some((_, h)) = self.pending.take() {

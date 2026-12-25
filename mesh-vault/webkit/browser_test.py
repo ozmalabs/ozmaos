@@ -17,12 +17,22 @@ with subprocess.Popen(['/tmp/browser','--no-js',base+'a'],stdout=subprocess.PIPE
                 for win,text in display.windows().items():
                     if title in text:
                         display.focus(display.d,win,2,0)
+                        display.sync(display.d,0)
                         return
                 time.sleep(.05)
             raise RuntimeError('missing fixture title: '+title)
 
-        def step(expected):
+        def request(title,choice='allow'):
+            focus('Vault First')
             display.keys('F8')
+            focus('Vault trial - '+title)
+            if choice=='allow':
+                display.keys('Tab')
+                display.keys('space')
+            elif choice!='timeout':
+                display.keys(choice)
+
+        def receipt(expected):
             if not select.select([browser.stdout],[],[],12)[0]:
                 raise RuntimeError('missing browser acknowledgement')
             result=browser.stdout.readline()
@@ -30,9 +40,6 @@ with subprocess.Popen(['/tmp/browser','--no-js',base+'a'],stdout=subprocess.PIPE
                 raise RuntimeError('unexpected result for '+expected.decode()+': '+repr(result))
             print('PASS',expected.decode(),flush=True)
 
-        focus('Vault First')
-        for verb in ['saved','updated','verified','deleted']:
-            step(('Test marker '+verb).encode())
         # Pause our own disposable helper before update. Navigation must remain
         # responsive and drop the pending operation without a completion receipt.
         def helpers():
@@ -46,16 +53,31 @@ with subprocess.Popen(['/tmp/browser','--no-js',base+'a'],stdout=subprocess.PIPE
                     pass
             return found
 
+        for choice in ['Return','Escape','timeout']:
+            start=time.monotonic()
+            request('Save',choice)
+            receipt(b'Operation denied')
+            if helpers() or (choice=='timeout' and time.monotonic()-start<10):
+                raise RuntimeError('denied save unexpectedly started broker or expired early')
+        for title,verb in [('Save','saved'),('Update','updated'),('Verify','verified'),('Delete','deleted')]:
+            if title=='Update':
+                request(title,'space')
+                receipt(b'Operation denied')
+            request(title)
+            receipt(('Test marker '+verb).encode())
+
         end=time.monotonic()+4
         while helpers() and time.monotonic()<end:
             time.sleep(.02)
         if helpers():
             raise RuntimeError('completed broker still running')
-        step(b'Test marker saved')
+        request('Save')
+        receipt(b'Test marker saved')
         peer,=helpers()
         os.kill(peer,signal.SIGSTOP)
         try:
-            display.keys('F8')
+            request('Update')
+            focus('Vault First')
             display.address(base+'b')
             focus('Vault Second')
         finally:
@@ -66,7 +88,8 @@ with subprocess.Popen(['/tmp/browser','--no-js',base+'a'],stdout=subprocess.PIPE
         if helpers():
             raise RuntimeError('cancelled broker still running')
         print('PASS browser navigated while helper paused; cancellation reaped helper')
-        step(b'Vault test unavailable')
+        display.keys('F8')
+        receipt(b'Vault test unavailable')
         display.keys('Control_L','q')
         if browser.wait(timeout=5)!=0:
             raise RuntimeError('unclean exit')

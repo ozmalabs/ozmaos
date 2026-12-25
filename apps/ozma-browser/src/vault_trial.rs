@@ -5,6 +5,8 @@ use ozma_mesh_vault::{
     contract::{Error, Reference, Secret},
     destination::{check, Document},
     native::Native,
+    pinned::Pinned,
+    routing::{Capabilities, Route},
 };
 use std::{
     io::{self, Read, Write},
@@ -51,6 +53,16 @@ pub(crate) fn serve() -> Result<(), Error> {
         &dir.path().join("fixture"),
         "demo/test/private",
         Secret::new(rand::random::<[u8; 32]>().to_vec())?,
+    )?;
+    let provider = Pinned::new(
+        Route {
+            namespace: "demo/test/private",
+            provider: "native",
+            generation: 1,
+        },
+        Capabilities::FULL,
+        provider,
+        Duration::from_secs(120),
     )?;
     let mut broker = Broker::new(provider, "demo", "test", "private")?;
     let mut binding = Binding {
@@ -176,9 +188,16 @@ pub(super) struct Trial {
     committed: Cell<bool>,
     peer: RefCell<Option<Peer>>,
     timer: Cell<u32>,
+    prompt: Cell<Obj>,
 }
 impl Trial {
     pub(super) fn cancel(&self) {
+        let prompt = self.prompt.get();
+        if !prompt.is_null() {
+            unsafe {
+                gtk_dialog_response(prompt, -6);
+            }
+        }
         let id = self.timer.replace(0);
         if id != 0 {
             unsafe {
@@ -288,14 +307,90 @@ unsafe extern "C" fn tick(data: Obj) -> i32 {
     0
 }
 
+unsafe extern "C" {
+    fn gtk_dialog_new() -> Obj;
+    fn gtk_dialog_get_content_area(dialog: Obj) -> Obj;
+    fn gtk_dialog_add_button(dialog: Obj, text: Str, response: i32) -> Obj;
+    fn gtk_dialog_set_default_response(dialog: Obj, response: i32);
+    fn gtk_dialog_run(dialog: Obj) -> i32;
+    fn gtk_dialog_response(dialog: Obj, response: i32);
+    fn gtk_window_set_transient_for(dialog: Obj, parent: Obj);
+}
+
+unsafe extern "C" fn expire(dialog: Obj) -> i32 {
+    gtk_dialog_response(dialog, -6);
+    1
+}
+
+unsafe fn approve(s: &Ui) -> bool {
+    let Some(browser) = s.browser.upgrade() else {
+        return false;
+    };
+    let step = s.vault.peer.borrow().as_ref().map_or(0, |p| p.step);
+    let (title, request) = match step {
+        0 => (c"Vault trial - Save", c"Save a disposable test marker?"),
+        1 => (
+            c"Vault trial - Update",
+            c"Replace the saved test marker at revision 1?",
+        ),
+        2 => (
+            c"Vault trial - Verify",
+            c"Verify revision 2 inside the broker?",
+        ),
+        3 => (
+            c"Vault trial - Delete",
+            c"Delete revision 2 and close the trial?",
+        ),
+        _ => return false,
+    };
+    let dialog = gtk_dialog_new();
+    gtk_window_set_transient_for(dialog, browser.window);
+    gtk_window_set_title(dialog, title.as_ptr());
+    let area = gtk_dialog_get_content_area(dialog);
+    gtk_container_set_border_width(area, 24);
+    for text in [
+        c"Ozma Browser · simulation only",
+        c"https://127.0.0.1:8443/a",
+        request,
+        c"Denies automatically after 10 seconds.",
+    ] {
+        gtk_container_add(area, gtk_label_new(text.as_ptr()));
+    }
+    let deny = gtk_dialog_add_button(dialog, c"Deny".as_ptr(), -6);
+    gtk_dialog_add_button(dialog, c"Allow once".as_ptr(), 1);
+    gtk_dialog_set_default_response(dialog, -6);
+    gtk_widget_grab_focus(deny);
+    s.vault.prompt.set(dialog);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let source = g_timeout_add(10_000, expire, dialog);
+    gtk_widget_show_all(dialog);
+    let approved = source != 0 && gtk_dialog_run(dialog) == 1 && Instant::now() < deadline;
+    s.vault.prompt.set(ptr::null_mut());
+    if source != 0 {
+        g_source_remove(source);
+    }
+    gtk_widget_destroy(dialog);
+    approved
+}
+
 pub(super) unsafe fn clicked(s: &Rc<Ui>) {
     let generation = s.vault.generation.get();
-    if s.vault.timer.get() != 0 {
+    if s.vault.timer.get() != 0 || !s.vault.prompt.get().is_null() {
         return;
     }
     if !live(s, generation) {
         s.vault.cancel();
         report(s, DENIED);
+        return;
+    }
+    // GTK runs a nested loop while prompting. Recheck the view and generation
+    // before starting any helper or sending a request, including after denial.
+    let approved = approve(s);
+    if !s.alive.get() {
+        return;
+    }
+    if !approved || !live(s, generation) {
+        report(s, "Operation denied.");
         return;
     }
     let sent = {

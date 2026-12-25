@@ -30,6 +30,14 @@ is a standalone, disposable integration example with no arguments.
 
 ### Follow-up implementation
 
+* [Provider registration](ROUTING.md) requires exact scope, provider, generation,
+  unexpired registration and operation capabilities. The browser trial uses
+  the pinned adapter and requires a separate native approval before each request.
+* `Channel::release` cancels one connection-local alias. A stale release cannot
+  discard the next pending operation, and a different connection cannot use it.
+* [Combined controller recovery](https://github.com/ozmalabs/ozma/tree/research/ozma-mesh-vault-v1/mesh-vault-policy)
+  revalidates the policy checkpoint and witnessed replica state on each call.
+
 * [Offline key rotation](NATIVE.md) replaces the vault key and all historical
   data keys in one transaction. This is independent of account password rotation.
 * The [joined snapshot trial](join/trial.rs) transports a disposable encrypted
