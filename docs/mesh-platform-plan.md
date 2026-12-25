@@ -852,7 +852,7 @@ Phase 4's per-capability gates below.
 ### Phase 5 — mesh placement and heterogeneous operations
 
 This legacy phase summary is superseded by the bounded placement tasks in
-[Phase 5 — Federated placement](#phase-5--federated-placement).
+[Phase 5 — Federated placement](#phase-5--federated-placement-draft-contract-slice).
 
 - Add graph-based candidate ranking, capacity reservations, fair-share policy,
   topology/latency/power-aware placement, and federated resource views.

@@ -5,7 +5,10 @@ the SDK application release profile against the existing Core manifest
 implementation. It does not modify the production publisher catalog.
 
 Use the SDK Python checkout containing `ozma_sdk.ozmaos_pack` and a separate
-validator checkout at the revision specified in `dashboard_portable_manifest.py`.
+validator checkout at the revision specified in [the manifest loader](../scripts/dashboard_portable_manifest.py)
+(`86be6a6230b714756cad06b2cd337ea3f339c535` in this snapshot). The SDK used to
+package the application and this validator serve different roles. Record both
+commits. First check the [terminal fixture](../apps/core-dashboard-cli/README.md).
 
 ```sh
 cargo build --locked -p ozmaos-sdk-c-abi

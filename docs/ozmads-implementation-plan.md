@@ -1,6 +1,13 @@
 # OzmaDS — OzmaOS implementation and qualification plan
 
-**Status:** planned, 2026-12-14. **Design authority:** [SDK draft 1](https://github.com/ozmalabs/ozma-sdk/blob/cb78be1/spec/prose/profiles/ozmads.md). IDs below are work packages, not claims of completion. Each package ends in a reviewable change with reproducible evidence. Team names indicate accountable repository roles; assign maintainers at D0.
+**Status:** host integration proposal, 14 December 2026. The existing
+[OzmaFS service](ozmafs.md), [local storage checks](storage-conformance-runner.md)
+and [status fixture](status-read-local-broker-qemu.md) are inputs to this work.
+They do not establish a general OzmaDS provider. Before counting a D gate,
+name the admitted operation, lease, underlying revision and recovery result.
+Record the SDK validator and provider pins independently.
+
+**Design authority:** [SDK draft 1](https://github.com/ozmalabs/ozma-sdk/blob/cb78be1/spec/prose/profiles/ozmads.md). IDs below are work packages, not claims of completion. Each package ends in a reviewable change with reproducible evidence. Team names indicate accountable repository roles; assign maintainers at D0.
 
 ## Host architecture
 
