@@ -10,8 +10,17 @@ URL `https://127.0.0.1:8443/a` is eligible. Save, update, internal verification,
 delete and a new save use fixed markers. Moving to `/b` invalidates the trial
 and a new operation is refused. Normal builds omit this control.
 
-This disposable experiment performs key derivation synchronously on the GTK
-thread. Never deploy it as an interactive password manager. Identity and grants
+The optional browser build spawns one disposable child of the same executable
+for the encrypted provider. Key derivation and storage run in that child. The
+GTK side uses a nonblocking private Unix socket, checks the live view before
+confirming dispatch and checks again before displaying a fixed receipt. No
+item bytes or unlock factors pass through the socket. One helper per browser
+process limits concurrent Argon2 memory use. Switching tabs or navigating drops
+the socket; this cannot undo an already confirmed operation. The launcher pauses
+its helper before an update, verifies that navigation completes, resumes the
+helper and checks it is reaped. A closed socket may produce a stopped-fixture
+diagnostic. The helper is a test process, without production admission or
+persistent custody. Never deploy it as a password manager. Identity and grants
 are synthetic, the page has no form, and there is no trusted display path.
 Session data is discarded on navigation. A browser crash can leave temporary
 files outside the isolated launcher. The launcher uses a private tmpfs.
@@ -36,8 +45,10 @@ variables and uses temporary `/home`, `/run` and `/tmp` mounts. The host root
 is otherwise mounted read-only; this is a harness for trusted fixed fixtures.
 Run `fixture.py` only through the launcher. Inside that namespace it creates a
 fresh one-day CA and a server certificate with IP SAN `127.0.0.1` on tmpfs.
-Both key files are removed before WebKit starts. Python serves two fixed pages
-on loopback port 8443 and checks the ordered GETs. A nested Bubblewrap mount
+The standalone launcher also serves a self-signed one-day leaf on loopback
+port 8444 with the same IP SAN and serverAuth usage. It is absent from the
+trust bundle. All private key files are removed before WebKit starts. Python
+serves two fixed pages on port 8443 and checks the ordered GETs. A nested Bubblewrap mount
 exposes the public CA as `/etc/ssl/certs/ca-certificates.crt` only to the trial
 and its children. No host trust files change. The trial checks WebKit's
 fail-on-TLS-errors policy and installs no certificate exceptions.
@@ -69,6 +80,13 @@ namespaces or sandbox startup fail, the trial fails; there is no fallback.
   a non-null certificate and zero certificate errors. With this evidence the
   parent policy accepted the current generation at each commit. The mock
   approval staged at generation 3 was denied at generation 4.
+* **Untrusted HTTPS (standalone only):** a fresh mock approval at generation 4
+  becomes invalid when generation 5 starts. For `https://127.0.0.1:8444/a`,
+  `load-failed-with-tls-errors` must report the exact URI, a certificate and
+  only `G_TLS_CERTIFICATE_UNKNOWN_CA`. The handler consumes the failure without
+  retrying. The trial requires `FINISHED` without a commit and the listener
+  must receive no HTTP request. A separate policy check uses the failing URI
+  as a candidate with a matching origin and generation and denies unverified TLS.
 * **Host derived:** each `STARTED` advances a local generation and clears the
   committed state. The pending mock approval becomes invalid immediately,
   before the next commit in each pair. Its old generation is retained to test rejection.
@@ -78,7 +96,7 @@ namespaces or sandbox startup fail, the trial fails; there is no fallback.
   the parent policy accepts generation 2 and denies generation 1 with every
   other input identical. No live authorization is issued.
 
-This does not establish coverage for untrusted certificates, redirects, failed loads, subframes,
+This does not establish coverage for other TLS errors, redirects, other failed loads, subframes,
 same-document changes, process replacement or concurrent approvals. Unexpected
 event sequences may abort the test. JavaScript is disabled. There is no DOM
 inspection, form handling, vault access, secret delivery or broker integration.

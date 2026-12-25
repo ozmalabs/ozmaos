@@ -1,4 +1,4 @@
-//! Opt-in native toolbar trial. No page inputs, JavaScript bridge or DOM access.
+//! Synthetic toolbar profile. Only fixed control bytes cross the private socket.
 use super::*;
 use ozma_mesh_vault::{
     broker::{Action, Binding, Broker, Grant, Outcome},
@@ -6,58 +6,190 @@ use ozma_mesh_vault::{
     destination::{check, Document},
     native::Native,
 };
-use std::os::unix::fs::PermissionsExt;
+use std::{
+    io::{self, Read, Write},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{fs::PermissionsExt, net::UnixStream},
+    },
+    process::{Child, Command, Stdio},
+};
 
-const ORIGIN: &str = "https://127.0.0.1:8443";
 const PAGE: &str = "https://127.0.0.1:8443/a";
+const DENIED: &str = "Vault test unavailable. Requires the verified local HTTPS fixture.";
+const RECEIPTS: [&str; 4] = [
+    "Test marker saved. Click Vault test to update.",
+    "Test marker updated. Click Vault test to verify.",
+    "Test marker verified internally. Click Vault test to delete.",
+    "Test marker deleted. Trial closed.",
+];
+
+/// The helper receives no URLs, file paths, credential values or caller identities.
+/// It owns a single disposable provider. The parent supplies a generation and
+/// confirms each step only after checking the current view again.
+pub(crate) fn serve() -> Result<(), Error> {
+    let unavailable = |_: io::Error| Error::Unavailable;
+    let mut sock = UnixStream::from(
+        io::stdin()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(unavailable)?,
+    );
+    sock.set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(unavailable)?;
+    let mut header = [0; 8];
+    sock.read_exact(&mut header).map_err(unavailable)?;
+    let generation = u64::from_be_bytes(header);
+    if generation == 0 || generation == u64::MAX {
+        return Err(Error::Denied);
+    }
+    let dir = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(unavailable)?;
+    let provider = Native::create(
+        &dir.path().join("fixture"),
+        "demo/test/private",
+        Secret::new(rand::random::<[u8; 32]>().to_vec())?,
+    )?;
+    let mut broker = Broker::new(provider, "demo", "test", "private")?;
+    let mut binding = Binding {
+        mesh: "demo".into(),
+        tenant: "test".into(),
+        principal: "fixture".into(),
+        device: "local".into(),
+        session_generation: 1,
+        app_digest: [1; 32],
+        instance: rand::random(),
+        destination_id: rand::random(),
+        item: Reference::parse("vault://private/fixture")?,
+        purpose: "simulation".into(),
+        audience: "loopback".into(),
+        destination_generation: generation,
+        action: Action::Create,
+    };
+    for (step, action) in [
+        Action::Create,
+        Action::Replace(1),
+        Action::Deliver(2),
+        Action::Delete(2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request = [0];
+        if sock.read(&mut request).map_err(unavailable)? == 0 {
+            return Ok(());
+        }
+        if request[0] != step as u8 {
+            return Err(Error::Denied);
+        }
+        binding.action = action;
+        broker.install(vec![Grant {
+            binding: binding.clone(),
+            expires: Instant::now() + Duration::from_secs(5),
+        }])?;
+        let handle = broker.authorize(&binding, true)?;
+        sock.write_all(b"?").map_err(unavailable)?;
+        sock.read_exact(&mut request).map_err(unavailable)?;
+        if request != *b"!" {
+            return Err(Error::Denied);
+        }
+        let input = match step {
+            0 | 1 => Some(Secret::new(vec![step as u8 + 1])?),
+            _ => None,
+        };
+        match (step, broker.consume(&handle, &binding, true, input)?) {
+            (0, Outcome::Written(1)) | (1, Outcome::Written(2)) | (3, Outcome::Deleted) => {}
+            (2, Outcome::Delivered(v)) if v.expose() == [2] => {}
+            _ => return Err(Error::Unavailable),
+        }
+        broker.revoke_all();
+        sock.write_all(&[step as u8]).map_err(unavailable)?;
+    }
+    broker.lock();
+    Ok(())
+}
+
+// Bound simultaneous Argon2 allocations, including helpers still being reaped.
+static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+struct Permit;
+impl Drop for Permit {
+    fn drop(&mut self) {
+        BUSY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+struct Peer {
+    permit: Option<Permit>,
+    child: Option<Child>,
+    socket: UnixStream,
+    step: u8,
+}
+impl Peer {
+    fn start(generation: u64) -> io::Result<Self> {
+        if BUSY.swap(true, std::sync::atomic::Ordering::Acquire) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let permit = Permit;
+        let (mut socket, other) = UnixStream::pair()?;
+        socket.set_nonblocking(true)?;
+        socket.write_all(&generation.to_be_bytes())?;
+        let child = Command::new(std::env::current_exe()?)
+            .arg("--vault-fixture-child")
+            .env_clear()
+            .stdin(Stdio::from(OwnedFd::from(other)))
+            .stdout(Stdio::null())
+            .spawn()?;
+        Ok(Self {
+            permit: Some(permit),
+            child: Some(child),
+            socket,
+            step: 0,
+        })
+    }
+}
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        // Reap off the main loop, including cancellation during Argon2.
+        if let Some(mut child) = self.child.take() {
+            let permit = self.permit.take();
+            thread::spawn(move || {
+                let _permit = permit;
+                let end = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < end {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Trial {
     generation: Cell<u64>,
     committed: Cell<bool>,
-    session: RefCell<Option<Session>>,
-}
-struct Session {
-    broker: Broker<Native>,
-    _dir: tempfile::TempDir,
-    binding: Binding,
-}
-impl Session {
-    fn new(generation: u64) -> Result<Self, Error> {
-        let dir = tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .map_err(|_| Error::Unavailable)?;
-        let provider = Native::create(
-            &dir.path().join("fixture"),
-            "demo/test/private",
-            Secret::new(rand::random::<[u8; 32]>().to_vec())?,
-        )?;
-        Ok(Self {
-            broker: Broker::new(provider, "demo", "test", "private")?,
-            _dir: dir,
-            binding: Binding {
-                mesh: "demo".into(),
-                tenant: "test".into(),
-                principal: "fixture".into(),
-                device: "local".into(),
-                session_generation: 1,
-                app_digest: [1; 32],
-                instance: rand::random(),
-                destination_id: rand::random(),
-                item: Reference::parse("vault://private/fixture")?,
-                purpose: "simulation".into(),
-                audience: "loopback".into(),
-                destination_generation: generation,
-                action: Action::Create,
-            },
-        })
-    }
+    peer: RefCell<Option<Peer>>,
+    timer: Cell<u32>,
 }
 impl Trial {
+    pub(super) fn cancel(&self) {
+        let id = self.timer.replace(0);
+        if id != 0 {
+            unsafe {
+                g_source_remove(id);
+            }
+        }
+        self.peer.take();
+    }
     pub(super) fn invalidate(&self) {
+        self.cancel();
         self.committed.set(false);
-        self.session.take();
         self.generation.set(self.generation.get().saturating_add(1));
     }
     pub(super) fn load(&self, event: i32) {
@@ -68,116 +200,136 @@ impl Trial {
             _ => self.invalidate(),
         }
     }
-    fn step(&self, live: impl Fn() -> bool) -> Result<&'static str, Error> {
-        let generation = self.generation.get();
-        let valid = || {
-            generation != 0
-                && generation != u64::MAX
-                && self.committed.get()
-                && self.generation.get() == generation
-                && live()
-        };
-        if !valid() {
-            self.session.take();
-            return Err(Error::Denied);
-        }
-        let mut session = match self.session.take() {
-            Some(s) => s,
-            None => Session::new(generation)?,
-        };
-        let b = &mut session.binding;
-        if b.destination_generation != generation {
-            return Err(Error::Denied);
-        }
-        let input = match b.action {
-            Action::Create => Some(Secret::new(vec![1])?),
-            Action::Replace(1) => Some(Secret::new(vec![2])?),
-            _ => None,
-        };
-        session.broker.install(vec![Grant {
-            binding: b.clone(),
-            expires: Instant::now() + Duration::from_secs(5),
-        }])?;
-        let h = session.broker.authorize(b, valid())?;
-        let result = session.broker.consume(&h, b, valid(), input)?;
-        session.broker.revoke_all();
-        let (next, message) = match (b.action, result) {
-            (Action::Create, Outcome::Written(1)) => (
-                Action::Replace(1),
-                "Test marker saved. Click Vault test to update.",
-            ),
-            (Action::Replace(1), Outcome::Written(2)) => (
-                Action::Deliver(2),
-                "Test marker updated. Click Vault test to verify.",
-            ),
-            (Action::Deliver(2), Outcome::Delivered(v)) if v.expose() == [2] => (
-                Action::Delete(2),
-                "Test marker verified internally. Click Vault test to delete.",
-            ),
-            (Action::Delete(2), Outcome::Deleted) => {
-                return Ok("Test marker deleted. Trial closed.")
-            }
-            _ => return Err(Error::Unavailable),
-        };
-        b.action = next;
-        self.session.replace(Some(session));
-        Ok(message)
+}
+impl Drop for Trial {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
-pub(super) unsafe fn clicked(s: &Ui) {
-    let result = s.vault.step(|| {
-        if !s.alive.get()
-            || s.provisional.get()
-            || s.browser
-                .upgrade()
-                .is_none_or(|browser| browser.current_page() != s.page)
-            || webkit_web_view_is_loading(s.view) != 0
-        {
-            return false;
+unsafe fn live(s: &Ui, generation: u64) -> bool {
+    if !s.alive.get()
+        || !s.vault.committed.get()
+        || generation == u64::MAX
+        || s.provisional.get()
+        || s.browser
+            .upgrade()
+            .is_none_or(|b| b.current_page() != s.page)
+        || webkit_web_view_is_loading(s.view) != 0
+    {
+        return false;
+    }
+    let uri = text(webkit_web_view_get_uri(s.view));
+    let mut cert = ptr::null_mut();
+    let mut errors = 0;
+    let tls = webkit_web_view_get_tls_info(s.view, &mut cert, &mut errors) != 0
+        && !cert.is_null()
+        && errors == 0;
+    uri == PAGE
+        && check(
+            "https://127.0.0.1:8443",
+            generation,
+            Document {
+                committed: &uri,
+                action: PAGE,
+                generation: s.vault.generation.get(),
+                main_frame: true,
+                tls_verified: tls,
+                mixed_content: false,
+                opaque: false,
+            },
+        )
+        .is_ok()
+}
+struct Pending {
+    ui: Weak<Ui>,
+    generation: u64,
+    deadline: Instant,
+    confirmed: Cell<bool>,
+}
+unsafe extern "C" fn release_pending(data: Obj) {
+    drop(Box::from_raw(data.cast::<Pending>()));
+}
+unsafe fn report(s: &Ui, msg: &str) {
+    println!("vault-trial: {msg}");
+    s.message(msg);
+}
+unsafe extern "C" fn tick(data: Obj) -> i32 {
+    let pending = &*data.cast::<Pending>();
+    let Some(s) = pending.ui.upgrade() else {
+        return 0;
+    };
+    let mut message = DENIED;
+    if Instant::now() < pending.deadline && live(&s, pending.generation) {
+        if let Some(peer) = s.vault.peer.borrow_mut().as_mut() {
+            let mut reply = [0];
+            match peer.socket.read(&mut reply) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return 1,
+                Ok(1) if reply == *b"?" && !pending.confirmed.replace(true) => {
+                    if peer.socket.write_all(b"!").is_ok() {
+                        return 1;
+                    }
+                }
+                Ok(1) if pending.confirmed.get() && reply[0] == peer.step => {
+                    message = RECEIPTS[peer.step as usize];
+                    peer.step += 1;
+                }
+                _ => {}
+            }
         }
-        let uri = text(webkit_web_view_get_uri(s.view));
-        let mut cert = ptr::null_mut();
-        let mut errors = 0;
-        let tls = webkit_web_view_get_tls_info(s.view, &mut cert, &mut errors) != 0
-            && !cert.is_null()
-            && errors == 0;
-        let generation = s.vault.generation.get();
-        uri == PAGE
-            && check(
-                ORIGIN,
-                generation,
-                Document {
-                    committed: &uri,
-                    action: PAGE,
-                    generation,
-                    main_frame: true,
-                    tls_verified: tls,
-                    mixed_content: false,
-                    opaque: false,
-                },
-            )
-            .is_ok()
+    }
+    s.vault.timer.set(0);
+    if message == DENIED || message == RECEIPTS[3] {
+        s.vault.peer.take();
+    }
+    if s.alive.get() {
+        report(&s, message);
+    }
+    0
+}
+
+pub(super) unsafe fn clicked(s: &Rc<Ui>) {
+    let generation = s.vault.generation.get();
+    if s.vault.timer.get() != 0 {
+        return;
+    }
+    if !live(s, generation) {
+        s.vault.cancel();
+        report(s, DENIED);
+        return;
+    }
+    let sent = {
+        let mut slot = s.vault.peer.borrow_mut();
+        if slot.is_none() {
+            *slot = Peer::start(generation).ok();
+        }
+        slot.as_mut()
+            .is_some_and(|p| p.socket.write_all(&[p.step]).is_ok())
+    };
+    if !sent {
+        s.vault.cancel();
+        report(s, DENIED);
+        return;
+    }
+    let pending = Box::new(Pending {
+        ui: Rc::downgrade(s),
+        generation,
+        deadline: Instant::now() + Duration::from_secs(10),
+        confirmed: Cell::new(false),
     });
-    let message =
-        result.unwrap_or("Vault test unavailable. Requires the verified local HTTPS fixture.");
-    println!("vault-trial: {message}");
-    s.message(message);
+    let id = g_timeout_add_full(0, 20, tick, Box::into_raw(pending).cast(), release_pending);
+    s.vault.timer.set(id);
+    s.message("Waiting for the disposable vault broker…");
 }
 
 #[test]
-fn lifecycle_and_navigation() {
+fn navigation_invalidates_commit() {
     let trial = Trial::default();
-    assert_eq!(trial.step(|| true), Err(Error::Denied));
     trial.load(0);
     trial.load(2);
-    assert_eq!(trial.step(|| false), Err(Error::Denied));
-    for expected in ["saved", "updated", "verified", "deleted"] {
-        assert!(trial.step(|| true).unwrap().contains(expected));
-    }
-    assert!(trial.session.borrow().is_none());
-    trial.step(|| true).unwrap();
+    let before = trial.generation.get();
+    assert!(trial.committed.get());
     trial.invalidate();
-    assert!(trial.session.borrow().is_none());
-    assert_eq!(trial.step(|| true), Err(Error::Denied));
+    assert!(!trial.committed.get());
+    assert_ne!(before, trial.generation.get());
 }

@@ -1,5 +1,8 @@
 """Private launcher with disposable HTTPS origin."""
 import runpy
+import os
+from pathlib import Path
+import signal
 import select
 import subprocess
 import time
@@ -28,10 +31,41 @@ with subprocess.Popen(['/tmp/browser','--no-js',base+'a'],stdout=subprocess.PIPE
             print('PASS',expected.decode(),flush=True)
 
         focus('Vault First')
-        for verb in ['saved','updated','verified','deleted','saved']:
+        for verb in ['saved','updated','verified','deleted']:
             step(('Test marker '+verb).encode())
-        display.address(base+'b')
-        focus('Vault Second')
+        # Pause our own disposable helper before update. Navigation must remain
+        # responsive and drop the pending operation without a completion receipt.
+        def helpers():
+            children=Path(f'/proc/{browser.pid}/task/{browser.pid}/children').read_text().split()
+            found=[]
+            for pid in children:
+                try:
+                    if Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')[1:2]==[b'--vault-fixture-child']:
+                        found.append(int(pid))
+                except FileNotFoundError:
+                    pass
+            return found
+
+        end=time.monotonic()+4
+        while helpers() and time.monotonic()<end:
+            time.sleep(.02)
+        if helpers():
+            raise RuntimeError('completed broker still running')
+        step(b'Test marker saved')
+        peer,=helpers()
+        os.kill(peer,signal.SIGSTOP)
+        try:
+            display.keys('F8')
+            display.address(base+'b')
+            focus('Vault Second')
+        finally:
+            os.kill(peer,signal.SIGCONT)
+        end=time.monotonic()+4
+        while helpers() and time.monotonic()<end:
+            time.sleep(.02)
+        if helpers():
+            raise RuntimeError('cancelled broker still running')
+        print('PASS browser navigated while helper paused; cancellation reaped helper')
         step(b'Vault test unavailable')
         display.keys('Control_L','q')
         if browser.wait(timeout=5)!=0:

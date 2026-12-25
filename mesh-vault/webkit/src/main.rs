@@ -8,11 +8,15 @@ const ORIGIN: &str = "https://trial.invalid";
 const ACTION: &str = "https://trial.invalid/submit";
 const PAGES: [&CStr; 2] = [c"https://trial.invalid/a", c"https://trial.invalid/b"];
 const LIVE: [&CStr; 2] = [c"https://127.0.0.1:8443/a", c"https://127.0.0.1:8443/b"];
+const UNTRUSTED: &CStr = c"https://127.0.0.1:8444/a";
+const UNKNOWN_CA: c_uint = 1; // G_TLS_CERTIFICATE_UNKNOWN_CA
 
 // URI and generation derive from live events. The caller labels the TLS
 // source; action, frame, mixed content and opacity are always fixtures.
 fn accepted(live: bool, pending: u64, current: u64, uri: &str, tls_verified: bool) -> bool {
-    let (origin, action) = if live {
+    let (origin, action) = if live && uri.as_bytes() == UNTRUSTED.to_bytes() {
+        ("https://127.0.0.1:8444", "https://127.0.0.1:8444/submit")
+    } else if live {
         ("https://127.0.0.1:8443", "https://127.0.0.1:8443/submit")
     } else {
         (ORIGIN, ACTION)
@@ -34,6 +38,9 @@ fn accepted(live: bool, pending: u64, current: u64, uri: &str, tls_verified: boo
 }
 
 type Ptr = *mut c_void;
+type Callback = unsafe extern "C" fn();
+type LoadChanged = unsafe extern "C" fn(Ptr, c_int, Ptr);
+type TlsFailed = unsafe extern "C" fn(Ptr, *const c_char, Ptr, c_uint, Ptr) -> c_int;
 #[link(name = "libgtk-3.so.0", kind = "dylib", modifiers = "+verbatim")]
 extern "C" {
     fn gtk_init_check(argc: Ptr, argv: Ptr) -> c_int;
@@ -50,7 +57,7 @@ extern "C" {
     fn g_signal_connect_data(
         object: Ptr,
         signal: *const c_char,
-        callback: unsafe extern "C" fn(Ptr, c_int, Ptr),
+        callback: Callback,
         data: Ptr,
         destroy: Ptr,
         flags: c_uint,
@@ -82,6 +89,7 @@ struct Trial {
     generation: u64,
     pending: Option<u64>,
     committed: bool,
+    tls_failed: bool,
 }
 
 impl Trial {
@@ -97,6 +105,34 @@ impl Trial {
 
 thread_local! { static STATE: Cell<Trial> = Cell::default(); }
 
+unsafe extern "C" fn tls_failed(
+    _: Ptr,
+    uri: *const c_char,
+    cert: Ptr,
+    errors: c_uint,
+    _: Ptr,
+) -> c_int {
+    let mut state = STATE.get();
+    assert_eq!(state.generation, 5);
+    assert!(!state.committed && !state.tls_failed && !state.pending_valid());
+    assert!(!uri.is_null() && !cert.is_null());
+    let uri = CStr::from_ptr(uri);
+    assert_eq!(uri, UNTRUSTED);
+    assert_eq!(errors, UNKNOWN_CA);
+    let current = state.generation;
+    assert!(!accepted(
+        true,
+        current,
+        current,
+        uri.to_str().unwrap(),
+        false
+    ));
+    state.tls_failed = true;
+    STATE.set(state);
+    println!("observed: {uri:?} unknown CA, no commit, current denied");
+    1 // Handle the failure without showing an error page or retrying.
+}
+
 // GTK dispatches this signal on the main thread. Fail closed on unexpected
 // sequences; a failed assertion in this C callback aborts the trial.
 unsafe extern "C" fn load_changed(view: Ptr, event: c_int, _: Ptr) {
@@ -105,6 +141,7 @@ unsafe extern "C" fn load_changed(view: Ptr, event: c_int, _: Ptr) {
         0 => {
             // WEBKIT_LOAD_STARTED
             state.started();
+            assert!(state.generation <= 5);
             assert!(!state.pending_valid());
             println!(
                 "observed: started generation={} pending_valid=false",
@@ -161,7 +198,11 @@ unsafe extern "C" fn load_changed(view: Ptr, event: c_int, _: Ptr) {
         }
         3 => {
             // WEBKIT_LOAD_FINISHED
-            assert!(state.committed);
+            if state.generation == 5 {
+                assert!(state.tls_failed && !state.committed && !state.pending_valid());
+            } else {
+                assert!(state.committed);
+            }
             gtk_main_quit();
         }
         _ => panic!("unexpected redirect or load event"),
@@ -187,11 +228,23 @@ fn main() {
         let window = gtk_window_new(0);
         gtk_container_add(window, view);
         gtk_widget_show_all(window);
+        // GObject erases signal-specific C signatures to GCallback.
+        assert_ne!(
+            g_signal_connect_data(
+                view,
+                c"load-failed-with-tls-errors".as_ptr(),
+                std::mem::transmute::<TlsFailed, Callback>(tls_failed),
+                null_mut(),
+                null_mut(),
+                0
+            ),
+            0
+        );
         assert_ne!(
             g_signal_connect_data(
                 view,
                 c"load-changed".as_ptr(),
-                load_changed,
+                std::mem::transmute::<LoadChanged, Callback>(load_changed),
                 null_mut(),
                 null_mut(),
                 0
@@ -215,6 +268,14 @@ fn main() {
         }
         assert_eq!(STATE.get().generation, 4);
         assert_eq!(STATE.get().pending, Some(3));
+        STATE.set(Trial {
+            pending: Some(4),
+            ..STATE.get()
+        });
+        assert!(STATE.get().pending_valid());
+        webkit_web_view_load_uri(view, UNTRUSTED.as_ptr());
+        gtk_main();
+        assert!(STATE.get().tls_failed && !STATE.get().pending_valid());
         gtk_widget_destroy(window);
         g_object_unref(context);
     }
@@ -233,11 +294,18 @@ mod tests {
         }
     }
     #[test]
+    fn untrusted_fixture_denied_with_matching_origin_and_generation() {
+        let uri = UNTRUSTED.to_str().unwrap();
+        assert!(accepted(true, 5, 5, uri, true));
+        assert!(!accepted(true, 5, 5, uri, false));
+    }
+    #[test]
     fn invalid_even_before_new_commit() {
         let mut state = Trial {
             generation: 1,
             pending: Some(1),
             committed: true,
+            tls_failed: false,
         };
         assert!(state.pending_valid());
         state.started();

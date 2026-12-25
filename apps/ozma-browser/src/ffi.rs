@@ -14,6 +14,14 @@ unsafe extern "C" {
         data: Obj,
     ) -> u32;
     pub fn g_source_remove(id: u32) -> i32;
+    #[cfg(feature = "vault-trial")]
+    pub fn g_timeout_add_full(
+        priority: i32,
+        interval: u32,
+        callback: unsafe extern "C" fn(Obj) -> i32,
+        data: Obj,
+        destroy: unsafe extern "C" fn(Obj),
+    ) -> u32;
 }
 
 #[repr(C)]

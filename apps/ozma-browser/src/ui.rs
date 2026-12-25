@@ -8,7 +8,7 @@ mod residency;
 mod tabs;
 #[cfg(feature = "vault-trial")]
 #[path = "vault_trial.rs"]
-mod vault_trial;
+pub(crate) mod vault_trial;
 use crate::policy;
 use ffi::*;
 use residency::{Home, Pressure};
@@ -394,7 +394,7 @@ impl Ui {
         }
     }
 
-    unsafe fn key(&self, state: u32, key: u32) -> i32 {
+    unsafe fn key(self: &Rc<Self>, state: u32, key: u32) -> i32 {
         const CTRL: u32 = 4;
         const ALT: u32 = 8;
         match (state, key) {
@@ -625,6 +625,8 @@ impl Slot {
         self.alive.set(false);
         if let Some(ui) = self.ui() {
             ui.alive.set(false);
+            #[cfg(feature = "vault-trial")]
+            ui.vault.invalidate();
         }
     }
 }
@@ -860,6 +862,10 @@ impl Browser {
         });
         on!(Browser; self, new, "clicked", |s| -> () { s.open(None) });
         on!(Browser; self, self.book, "switch-page", |s, page: Obj, _index: u32| -> () {
+            #[cfg(feature = "vault-trial")]
+            if let Ok(tabs)=s.tabs.try_borrow(){
+                for slot in tabs.live(){if let Some(ui)=slot.ui(){ui.vault.cancel();}}
+            }
             if let Some(tab) = s.find(page) {
                 if let Some(ui) = tab.ui() {
                     ui.title(true);

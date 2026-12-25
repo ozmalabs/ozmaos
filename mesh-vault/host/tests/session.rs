@@ -27,20 +27,25 @@ fn durable_audit_and_restart() {
     let mut broker = Command::new(env!("CARGO_BIN_EXE_broker"));
     broker.env("OZMA_TRIAL_JOURNAL_DIR", dir.path());
     assert!(broker.output().unwrap().status.success());
-    let expected = concat!(
-        "v1\ncreate reserved\ncreate ok\ncreate denied\n",
-        "read denied\nread denied\nread denied\nread ok\nread denied\n",
-        "status denied\nstatus denied\nstatus ok\nstatus denied\nstatus denied\n",
-        "status denied\nstatus denied\nstatus ok\nstatus denied\nstatus denied\n"
+    let tag = "e9062e1dee930afc83f0195d887842689ce654e311a55872f9c1b0eca5cf3aef";
+    let expected = format!(
+        concat!(
+            "v2\ncreate reserved {0}\ncreate ok {0}\ncreate denied\n",
+            "read denied\nread denied\nread denied\nread ok\nread denied\n",
+            "status denied\nstatus denied\nstatus ok\nstatus denied\nstatus denied\n",
+            "status denied\nstatus denied\nstatus ok\nstatus denied\nstatus denied\n"
+        ),
+        tag
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
     for history in [
-        expected,
-        "v1\ncreate reserved\n",
-        "v1\ncreate reserved\ncreate unknown\n",
+        expected.clone(),
+        format!("v2\ncreate reserved {tag}\n"),
+        format!("v2\ncreate reserved {tag}\ncreate unknown {tag}\n"),
+        format!("v2\nreplace reserved {tag}\nreplace ok {tag}\n"),
     ] {
         if history != expected {
-            std::fs::write(&path, history).unwrap();
+            std::fs::write(&path, &history).unwrap();
         }
         let retry = broker.output().unwrap();
         assert!(!retry.status.success());

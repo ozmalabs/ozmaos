@@ -2,7 +2,7 @@
 mod admission;
 mod journal;
 mod restricted;
-use journal::{Event, Journal};
+use journal::{Event, Journal, Mutation, OperationId};
 use ozma_mesh_vault::{
     broker::*,
     channel::Channel,
@@ -235,8 +235,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         if mode == "create" {
                             let input = Secret::new(b"fixture-only".to_vec())?;
-                            journal.create(|| {
-                                match channel.finish(
+                            journal.mutate(
+                                OperationId(*b"trial-create-001"),
+                                Mutation::Create,
+                                || match channel.finish(
                                     &mut broker,
                                     &binding,
                                     true,
@@ -245,8 +247,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ) {
                                     Ok(Outcome::Written(1)) => Ok(()),
                                     _ => Err(io::Error::other("create result unknown")),
-                                }
-                            })?;
+                                },
+                            )?;
                         } else {
                             match channel.finish(&mut broker, &binding, true, &consume, None) {
                                 Ok(Outcome::Delivered(value))
@@ -266,7 +268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .finish(&mut broker, &binding, true, &replay, None)
                             .is_err());
                         journal.record(if mode == "create" {
-                            Event::CreateDenied
+                            Event::MutationDenied(Mutation::Create)
                         } else {
                             Event::ReadDenied
                         })?;

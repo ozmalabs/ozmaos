@@ -30,6 +30,10 @@ fn local_minute() -> u16 {
 }
 
 fn run(args: Vec<String>) -> Result<(), String> {
+    #[cfg(feature = "vault-trial")]
+    if args == ["--vault-fixture-child"] {
+        return ui::vault_trial::serve().map_err(|_| "Vault fixture stopped".into());
+    }
     if args == ["--profile-memory-format"] {
         println!("{}", memory_format::profile()?);
         return Ok(());

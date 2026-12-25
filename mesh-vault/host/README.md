@@ -51,23 +51,30 @@ existing, trusted, private directory on each invocation. For example, after
 ```sh
 export OZMA_TRIAL_JOURNAL_DIR="$(mktemp -d)"
 ./target/debug/broker
-./target/debug/broker  # expected failure: create already reserved
+./target/debug/broker  # expected failure: operation already reserved
 ```
 
 The broker creates a mode-0600 file, holds an exclusive advisory lock,
 syncs the directory and syncs each appended record before proceeding.
-After a version header, only fixed action/result pairs are written. `read`
-and `create` refer to the host's scripted operation; `status` covers all
-decisions in the restricted handler, including rejected frames from either
-role. No request data, identifiers, handles, values or error text are stored.
+The v2 format uses fixed action/result pairs. Mutation reservations and
+outcomes also carry a domain-separated SHA-256 digest of a broker-owned
+16-byte opaque operation ID. Tags are stable and linkable; hashing does
+not hide guessable inputs. Never derive IDs from credentials or item data.
+`status` covers decisions in the restricted handler for both roles.
+No raw IDs, request frames, handles, values or error text are stored.
 This records demo decisions, not every transport, startup or admission error.
 
-There is exactly one logical create per journal. The broker syncs its
-reservation before dispatch and records success or an unknown result before
-replying. A pending reservation (including a crash before dispatch), unknown
-result or success blocks another create. The script stops on refusal. An
-invalid header, malformed record, conflicting transition, busy lock or I/O
-failure also stops the run. The synthetic vault itself remains disposable.
+Create, replace and delete share a limit of 1,024 distinct IDs per journal.
+Each logical mutation must retain its ID across retries. The broker syncs
+the reservation before dispatch and syncs success or an unknown result
+before replying. Pending (including a crash before dispatch), unknown and
+successful operations block all reuse of their ID, even for another action.
+Other IDs remain independent. At capacity new mutations fail without
+eviction. Audit file growth itself is unbounded. The script stops on refusal,
+invalid history (including v1 files without IDs), a busy lock or I/O failure.
+The seven-child trial keeps its one fixed create ID and disposable vault;
+journal tests exercise additional IDs, replace and delete via synthetic
+callbacks. No additional client commands are exposed.
 
 This assumes a trusted local filesystem and cooperating writers. There is no
 tamper or rollback protection, recovery of missing files, rotation, automatic

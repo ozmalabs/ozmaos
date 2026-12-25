@@ -41,12 +41,14 @@ is a standalone, disposable integration example with no arguments.
   replica metadata. These checks do not establish remote erasure or failover.
 * The [seven-client host trial](host/README.md) includes signed workload and AI
   profiles with one fixed status operation. Neither profile reads a vault item.
-  A synced allowlisted audit records decisions and a single create reservation
-  prevents retries across restarts when using the same trusted journal.
+  A synced allowlisted audit records decisions and tracks up to 1,024 synthetic
+  mutation IDs across restarts when using the same trusted journal.
 * The [live WebKit trial](webkit/README.md) refuses two in-memory pages with
   missing TLS evidence, then checks two verified HTTPS navigations. A separate
   [native browser trial](../apps/ozma-browser/src/vault_trial.rs) exercises a
-  disposable marker through the toolbar handler. Only the local runner launches
+  disposable marker through the toolbar handler and a separate broker process.
+  The standalone trial also rejects an untrusted HTTPS certificate before any
+  HTTP request. Only the local runner launches
   the isolated HTTPS fixture. No page credential collection or fill is enabled.
 
 * [Signed host trial](host/README.md): the broker signs the local build with
