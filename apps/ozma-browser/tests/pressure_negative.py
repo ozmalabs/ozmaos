@@ -18,7 +18,7 @@ import time
 from pressure import residency
 from smoke import terminate, wait_for
 from tabs import pages
-from xdriver import Display
+from pressure_display import Display
 
 
 def exercise(binary, mode):

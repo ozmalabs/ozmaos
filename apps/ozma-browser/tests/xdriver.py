@@ -4,15 +4,6 @@ import ctypes as c
 import time
 
 
-class XError(c.Structure):
-    _fields_ = [('type', c.c_int), ('display', c.c_void_p), ('resource', c.c_ulong),
-                ('serial', c.c_ulong), ('code', c.c_ubyte), ('request', c.c_ubyte),
-                ('minor', c.c_ubyte)]
-
-
-ErrorHandler = c.CFUNCTYPE(c.c_int, c.c_void_p, c.POINTER(XError))
-
-
 def bind(lib, name, result, *arguments):
     fn = getattr(lib, name)
     fn.restype, fn.argtypes = result, arguments
@@ -40,7 +31,6 @@ class Display:
         self.fake = bind(xt, 'XTestFakeKeyEvent', integer, ptr, c.c_uint, integer, window)
         self.sync = bind(x, 'XSync', integer, ptr, integer)
         self.close = bind(x, 'XCloseDisplay', integer, ptr)
-        self.handler = bind(x, 'XSetErrorHandler', ptr, ptr)
 
     def title(self, win):
         kind, size, remaining = c.c_ulong(), c.c_ulong(), c.c_ulong()
@@ -62,30 +52,7 @@ class Display:
                          c.byref(children), c.byref(count)):
             raise RuntimeError('XQueryTree failed')
         try:
-            # A transient helper window may vanish between XQueryTree and
-            # XGetWindowProperty. Scope the handler to this single-threaded
-            # enumeration; all other protocol errors remain fatal.
-            self.sync(self.d, 0)
-            vanished, errors = set(), []
-
-            @ErrorHandler
-            def trap(display, event):
-                e = event.contents
-                if display == self.d and e.code == 3 and e.request == 20:
-                    vanished.add(e.resource)
-                else:
-                    errors.append((e.code, e.request))
-                return 0
-
-            previous = self.handler(trap)
-            try:
-                titles = {w: self.title(w) for w in children[:count.value]} if count.value else {}
-                self.sync(self.d, 0)
-            finally:
-                self.handler(previous)
-            if errors:
-                raise RuntimeError(f'X11 enumeration errors: {errors}')
-            return {w: title for w, title in titles.items() if w not in vanished}
+            return {w: self.title(w) for w in children[:count.value]} if count.value else {}
         finally:
             if children:
                 self.free(children)

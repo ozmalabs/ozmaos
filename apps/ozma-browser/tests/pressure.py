@@ -23,7 +23,7 @@ import time
 
 from smoke import terminate, wait_for
 from tabs import measure
-from xdriver import Display
+from pressure_display import Display
 
 
 HOMES = 5
