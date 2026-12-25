@@ -79,7 +79,8 @@ def main():
                 run(['cargo','test','--offline','--locked'],cwd=APP/'webkit',check=True)
                 run(['sh','run.sh'],cwd=APP/'webkit',check=True)
                 browser=APP.parent/'apps/ozma-browser'
-                run(['cargo','test','--locked','--offline','--features','vault-trial'],cwd=browser,check=True)
+                for profile in ('vault-trial','vault-service-trial'):
+                    run(['cargo','test','--locked','--offline','--features',profile,'--','--test-threads=1'],cwd=browser,check=True)
                 run(['sh','browser.sh'],cwd=APP/'webkit',check=True)
                 run(['sh','browser.sh','service'],cwd=APP/'webkit',check=True)
                 run(['sh','verify.sh'],cwd=APP/'consent',check=True)
