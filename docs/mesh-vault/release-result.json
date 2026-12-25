@@ -3,8 +3,8 @@
   "scope": "synthetic only",
   "release_approved": false,
   "revisions": {
-    "ozmaos": "7eb2c751d4572e3f7a2150142af1c8ff7772592f",
-    "ozma": "6101ef227d739a8c0a01cc617a85171533ea6261",
+    "ozmaos": "ba3f5c2902a33dac8f02fefe203abe50895ede9b",
+    "ozma": "f8463aafba2ec826786760095142af175bd5cad3",
     "sdk": "a397fc56b2155cba12318827a370391642e1b87d"
   },
   "open_production_requirements": {
