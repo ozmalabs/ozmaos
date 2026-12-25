@@ -1,5 +1,5 @@
 //! Broker-startup policy for the disposable Linux fixture only.
-use crate::{invalid, item_replies, pinned, remaining};
+use crate::{invalid, item_replies, pinned, remaining, replies};
 use rustix::process::Pid;
 use sha2::{Digest, Sha256};
 use std::{
@@ -49,7 +49,11 @@ impl Policy {
             }
             let mut commands = Vec::new();
             for op in ops.split(',') {
-                item_replies(op)?;
+                if name == "cli" {
+                    replies(op)?;
+                } else {
+                    item_replies(op)?;
+                }
                 if commands.iter().any(|v| v == op) {
                     return Err(invalid());
                 }

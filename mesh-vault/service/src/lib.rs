@@ -163,10 +163,10 @@ fn send(mut stream: &UnixStream, msg: &str, end: Instant) -> io::Result<()> {
 
 fn replies(command: &str) -> io::Result<&'static [&'static str]> {
     Ok(match command {
-        "health" => &["ok"],
-        "status" => &["ready", "locked"],
-        "lock" => &["locked"],
-        "shutdown" => &["stopping"],
+        "health" => &["ok", "denied"],
+        "status" => &["ready", "locked", "denied"],
+        "lock" => &["locked", "denied"],
+        "shutdown" => &["stopping", "denied"],
         _ => return item_replies(command),
     })
 }
@@ -210,6 +210,14 @@ impl Drop for Endpoint {
 }
 
 pub fn serve() -> io::Result<()> {
+    serve_with_admission(|_, _, _| true)
+}
+
+/// An embedding host may impose a further per-request session check. This
+/// hook can only restrict a command already approved by the fixture policy.
+pub fn serve_with_admission(
+    mut admitted: impl FnMut(u32, [u8; 32], &str) -> bool,
+) -> io::Result<()> {
     let policy = identity::Policy::load()?;
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
@@ -229,9 +237,9 @@ pub fn serve() -> io::Result<()> {
     }
     // This switch is only set by the disposable integration harness. Resolve
     // the retained directory descriptor and verify it before using SQLite.
-    let mut backend = match env::var_os("OZMA_SYNTHETIC_STORE") {
+    let mut backend = match &policy {
         None => None,
-        Some(mode) if mode == "fixture" => {
+        Some(_) => {
             let store = fs::canonicalize(pinned(&runtime.0))?;
             let actual = private(&store)?.metadata()?;
             let expected = runtime.0.metadata()?;
@@ -240,7 +248,6 @@ pub fn serve() -> io::Result<()> {
             }
             Some(backend::Backend::open(&store)?)
         }
-        _ => return Err(invalid()),
     };
     let listener = UnixListener::bind(&path)?;
     let _cleanup = Endpoint(path.clone(), socket_id(&path)?);
@@ -266,6 +273,26 @@ pub fn serve() -> io::Result<()> {
         let Ok(command) = receive(&stream, end) else {
             continue;
         };
+        if replies(&command).is_err() {
+            continue;
+        }
+        let digest = match &policy {
+            None => None,
+            Some(policy) => {
+                let Some(digest) = caller.and_then(|c| policy.authorize(c, &command, end)) else {
+                    let _ = send(&stream, "denied", end);
+                    continue;
+                };
+                if !admitted(pid.as_raw_pid() as u32, digest, &command) {
+                    let _ = send(&stream, "denied", end);
+                    continue;
+                }
+                if stop.load(Ordering::Relaxed) || remaining(end).is_err() {
+                    continue;
+                }
+                Some(digest)
+            }
+        };
         let reply = match command.as_str() {
             "health" => "ok",
             "status" if !locked => "ready",
@@ -280,22 +307,10 @@ pub fn serve() -> io::Result<()> {
                 stop.store(true, Ordering::Relaxed);
                 "stopping"
             }
-            item if item_replies(item).is_ok() => match backend.as_mut() {
-                Some(store) if !locked => {
-                    let digest = match &policy {
-                        None => None,
-                        Some(policy) => caller.and_then(|c| policy.authorize(c, item, end)),
-                    };
-                    match digest {
-                        Some(d) if !stop.load(Ordering::Relaxed) && remaining(end).is_ok() => {
-                            store.apply_as(item, d)
-                        }
-                        _ => "denied",
-                    }
-                }
+            item => match (backend.as_mut(), digest) {
+                (Some(store), Some(d)) if !locked => store.apply_as(item, d),
                 _ => "denied",
             },
-            _ => continue,
         };
         locked |= backend.as_ref().is_some_and(backend::Backend::locked);
         let _ = send(&stream, reply, end);

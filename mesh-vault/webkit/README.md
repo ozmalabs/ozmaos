@@ -54,7 +54,7 @@ bridge does not fall back to the per-browser database. The service owns this
 temporary store across tab changes until fixture teardown. The harness pins
 the staged CLI and browser executable digests with distinct command lists. CLI
 deletion must be denied even while browser deletion is authorized. Controls
-remain same-UID. This test trusts local build outputs. No general data interface is
+require explicit CLI-only grants. This test trusts local build outputs. No general data interface is
 available. The normal browser build has neither trial feature enabled.
 
 ## Standalone observation trial

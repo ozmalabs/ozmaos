@@ -1,5 +1,19 @@
 # Linux broker integration
 
+`cargo test --locked --test admitted_service` runs the service library inside
+an isolated child process with the actual `SessionAuthority`. A separate
+fixed-command client waits for its parent before opening a socket. The parent
+verifies a disposable development manifest and registers the expected process
+and session. The service checks executable policy, kernel PID, exact command,
+one-use approval and session liveness before dispatch. The test rejects a
+missing binding, a mismatched action and a session revoked before verification.
+The successful cases exercise creation, verification and shutdown. The CLI
+fixture is small so executable hashing fits the unchanged service deadline.
+
+Only the embedded test uses this additional hook. The staged binary uses
+executable and command policy without a live Supervisor. The signed manifest
+authorizes Health for session liveness; the fixture issues separate grants.
+
 `cargo test --locked` builds the companion broker and client. In the default trial seven processes
 connect sequentially over an owner-only temporary Unix socket directory.
 At startup the broker hashes its local `client` and signs separate reusable

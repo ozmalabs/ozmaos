@@ -5,10 +5,16 @@ from io import StringIO
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from release import execute, graph, waves, HERE
+from release import execute, graph, waves, snapshot, HERE
+from unittest.mock import patch
 
 
 class Release(unittest.TestCase):
+    def test_dirty_sources_cannot_be_attested(self):
+        with patch('release.sp.check_output', side_effect=['abc\n', b' M file']):
+            with self.assertRaisesRegex(ValueError,'clean checkout'):
+                snapshot({'trial':HERE})
+
     def test_schedule(self):
         self.assertEqual(list(waves(graph())), [['R0'], ['R1','R2','R3'], ['R4','R5','R6'],
                                               ['R7','R8'], ['R9'], ['R10']])

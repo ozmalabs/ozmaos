@@ -22,7 +22,7 @@ class Service:
             commands=','.join(verb+item for verb in verbs for item in ('alpha','beta'))
             return f'{name}:{digest.hexdigest()}:{commands}'
         self.env['OZMA_SYNTHETIC_ALLOWLIST']=';'.join([
-            profile('cli','/tmp/service/mesh-vault-ctl',['verify','save']),
+            profile('cli','/tmp/service/mesh-vault-ctl',['verify','save'])+',health,status,lock,shutdown',
             profile('browser','/tmp/browser',['save','update','verifysecond','deletesecond'])])
         self.sock=Path(runtime)/'mesh-vault-synthetic/broker.sock'
         self.child=None

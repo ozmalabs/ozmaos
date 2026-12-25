@@ -87,7 +87,7 @@ impl Fixture {
 }
 
 #[test]
-fn executable_profiles_guard_item_dispatch() {
+fn executable_profiles_guard_all_fixture_commands() {
     let mut f = Fixture::new();
     let cli = env!("CARGO_BIN_EXE_mesh-vault-ctl");
     let browser = f.0.path().join("browser-fixture");
@@ -107,16 +107,19 @@ fn executable_profiles_guard_item_dispatch() {
     let mut server = f.server();
     server.env("OZMA_SYNTHETIC_STORE", "fixture").env(
         "OZMA_SYNTHETIC_ALLOWLIST",
-        format!("cli:{a:x}:savealpha,verifyalpha;browser:{b:x}:verifyalpha,deletealpha"),
+        format!("cli:{a:x}:health,status,lock,shutdown,savealpha,verifyalpha;browser:{b:x}:verifyalpha,deletealpha"),
     );
     f.launch(server);
-    let mut raw = UnixStream::connect(f.socket()).unwrap();
-    raw.write_all(b"savealpha\n").unwrap();
-    raw.shutdown(Shutdown::Write).unwrap();
-    let mut receipt = String::new();
-    raw.read_to_string(&mut receipt).unwrap();
-    assert_eq!(receipt, "denied\n");
-    assert_eq!(f.run(&browser, "savealpha"), "denied");
+    for command in ["health", "status", "lock", "shutdown", "savealpha"] {
+        let mut raw = UnixStream::connect(f.socket()).unwrap();
+        writeln!(raw, "{command}").unwrap();
+        raw.shutdown(Shutdown::Write).unwrap();
+        let mut receipt = String::new();
+        raw.read_to_string(&mut receipt).unwrap();
+        assert_eq!(receipt, "denied\n");
+        assert_eq!(f.run(&browser, command), "denied");
+    }
+    assert_eq!(f.ctl("status"), "ready");
     assert_eq!(f.ctl("savealpha"), "saved");
     assert_eq!(f.ctl("deletealpha"), "denied");
     assert_eq!(f.run(&browser, "verifyalpha"), "verified");
@@ -124,6 +127,27 @@ fn executable_profiles_guard_item_dispatch() {
     assert_eq!(f.run(&browser, "verifyalpha"), "denied");
     assert_eq!(f.run(&browser, "deletealpha"), "denied");
     assert_eq!(f.ctl("verifyalpha"), "verified");
+    assert_eq!(f.ctl("lock"), "locked");
+    assert_eq!(f.run(&browser, "status"), "denied");
+    assert_eq!(f.run(&browser, "shutdown"), "denied");
+    assert_eq!(f.ctl("status"), "locked");
+    assert_eq!(f.ctl("shutdown"), "stopping");
+    f.stopped();
+}
+
+#[test]
+fn cli_controls_require_individual_grants() {
+    let mut f = Fixture::new();
+    let digest = Sha256::digest(fs::read(env!("CARGO_BIN_EXE_mesh-vault-ctl")).unwrap());
+    let mut server = f.server();
+    server.env("OZMA_SYNTHETIC_STORE", "fixture").env(
+        "OZMA_SYNTHETIC_ALLOWLIST",
+        format!("cli:{digest:x}:health,shutdown,savealpha"),
+    );
+    f.launch(server);
+    assert_eq!(f.ctl("status"), "denied");
+    assert_eq!(f.ctl("lock"), "denied");
+    assert_eq!(f.ctl("savealpha"), "saved");
     assert_eq!(f.ctl("shutdown"), "stopping");
     f.stopped();
 }
@@ -143,7 +167,11 @@ fn malformed_policy_never_falls_back() {
     for value in [
         String::new(),
         "cli:bad:savealpha".into(),
-        format!("cli:{d}:lock"),
+        format!("cli:{d}:lock,lock"),
+        format!("browser:{d}:health"),
+        format!("browser:{d}:verifyalpha,status"),
+        format!("browser:{d}:lock"),
+        format!("browser:{d}:shutdown"),
         format!("other:{d}:verifyalpha"),
         format!("cli:{d}:savealpha;browser:{d}:verifyalpha"),
         format!("cli:{d}:savealpha;cli:{d}:verifyalpha"),

@@ -37,6 +37,7 @@ jobs:
           cargo test --manifest-path host/Cargo.toml --locked
           cargo test --manifest-path service/Cargo.toml --locked
           python3 -B service/verify_stage.py
+          sh deployment/verify.sh
           cargo fetch --manifest-path consent/Cargo.toml --locked
           sudo apt-get install -y libwebkit2gtk-4.1-0
           cargo test --manifest-path webkit/Cargo.toml --locked

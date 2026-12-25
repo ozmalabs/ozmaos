@@ -11,7 +11,7 @@ import time
 def verify(stage):
     binaries = stage/'usr/bin'
     digest = hashlib.sha256((binaries/'mesh-vault-ctl').read_bytes()).hexdigest()
-    ops = 'savealpha,savebeta,updatealpha,updatebeta,verifyalpha,verifybeta,deletebeta'
+    ops = 'health,status,lock,shutdown,savealpha,savebeta,updatealpha,updatebeta,verifyalpha,verifybeta,deletebeta'
     with tempfile.TemporaryDirectory(prefix='vault-run-', dir=stage) as runtime:
         env = {'XDG_RUNTIME_DIR': runtime, 'PATH': '/usr/bin:/bin'}
         server = dict(env, OZMA_SYNTHETIC_STORE='fixture',

@@ -33,7 +33,7 @@ it also performs those actions):
 set -eu
 cli_hash=$(sha256sum < "$ctl")
 browser_hash=$(sha256sum < "$browser_exe")
-cli_ops=savealpha,savebeta,updatealpha,updatebeta,verifyalpha,verifybeta
+cli_ops=health,status,lock,shutdown,savealpha,savebeta,updatealpha,updatebeta,verifyalpha,verifybeta
 browser_ops=verifyalpha,verifybeta,verifysecondalpha,verifysecondbeta,deletealpha,deletebeta,deletesecondalpha,deletesecondbeta
 OZMA_SYNTHETIC_STORE=fixture \
 OZMA_SYNTHETIC_ALLOWLIST="cli:${cli_hash%% *}:$cli_ops;browser:${browser_hash%% *}:$browser_ops" \
@@ -43,10 +43,12 @@ OZMA_SYNTHETIC_ALLOWLIST="cli:${cli_hash%% *}:$cli_ops;browser:${browser_hash%% 
 Keep the existing private `XDG_RUNTIME_DIR`, readiness and cleanup steps.
 If the launcher clears the environment, pass both variables inside that
 boundary on every broker start. Clients need no new settings. A single
-profile suffices when only one executable performs item operations. If both
+profile suffices when only one executable performs all operations. If both
 paths invoke the CLI, the broker can identify only the CLI. Each profile
 requires a distinct 64-hex SHA-256 digest and a nonempty comma-separated list
-of exact item commands. Empty, duplicate, unknown or malformed entries and
+of exact commands. Only `cli` may list `health`, `status`, `lock` or `shutdown`.
+Grant only the controls the harness calls, and invoke them through the pinned
+CLI. A `browser` profile may list only item commands. Empty, duplicate, unknown or malformed entries and
 configuration outside fixture mode fail startup. Control-only mode needs no list.
 
 The broker uses Linux SO_PEERCRED and holds `/proc/<pid>` and its `exe` open
@@ -55,7 +57,9 @@ file, at most 256 MiB), checks its device/inode again and matches the exact
 command. The digest enters the grant binding. Unknown or changed binaries,
 unreadable peers and disallowed commands fail closed. The broker needs a
 matching PID namespace and readable procfs; hashing shares the one-second
-deadline. Controls including `lock` and `shutdown` remain same-UID.
+deadline. In fixture mode unauthorized requests, including controls, receive
+`denied` when the deadline permits. In control-only mode the same-UID check
+continues to suffice for controls.
 
 This synthetic check trusts the launcher, configuration and local runtime.
 Identical copies share permissions. It does not authenticate scripts, loaded

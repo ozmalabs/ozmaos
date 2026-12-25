@@ -18,6 +18,21 @@ DEPS = {
 }
 EXTERNAL = {'R9', 'R10'}
 SDK = 'a397fc56b2155cba12318827a370391642e1b87d'
+OPEN = {
+    'implementation': {
+        'R1': 'Live Supervisor login, session grants and revocation for the installed service',
+        'R2': 'Protected unlock custody and independently retained recovery inventory',
+        'R3': 'External monotonic checkpoint and signing authority',
+        'R5': 'Qualified persistent external provider adapters',
+        'R7': 'Protected consent, user-managed entries and recipient-bound delivery',
+        'R8': 'Production enrollment, key distribution and mesh transport',
+    },
+    'independent_evidence': {
+        'R6': 'Physical restart, power-loss and recovery drill with separate witness custody',
+        'R9': 'Independent review of the exact production candidate and enrolled devices',
+        'R10': 'Release authority signature, signed installation and live rollback approval',
+    },
+}
 
 
 def graph(path=HERE/'release.drawio'):
@@ -73,6 +88,15 @@ def revision(repo):
     return sp.check_output(['git','rev-parse','HEAD'], cwd=repo, text=True).strip()
 
 
+def snapshot(repos):
+    result = {}
+    for name, repo in repos.items():
+        result[name] = revision(repo)
+        if sp.check_output(['git','status','--porcelain','--untracked-files=normal'], cwd=repo):
+            raise ValueError(f'{name}: qualification requires a clean checkout')
+    return result
+
+
 def checks(args, node):
     controller = args.controller/'mesh-vault-policy'
     transport = args.controller/'mesh-vault-transport'
@@ -117,6 +141,7 @@ def checks(args, node):
         lint(APP/'service')
         rust(APP/'service')
         python(APP/'service', 'verify_stage.py')
+        run(APP/'deployment', 'sh', 'verify.sh')
         run(APP, 'cargo', 'run', '--offline', '--locked', '--example', 'local_demo')
     elif node == 'R5':
         rust(APP, '--lib', '--test', 'routing')
@@ -161,9 +186,21 @@ def main():
     if not args.sdk or not args.controller or sys.platform != 'linux':
         parser.error('Linux, --sdk and --controller required')
     args.sdk, args.controller = args.sdk.resolve(), args.controller.resolve()
+    repos = {'ozmaos': APP, 'ozma': args.controller, 'sdk': args.sdk}
+    try:
+        before = snapshot(repos)
+    except (ValueError, OSError, sp.SubprocessError) as exc:
+        print(f'Qualification refused: {exc}', file=sys.stderr)
+        return 1
     status = execute(deps, lambda node: checks(args,node), args.jobs)
-    report = {'schema':1, 'scope':'synthetic only', 'release_approved':False,
-              'revisions':{name:revision(path) for name,path in [('ozmaos',APP),('ozma',args.controller),('sdk',args.sdk)]},
+    try:
+        if snapshot(repos) != before:
+            raise ValueError('source revision changed during qualification')
+    except (ValueError, OSError, sp.SubprocessError) as exc:
+        print(f'Qualification invalidated: {exc}', file=sys.stderr)
+        return 1
+    report = {'schema':2, 'scope':'synthetic only', 'release_approved':False,
+              'revisions':before, 'open_production_requirements':OPEN,
               'nodes': {n: status[n] for n in DEPS}}
     result = json.dumps(report, indent=2)+'\n'
     print(result)

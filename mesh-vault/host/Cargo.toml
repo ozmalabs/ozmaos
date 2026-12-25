@@ -15,3 +15,5 @@ serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 rand = "0.8"
+
+mesh-vault-service = { path = "../service" }

@@ -27,8 +27,10 @@ python3 -B docs/mesh-vault/release.py --sdk /path/to/ozma-sdk --controller /path
   --jobs 3 --report /tmp/mesh-vault-result.json --require-release
 ```
 
-The report includes source revisions and node outcomes. Run against clean
-checkouts to reproduce the recorded revisions. The default two workers can be
+The report includes source revisions, node outcomes, implementation gaps and
+independent evidence requirements. Every checkout must be clean at entry and
+exit, and its revision must stay unchanged. Write reports outside the checkouts.
+The default two workers can be
 reduced to one on memory-constrained hosts. Exit 1 means a local check failed.
 After all local checks pass, `--require-release` returns 2 while independent
 approval is outstanding. Omitting that flag checks local work only (exit 0).
@@ -39,10 +41,10 @@ The runner cannot issue release approval, including via command-line overrides.
 | Node | Requires | What the runner verifies | Remaining production evidence |
 |---|---|---|---|
 | R0 | — | Original graph, SDK decisions, policy model, wire/schema conformance and release graph tests | Versioned contract sign-off |
-| R1 | R0 | Signed launch trial, session and grant invalidation, bounded audit and reservation replay | Live Supervisor login, attested application identity and revocation subscription |
+| R1 | R0 | Signed launch trial, service dispatch with a live in-process session registry, grant invalidation, bounded audit and replay | Live Supervisor login, attested application identity and revocation subscription |
 | R2 | R0 | Storage, rotation, snapshot handling and [complete inventory](../../mesh-vault/INVENTORY.md), including tombstones | Independent unlock custody, current inventory authority, backup retirement and power-loss tests |
 | R3 | R0 | Enrollment, delegation, signed checkpoint and policy restart | External signing authority and protected monotonic generation |
-| R4 | R1, R2 | [Staged service](../../mesh-vault/service/README.md), exact executable and command admission, CLI lock and restart | Bind the service to real Supervisor grants and protect administrative commands |
+| R4 | R1, R2 | [Staged service](../../mesh-vault/service/README.md), command-specific administrative admission, CLI lock and restart, [signed package rollback trial](../../mesh-vault/deployment/README.md) | Bind installed service to Supervisor grants and independently controlled release keys |
 | R5 | R2 | Provider selection, expiry, exact revision guarantees and isolated Linux Secret Service probe | Certify each production adapter; no fallback for missing guarantees |
 | R6 | R2, R3 | Signed recovery across processes, downtime revocation, ordered delivery and deletion receipts | Independently operated witness, reconciliation and physical recovery drill |
 | R7 | R4, R5 | GTK consent, WebKit HTTPS, separate and shared browser profiles, CLI restrictions and cancellation | Trusted input/display, user-managed records and reviewed recipient-bound browser, desktop and workload delivery |

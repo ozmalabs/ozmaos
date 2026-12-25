@@ -72,6 +72,7 @@ def main():
                 run(['cargo','test','--offline','--locked'],cwd=APP/'host',check=True)
                 run(['cargo','test','--offline','--locked'],cwd=APP/'service',check=True)
                 run([sys.executable,'-B','verify_stage.py'],cwd=APP/'service',check=True)
+                run(['sh','verify.sh'],cwd=APP/'deployment',check=True)
             elif node=='V5':
                 run(['cargo','test','--offline','--locked'],cwd=transport,check=True)
                 run([sys.executable,'-B','join/verify.py',controller.parent],cwd=APP,check=True)
