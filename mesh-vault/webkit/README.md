@@ -51,8 +51,10 @@ commands. The CLI verifies both browser updates, locks the backend and checks
 refusal. A fresh service process reopens the same database. Browser verification
 and deletion follow; the CLI checks the tombstones. If the server fails, the
 bridge does not fall back to the per-browser database. The service owns this
-temporary store across tab changes until fixture teardown. Its synthetic grant
-model trusts all processes under the same UID. No general data interface is
+temporary store across tab changes until fixture teardown. The harness pins
+the staged CLI and browser executable digests with distinct command lists. CLI
+deletion must be denied even while browser deletion is authorized. Controls
+remain same-UID. This test trusts local build outputs. No general data interface is
 available. The normal browser build has neither trial feature enabled.
 
 ## Standalone observation trial

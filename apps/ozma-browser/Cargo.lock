@@ -425,6 +425,7 @@ version = "0.1.0"
 dependencies = [
  "ozma-mesh-vault",
  "rustix",
+ "sha2",
  "signal-hook",
 ]
 

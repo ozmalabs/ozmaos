@@ -1,5 +1,6 @@
 """Private launcher with disposable HTTPS origin."""
 import runpy
+import hashlib
 import os
 from pathlib import Path
 import signal
@@ -13,6 +14,16 @@ from contextlib import ExitStack
 class Service:
     def __init__(self, runtime):
         self.env=dict(os.environ,XDG_RUNTIME_DIR=runtime,OZMA_SYNTHETIC_STORE='fixture')
+        def profile(name, path, verbs):
+            digest=hashlib.sha256()
+            with open(path,'rb') as source:
+                for block in iter(lambda: source.read(65536),b''):
+                    digest.update(block)
+            commands=','.join(verb+item for verb in verbs for item in ('alpha','beta'))
+            return f'{name}:{digest.hexdigest()}:{commands}'
+        self.env['OZMA_SYNTHETIC_ALLOWLIST']=';'.join([
+            profile('cli','/tmp/service/mesh-vault-ctl',['verify','save']),
+            profile('browser','/tmp/browser',['save','update','verifysecond','deletesecond'])])
         self.sock=Path(runtime)/'mesh-vault-synthetic/broker.sock'
         self.child=None
 
@@ -68,7 +79,15 @@ with ExitStack() as stack:
 
         def request(title,choice='allow',account='Alpha'):
             focus('Vault First')
-            display.keys('F8')
+            # A child can exit before its reaper releases the single-helper
+            # permit. Only retry an explicit pre-dialog busy response.
+            for _ in range(5):
+                display.keys('F8')
+                if not select.select([browser.stdout],[],[],.12)[0]:
+                    break
+                if browser.stdout.readline()!=b'vault-trial: The previous vault helper is closing. Try again shortly.\n':
+                    raise RuntimeError('unexpected receipt before native approval')
+                time.sleep(.05)
             focus('Vault trial - Choose')
             if account is None:
                 display.keys('Escape')
@@ -125,6 +144,8 @@ with ExitStack() as stack:
             if service and title=='Verify':
                 service.ctl('verifyalpha','verified')
                 service.ctl('verifybeta','verified')
+                service.ctl('deletealpha','denied')
+                service.ctl('verifyalpha','verified')
                 service.ctl('lock','locked')
                 service.ctl('verifyalpha','denied')
                 service.stop()

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod identity;
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("Linux required");
@@ -101,11 +102,12 @@ fn socket_id(path: &Path) -> io::Result<(u64, u64)> {
     Ok((m.dev(), m.ino()))
 }
 
-fn peer(stream: &UnixStream) -> io::Result<()> {
-    if net::sockopt::socket_peercred(stream)?.uid != process::geteuid() {
+fn peer(stream: &UnixStream) -> io::Result<process::Pid> {
+    let cred = net::sockopt::socket_peercred(stream)?;
+    if cred.uid != process::geteuid() {
         return Err(io::Error::other("unexpected peer"));
     }
-    Ok(())
+    Ok(cred.pid)
 }
 
 fn connect(path: &Path) -> io::Result<UnixStream> {
@@ -165,6 +167,12 @@ fn replies(command: &str) -> io::Result<&'static [&'static str]> {
         "status" => &["ready", "locked"],
         "lock" => &["locked"],
         "shutdown" => &["stopping"],
+        _ => return item_replies(command),
+    })
+}
+
+fn item_replies(command: &str) -> io::Result<&'static [&'static str]> {
+    Ok(match command {
         "savealpha" | "savebeta" => &["saved", "denied"],
         "updatealpha" | "updatebeta" => &["updated", "denied"],
         "verifyalpha" | "verifybeta" | "verifysecondalpha" | "verifysecondbeta" => {
@@ -202,6 +210,7 @@ impl Drop for Endpoint {
 }
 
 pub fn serve() -> io::Result<()> {
+    let policy = identity::Policy::load()?;
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         signal_hook::flag::register(sig, stop.clone())?;
@@ -248,9 +257,12 @@ pub fn serve() -> io::Result<()> {
             Err(e) => return Err(e),
         };
         let end = Instant::now() + TIMEOUT;
-        if peer(&stream).is_err() {
+        let Ok(pid) = peer(&stream) else {
             continue;
-        }
+        };
+        let caller = policy
+            .as_ref()
+            .and_then(|_| identity::Caller::open(pid).ok());
         let Ok(command) = receive(&stream, end) else {
             continue;
         };
@@ -268,8 +280,19 @@ pub fn serve() -> io::Result<()> {
                 stop.store(true, Ordering::Relaxed);
                 "stopping"
             }
-            item if replies(item).is_ok() => match backend.as_mut() {
-                Some(store) if !locked && !stop.load(Ordering::Relaxed) => store.apply(item),
+            item if item_replies(item).is_ok() => match backend.as_mut() {
+                Some(store) if !locked => {
+                    let digest = match &policy {
+                        None => None,
+                        Some(policy) => caller.and_then(|c| policy.authorize(c, item, end)),
+                    };
+                    match digest {
+                        Some(d) if !stop.load(Ordering::Relaxed) && remaining(end).is_ok() => {
+                            store.apply_as(item, d)
+                        }
+                        _ => "denied",
+                    }
+                }
                 _ => "denied",
             },
             _ => continue,

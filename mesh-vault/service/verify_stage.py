@@ -1,4 +1,5 @@
 """Exercise the packaged binaries without installing a service."""
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -9,11 +10,15 @@ import time
 
 def verify(stage):
     binaries = stage/'usr/bin'
-    with tempfile.TemporaryDirectory(prefix='vault-run-') as runtime:
-        env = {'XDG_RUNTIME_DIR': runtime, 'PATH': '/usr/bin:/bin','OZMA_SYNTHETIC_STORE':'fixture'}
+    digest = hashlib.sha256((binaries/'mesh-vault-ctl').read_bytes()).hexdigest()
+    ops = 'savealpha,savebeta,updatealpha,updatebeta,verifyalpha,verifybeta,deletebeta'
+    with tempfile.TemporaryDirectory(prefix='vault-run-', dir=stage) as runtime:
+        env = {'XDG_RUNTIME_DIR': runtime, 'PATH': '/usr/bin:/bin'}
+        server = dict(env, OZMA_SYNTHETIC_STORE='fixture',
+                      OZMA_SYNTHETIC_ALLOWLIST=f'cli:{digest}:{ops}')
         sock = Path(runtime)/'mesh-vault-synthetic/broker.sock'
         for phase in range(2):
-            with sp.Popen([binaries/'mesh-vault-broker'], env=env) as child:
+            with sp.Popen([binaries/'mesh-vault-broker'], env=server) as child:
                 try:
                     end = time.monotonic()+20
                     while not sock.is_socket():
@@ -21,7 +26,7 @@ def verify(stage):
                             raise RuntimeError('broker unavailable')
                         time.sleep(.02)
                     items = ([('savealpha','saved'),('savealpha','denied'),('updatealpha','updated'),
-                              ('savebeta','saved'),('updatebeta','updated')] if phase==0 else
+                              ('deletealpha','denied'),('savebeta','saved'),('updatebeta','updated')] if phase==0 else
                              [('verifyalpha','verified'),('verifybeta','verified'),('deletebeta','deleted'),
                               ('savebeta','denied'),('verifybeta','denied'),('verifyalpha','verified')])
                     for command, reply in [('health','ok'), ('status','ready'), *items, ('lock','locked'),

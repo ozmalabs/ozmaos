@@ -136,8 +136,13 @@ impl Backend {
         self.locked
     }
 
+    #[cfg(test)]
     pub fn apply(&mut self, command: &str) -> &'static str {
-        let result = self.dispatch(command);
+        self.apply_as(command, [1; 32])
+    }
+
+    pub fn apply_as(&mut self, command: &str, app_digest: [u8; 32]) -> &'static str {
+        let result = self.dispatch(command, app_digest);
         self.broker.revoke_all();
         if matches!(result, Err(Error::OutcomeUnknown)) {
             self.lock();
@@ -145,7 +150,7 @@ impl Backend {
         result.unwrap_or("denied")
     }
 
-    fn dispatch(&mut self, command: &str) -> Result<&'static str, Error> {
+    fn dispatch(&mut self, command: &str, app_digest: [u8; 32]) -> Result<&'static str, Error> {
         let (verb, entry) = if let Some(verb) = command.strip_suffix("alpha") {
             (verb, &mut self.alpha)
         } else if let Some(verb) = command.strip_suffix("beta") {
@@ -171,7 +176,7 @@ impl Backend {
             principal: "tester".into(),
             device: "local".into(),
             session_generation: 1,
-            app_digest: [1; 32],
+            app_digest,
             instance: [2; 16],
             destination_id: [3; 16],
             destination_generation: 1,

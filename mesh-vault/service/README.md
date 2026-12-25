@@ -16,9 +16,54 @@ Additional fixed commands are `savealpha`, `updatealpha`, `verifyalpha`,
 can also use `verifysecondalpha` or `deletesecondalpha` (or `beta`) to pin
 revision 2, as required by the browser confirmation dialog. An exchange
 may report `denied`; always check the receipt. Neither arguments nor responses
-can carry item values. All same-UID clients are trusted in this isolated test.
-This service does not verify signed launcher contexts. The browser harness
-uses this mode only inside its own private namespace and temporary directories.
+can carry item values. Fixture mode refuses startup without an allowlist.
+The staged verifier pins the packaged CLI on both starts.
+
+## Enabling executable checks in `browser.sh service`
+
+In the trusted harness, hash the final trusted binaries **before starting the
+broker**. Use the native executable that opens the socket, including any final
+stripping or packaging changes. Do not hash the shell wrapper or accept paths
+or digests supplied by a request. Example for a CLI that prepares both items
+and a browser that verifies and deletes them (adjust the exact commands to the
+trial; add `savealpha,savebeta,updatealpha,updatebeta` to the browser list if
+it also performs those actions):
+
+```sh
+set -eu
+cli_hash=$(sha256sum < "$ctl")
+browser_hash=$(sha256sum < "$browser_exe")
+cli_ops=savealpha,savebeta,updatealpha,updatebeta,verifyalpha,verifybeta
+browser_ops=verifyalpha,verifybeta,verifysecondalpha,verifysecondbeta,deletealpha,deletebeta,deletesecondalpha,deletesecondbeta
+OZMA_SYNTHETIC_STORE=fixture \
+OZMA_SYNTHETIC_ALLOWLIST="cli:${cli_hash%% *}:$cli_ops;browser:${browser_hash%% *}:$browser_ops" \
+    "$broker" & pid=$!
+```
+
+Keep the existing private `XDG_RUNTIME_DIR`, readiness and cleanup steps.
+If the launcher clears the environment, pass both variables inside that
+boundary on every broker start. Clients need no new settings. A single
+profile suffices when only one executable performs item operations. If both
+paths invoke the CLI, the broker can identify only the CLI. Each profile
+requires a distinct 64-hex SHA-256 digest and a nonempty comma-separated list
+of exact item commands. Empty, duplicate, unknown or malformed entries and
+configuration outside fixture mode fail startup. Control-only mode needs no list.
+
+The broker uses Linux SO_PEERCRED and holds `/proc/<pid>` and its `exe` open
+while reading a request. Before dispatch it hashes the executable (regular
+file, at most 256 MiB), checks its device/inode again and matches the exact
+command. The digest enters the grant binding. Unknown or changed binaries,
+unreadable peers and disallowed commands fail closed. The broker needs a
+matching PID namespace and readable procfs; hashing shares the one-second
+deadline. Controls including `lock` and `shutdown` remain same-UID.
+
+This synthetic check trusts the launcher, configuration and local runtime.
+Identical copies share permissions. It does not authenticate scripts, loaded
+libraries, signed launcher contexts or the sender of a passed socket, or
+eliminate PID reuse before procfs lookup and concurrent exec races. Keep the
+trial isolated and use only public fixtures.
+
+## Build and run
 
 ```sh
 cargo fmt --check
@@ -44,6 +89,6 @@ for cmd in health status lock status shutdown; do "$bin/mesh-vault-ctl" "$cmd"; 
 wait "$pid"
 ```
 
-The absolute runtime base and its `mesh-vault-synthetic` subdirectory must belong to the caller with mode 0700. The broker creates only the latter, locks its directory descriptor and leaves the directory in place to preserve the lock identity. It binds `broker.sock` (0600). Both ends check Linux SO_PEERCRED UID. All processes under that UID are trusted, including for shutdown. SIGINT, SIGTERM and shutdown remove the socket if its identity still matches. On restart the broker reclaims a matching stale socket only after connection refusal under the directory lock.
+The absolute runtime base and its `mesh-vault-synthetic` subdirectory must belong to the caller with mode 0700. The broker creates only the latter, locks its directory descriptor and leaves the directory in place to preserve the lock identity. It binds `broker.sock` (0600). Both ends check Linux SO_PEERCRED UID. SIGINT, SIGTERM and shutdown remove the socket if its identity still matches. On restart the broker reclaims a matching stale socket only after connection refusal under the directory lock.
 
 One ASCII request per stream, LF then write half-close; response uses the same framing. Maximum 32 bytes including LF. `health` → `ok`, `status` → `ready` or `locked`, `lock` → `locked`, `shutdown` → `stopping`. Invalid frames are dropped. Connect is nonblocking; each side has a one-second exchange deadline (server starts at accept). Requests are serial, so an idle peer can delay other clients until timeout. Process tests use disposable directories and exercise graceful and forced restart, framing, deadlines, permissions and single-instance behavior.

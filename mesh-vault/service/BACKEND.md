@@ -26,7 +26,10 @@ Every other result is `denied`. Commands take no arguments. Native rejects
 creation over a tombstone, including after restart. At open, the backend reads
 the two live revisions through Pinned. Each dispatch installs one five-second
 Broker grant for the selected item and action, consumes one handle, then
-revokes the grant even on error. Identity and approval are synthetic. Broker
+revokes the grant even on error. With the [fixture allowlist](README.md),
+the service checks the peer before dispatch and supplies the measured
+executable SHA-256 as `app_digest`. Other binding fields and approval remain
+synthetic. Broker
 checks the expected revision again before dispatch; Native enforces it on the
 operation. A stale handle cannot follow another writer to a newer revision.
 Locking drops the provider. An uncertain commit also locks the backend; check

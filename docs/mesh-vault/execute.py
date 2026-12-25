@@ -59,7 +59,7 @@ def main():
     for source in (APP,controller,transport,APP/'host',APP/'consent',APP/'webkit',APP/'service'):
         for cmd in [['fmt','--all','--check'],['clippy','--offline','--locked','--all-targets','--no-deps','--','-D','warnings']]:
             run(['cargo',*cmd],cwd=source,check=True)
-    tests = {'V1':['--test','wire','--','--include-ignored'], 'V2':['--test','native','--test','backup','--test','rotation'],
+    tests = {'V1':['--test','wire','--','--include-ignored'], 'V2':['--test','native','--test','backup','--test','rotation','--test','inventory'],
              'V3':['--test','broker','--test','routing'], 'V4':['--test','local'], 'V5':['--test','simulation'],
              'V6':['--lib'], 'V7':['--doc']}
     for stage in stages[1:]:

@@ -308,6 +308,53 @@ impl Native {
         Ok(count)
     }
 
+    /// Visit authenticated version metadata in one read snapshot, without exporting values.
+    pub(crate) fn visit_versions(
+        &self,
+        mut visit: impl FnMut(&str, u64, bool) -> Result<()>,
+    ) -> Result<()> {
+        let root = self.root.as_ref().ok_or(Error::Locked)?;
+        self.store.check()?;
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        self.header.check(&tx)?;
+        {
+            let mut query = tx
+                .prepare("SELECT item,rev,wrapped,payload FROM versions ORDER BY item COLLATE BINARY,rev")
+                .map_err(db)?;
+            let mut rows = query.query([]).map_err(db)?;
+            while let Some(row) = rows.next().map_err(db)? {
+                let name: &str = row
+                    .get_ref(0)
+                    .map_err(db)?
+                    .as_str()
+                    .map_err(|_| Error::Denied)?;
+                let key = Reference::parse(name)?;
+                let rev: u64 = row.get(1).map_err(db)?;
+                let wrapped = row
+                    .get_ref(2)
+                    .map_err(db)?
+                    .as_blob()
+                    .map_err(|_| Error::Denied)?;
+                let payload = row
+                    .get_ref(3)
+                    .map_err(db)?
+                    .as_blob()
+                    .map_err(|_| Error::Denied)?;
+                if wrapped.len() != 32 + OVERHEAD
+                    || !(OVERHEAD..=MAX_SECRET + OVERHEAD).contains(&payload.len())
+                {
+                    return Err(Error::Denied);
+                }
+                let aad = context(&self.scope, &key, rev);
+                let dek = unseal(root, &format!("{aad}|key"), wrapped)?;
+                let data = unseal(&dek, &format!("{aad}|value"), payload)?;
+                visit(name, rev, data.is_empty())?;
+            }
+        }
+        self.store.check()?;
+        tx.commit().map_err(db)
+    }
+
     fn check(&self, key: &Reference) -> Result<()> {
         self.root.as_ref().ok_or(Error::Locked)?;
         if key

@@ -1,5 +1,7 @@
 # Ozma Mesh Vault: proposed implementation
 
+**[Release DAG and execution record](RELEASE.md)** · [Editable release graph](release.drawio)
+
 ![Mesh Vault dependency graph](plan.drawio.png)
 
 [Editable DAG](plan.drawio) · [Run the prototype](../../mesh-vault/README.md) ·

@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Read, Write},
@@ -34,11 +35,16 @@ impl Fixture {
     }
     fn server(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_mesh-vault-broker"));
-        c.env("XDG_RUNTIME_DIR", self.0.path());
+        c.env("XDG_RUNTIME_DIR", self.0.path())
+            .env_remove("OZMA_SYNTHETIC_STORE")
+            .env_remove("OZMA_SYNTHETIC_ALLOWLIST");
         c
     }
     fn ctl(&self, arg: &str) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_mesh-vault-ctl"))
+        self.run(env!("CARGO_BIN_EXE_mesh-vault-ctl").as_ref(), arg)
+    }
+    fn run(&self, exe: &std::path::Path, arg: &str) -> String {
+        let out = Command::new(exe)
             .env("XDG_RUNTIME_DIR", self.0.path())
             .arg(arg)
             .output()
@@ -47,10 +53,14 @@ impl Fixture {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
     fn start(&mut self) {
-        self.1 = Some(self.server().spawn().unwrap());
+        self.launch(self.server());
+    }
+    fn launch(&mut self, mut server: Command) {
+        self.1 = Some(server.spawn().unwrap());
         let start = Instant::now();
         while UnixStream::connect(self.socket()).is_err() {
-            assert!(start.elapsed() < Duration::from_secs(3));
+            assert!(start.elapsed() < Duration::from_secs(30));
+            assert!(self.1.as_mut().unwrap().try_wait().unwrap().is_none());
             sleep(Duration::from_millis(10));
         }
         assert_eq!(self.ctl("health"), "ok");
@@ -73,6 +83,88 @@ impl Fixture {
                 .unwrap()
                 .success()
         );
+    }
+}
+
+#[test]
+fn executable_profiles_guard_item_dispatch() {
+    let mut f = Fixture::new();
+    let cli = env!("CARGO_BIN_EXE_mesh-vault-ctl");
+    let browser = f.0.path().join("browser-fixture");
+    fs::copy(cli, &browser).unwrap();
+    // A distinct runnable ELF stands in for the browser's socket client.
+    let change = || {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&browser)
+            .unwrap()
+            .write_all(b"fixture")
+            .unwrap()
+    };
+    change();
+    let a = Sha256::digest(fs::read(cli).unwrap());
+    let b = Sha256::digest(fs::read(&browser).unwrap());
+    let mut server = f.server();
+    server.env("OZMA_SYNTHETIC_STORE", "fixture").env(
+        "OZMA_SYNTHETIC_ALLOWLIST",
+        format!("cli:{a:x}:savealpha,verifyalpha;browser:{b:x}:verifyalpha,deletealpha"),
+    );
+    f.launch(server);
+    let mut raw = UnixStream::connect(f.socket()).unwrap();
+    raw.write_all(b"savealpha\n").unwrap();
+    raw.shutdown(Shutdown::Write).unwrap();
+    let mut receipt = String::new();
+    raw.read_to_string(&mut receipt).unwrap();
+    assert_eq!(receipt, "denied\n");
+    assert_eq!(f.run(&browser, "savealpha"), "denied");
+    assert_eq!(f.ctl("savealpha"), "saved");
+    assert_eq!(f.ctl("deletealpha"), "denied");
+    assert_eq!(f.run(&browser, "verifyalpha"), "verified");
+    change();
+    assert_eq!(f.run(&browser, "verifyalpha"), "denied");
+    assert_eq!(f.run(&browser, "deletealpha"), "denied");
+    assert_eq!(f.ctl("verifyalpha"), "verified");
+    assert_eq!(f.ctl("shutdown"), "stopping");
+    f.stopped();
+}
+
+#[test]
+fn malformed_policy_never_falls_back() {
+    let mut f = Fixture::new();
+    let missing = f
+        .server()
+        .env("OZMA_SYNTHETIC_STORE", "fixture")
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!missing.success());
+    assert!(!f.socket().parent().unwrap().exists());
+    let d = "ab".repeat(32);
+    for value in [
+        String::new(),
+        "cli:bad:savealpha".into(),
+        format!("cli:{d}:lock"),
+        format!("other:{d}:verifyalpha"),
+        format!("cli:{d}:savealpha;browser:{d}:verifyalpha"),
+        format!("cli:{d}:savealpha;cli:{d}:verifyalpha"),
+        format!("cli:{d}:savealpha,savealpha"),
+    ] {
+        let mut server = f.server();
+        server
+            .env("OZMA_SYNTHETIC_STORE", "fixture")
+            .env("OZMA_SYNTHETIC_ALLOWLIST", value)
+            .stderr(Stdio::null());
+        f.1 = Some(server.spawn().unwrap());
+        let start = Instant::now();
+        loop {
+            if let Some(status) = f.1.as_mut().unwrap().try_wait().unwrap() {
+                assert!(!status.success());
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            sleep(Duration::from_millis(10));
+        }
+        assert!(!f.socket().parent().unwrap().exists());
     }
 }
 

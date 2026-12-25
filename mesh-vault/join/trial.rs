@@ -86,6 +86,21 @@ fn approved_replica_requires_independent_restore_evidence() {
     assert!(!destination.exists());
     restore(&received, &destination, digest, NS, factor(), &expected).unwrap();
     let mut restored = Native::open(&destination, NS, factor()).unwrap();
+    use ozma_mesh_vault::inventory::{verify, Entry, State};
+    let inventory = [
+        Entry {
+            item: item.clone(),
+            revision: 1,
+            state: State::Live,
+        },
+        Entry {
+            item: deleted.clone(),
+            revision: 2,
+            state: State::Retired,
+        },
+    ];
+    assert_eq!(verify(&restored, NS, &inventory[..1]), Err(Error::Denied));
+    verify(&restored, NS, &inventory).unwrap();
     assert!(restored.get(&item, 1).unwrap().expose() == MARKER);
     assert_eq!(restored.put(&deleted, None, factor()), Err(Error::Conflict));
     restored.lock();
