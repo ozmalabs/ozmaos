@@ -5,6 +5,7 @@ session bus. Whole-tree PSS differences are observations, not a savings target.
 """
 
 import argparse
+import errno
 from collections import Counter
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -227,10 +228,28 @@ def worker(binary, enabled, native_home=False):
     Path('result.json').write_text(json.dumps(report))
 
 
+@contextmanager
+def private_home():
+    directory = tempfile.TemporaryDirectory(prefix='ozma-pressure-', dir='/tmp')
+    try:
+        yield directory.name
+    finally:
+        # D-Bus services can finish writing caches during profile removal.
+        # Retry only directory cleanup, never a failed measurement.
+        for attempt in range(5):
+            try:
+                directory.cleanup()
+                break
+            except OSError as exc:
+                if exc.errno != errno.ENOTEMPTY or attempt == 4:
+                    raise
+                time.sleep(0.1)
+
+
 def run(binary, mode):
     if mode not in ('default', 'budget', 'native'):
         raise ValueError('unknown pressure mode')
-    with tempfile.TemporaryDirectory(prefix='ozma-pressure-', dir='/tmp') as home:
+    with private_home() as home:
         env = dict(PATH='/usr/bin:/bin', HOME=home, LANG='C.UTF-8', GDK_BACKEND='x11',
                    GSETTINGS_BACKEND='memory', GIO_USE_VFS='local', NO_AT_BRIDGE='1',
                    GTK_IM_MODULE='gtk-im-context-simple', LIBGL_ALWAYS_SOFTWARE='1')
