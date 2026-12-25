@@ -4,6 +4,11 @@
 
 [Editable source](release.drawio) · [Executor](release.py) · [Prototype setup](../../mesh-vault/README.md)
 
+[Recorded execution](release-result.json): R0–R8 passed with three workers on
+Linux. The release check exited 2: R9 requires independent evidence and R10
+is blocked. The report identifies the tested source commits before publication
+of this record.
+
 The graph is a second, release-focused view of V0–V7. The executor reads the
 draw.io vertices and edges, validates every prerequisite, and runs independent
 nodes concurrently within each wave. A failed node blocks its descendants;
