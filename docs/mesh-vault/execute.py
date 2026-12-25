@@ -81,6 +81,7 @@ def main():
                 browser=APP.parent/'apps/ozma-browser'
                 run(['cargo','test','--locked','--offline','--features','vault-trial'],cwd=browser,check=True)
                 run(['sh','browser.sh'],cwd=APP/'webkit',check=True)
+                run(['sh','browser.sh','service'],cwd=APP/'webkit',check=True)
                 run(['sh','verify.sh'],cwd=APP/'consent',check=True)
                 run([sys.executable,'-B','keychain/linux.py'],cwd=APP,check=True)
             elif node=='V7':

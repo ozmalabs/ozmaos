@@ -6,10 +6,54 @@ import signal
 import select
 import subprocess
 import time
+import tempfile
+from contextlib import ExitStack
+
+
+class Service:
+    def __init__(self, runtime):
+        self.env=dict(os.environ,XDG_RUNTIME_DIR=runtime,OZMA_SYNTHETIC_STORE='fixture')
+        self.sock=Path(runtime)/'mesh-vault-synthetic/broker.sock'
+        self.child=None
+
+    def ctl(self, command, expected):
+        result=subprocess.check_output(['/tmp/service/mesh-vault-ctl',command],env=self.env,text=True,timeout=4)
+        if result.strip()!=expected:
+            raise RuntimeError('unexpected CLI receipt: '+command)
+
+    def start(self):
+        self.child=subprocess.Popen(['/tmp/service/mesh-vault-broker'],env=self.env)
+        end=time.monotonic()+20
+        while not self.sock.is_socket():
+            if time.monotonic()>=end or self.child.poll() is not None:
+                raise RuntimeError('staged broker unavailable')
+            time.sleep(.02)
+        self.ctl('health','ok')
+
+    def stop(self):
+        if self.child is None or self.child.poll() is not None:
+            return
+        try:
+            self.ctl('shutdown','stopping')
+            if self.child.wait(timeout=4)!=0:
+                raise RuntimeError('broker shutdown failed')
+        finally:
+            if self.child.poll() is None:
+                self.child.kill()
+                self.child.wait()
 
 display = runpy.run_path('/tmp/xdriver.py')['Display']()
 base = 'https://127.0.0.1:8443/'
-with subprocess.Popen(['/tmp/browser','--no-js',base+'a'],stdout=subprocess.PIPE) as browser:
+with ExitStack() as stack:
+    service=None
+    env=os.environ.copy()
+    if Path('/tmp/service/mesh-vault-broker').is_file():
+        runtime=stack.enter_context(tempfile.TemporaryDirectory(dir='/tmp'))
+        service=Service(runtime)
+        stack.callback(service.stop)
+        service.start()
+        env.update(XDG_RUNTIME_DIR=runtime,OZMA_BROWSER_SERVICE_TRIAL='fixture')
+    browser=stack.enter_context(subprocess.Popen(['/tmp/browser','--no-js',base+'a'],stdout=subprocess.PIPE,env=env))
     try:
         def focus(title):
             end=time.monotonic()+12
@@ -78,6 +122,14 @@ with subprocess.Popen(['/tmp/browser','--no-js',base+'a'],stdout=subprocess.PIPE
 
         first=None
         for title,verb in [('Save','saved'),('Update','updated'),('Verify','verified'),('Delete','deleted')]:
+            if service and title=='Verify':
+                service.ctl('verifyalpha','verified')
+                service.ctl('verifybeta','verified')
+                service.ctl('lock','locked')
+                service.ctl('verifyalpha','denied')
+                service.stop()
+                service.start()
+                print('PASS CLI verified browser entries; lock refused access; service restarted')
             for account in ['Beta','Alpha']:
                 if title=='Update':
                     request(title,'space',account)
@@ -93,6 +145,19 @@ with subprocess.Popen(['/tmp/browser','--no-js',base+'a'],stdout=subprocess.PIPE
         print('PASS independent Alpha and Beta entries across broker restart')
 
         wait_exit()
+        if service:
+            for account in ['alpha','beta']:
+                service.ctl('verify'+account,'denied')
+                service.ctl('save'+account,'denied')
+            display.address(base+'b')
+            focus('Vault Second')
+            display.keys('F8')
+            receipt(b'Vault test unavailable')
+            display.keys('Control_L','q')
+            if browser.wait(timeout=5)!=0:
+                raise RuntimeError('unclean exit')
+            print('PASS CLI confirmed browser tombstones')
+            raise SystemExit(0)
         request('Save')
         receipt(b'Test marker saved')
         peer,=helpers()

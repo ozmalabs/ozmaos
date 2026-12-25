@@ -47,6 +47,10 @@ pub(crate) fn serve() -> Result<(), Error> {
     }
     let mut mode = [0];
     sock.read_exact(&mut mode).map_err(unavailable)?;
+    #[cfg(feature = "vault-service-trial")]
+    if std::env::var_os("OZMA_BROWSER_SERVICE_TRIAL").is_some() {
+        return service_session(sock);
+    }
     let path = std::env::current_dir()
         .map_err(unavailable)?
         .join("browser-trial.db");
@@ -132,6 +136,43 @@ pub(crate) fn serve() -> Result<(), Error> {
     Ok(())
 }
 
+/// In the isolated service harness the helper is only a bridge to fixed
+/// operations. A failed service call never falls back to a local provider.
+#[cfg(feature = "vault-service-trial")]
+fn service_session(mut socket: UnixStream) -> Result<(), Error> {
+    const COMMANDS: [&str; 8] = [
+        "savealpha",
+        "updatealpha",
+        "verifysecondalpha",
+        "deletesecondalpha",
+        "savebeta",
+        "updatebeta",
+        "verifysecondbeta",
+        "deletesecondbeta",
+    ];
+    let unavailable = |_: io::Error| Error::Unavailable;
+    for _ in 0..8 {
+        let mut frame = [0];
+        if socket.read(&mut frame).map_err(unavailable)? == 0 {
+            return Ok(());
+        }
+        let op = frame[0] as usize;
+        let command = COMMANDS.get(op).ok_or(Error::Denied)?;
+        socket.write_all(b"?").map_err(unavailable)?;
+        let mut confirm = [0];
+        socket.read_exact(&mut confirm).map_err(unavailable)?;
+        if confirm != *b"!" {
+            return Err(Error::Denied);
+        }
+        let reply = mesh_vault_service::client(command).map_err(unavailable)?;
+        if reply != ["saved", "updated", "verified", "deleted"][op % 4] {
+            return Err(Error::Denied);
+        }
+        socket.write_all(&frame).map_err(unavailable)?;
+    }
+    Ok(())
+}
+
 // Bound simultaneous Argon2 allocations, including helpers still being reaped.
 static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 struct Permit;
@@ -160,10 +201,19 @@ impl Peer {
         socket.set_nonblocking(true)?;
         socket.write_all(&generation.to_be_bytes())?;
         socket.write_all(&[u8::from(reopen)])?;
-        let child = Command::new(std::env::current_exe()?)
+        let mut launch = Command::new(std::env::current_exe()?);
+        launch
             .arg("--vault-fixture-child")
             .current_dir(profile.path())
-            .env_clear()
+            .env_clear();
+        #[cfg(feature = "vault-service-trial")]
+        if std::env::var_os("OZMA_BROWSER_SERVICE_TRIAL").is_some() {
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or(io::ErrorKind::NotFound)?;
+            launch
+                .env("OZMA_BROWSER_SERVICE_TRIAL", "fixture")
+                .env("XDG_RUNTIME_DIR", runtime);
+        }
+        let child = launch
             .stdin(Stdio::from(OwnedFd::from(other)))
             .stdout(Stdio::null())
             .spawn()?;

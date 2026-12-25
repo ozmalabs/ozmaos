@@ -42,6 +42,19 @@ are synthetic, the page has no form, and there is no trusted display path.
 Session data is discarded on navigation. A browser crash can leave temporary
 files outside the isolated launcher. The launcher uses a private tmpfs.
 
+## Shared service trial
+
+For a second browser run, `sh browser.sh service` stages the Linux broker and
+CLI, activates the `vault-service-trial` build and starts the server inside the
+private HTTPS namespace. The browser helper sends only allowlisted fixture
+commands. The CLI verifies both browser updates, locks the backend and checks
+refusal. A fresh service process reopens the same database. Browser verification
+and deletion follow; the CLI checks the tombstones. If the server fails, the
+bridge does not fall back to the per-browser database. The service owns this
+temporary store across tab changes until fixture teardown. Its synthetic grant
+model trusts all processes under the same UID. No general data interface is
+available. The normal browser build has neither trial feature enabled.
+
 ## Standalone observation trial
 
 Run from this separate Rust workspace with the parent `mesh-vault` crate in place:

@@ -1,6 +1,24 @@
 # Synthetic Linux broker
 
-Independent Rust workspace. Run as an ordinary user on Linux with `/proc` mounted. No vault integration, authentication prompts, secrets, persistent data or privileged operations. `lock` sets one in-memory boolean. Each process starts `ready`, including after a crash.
+Independent Rust workspace. Run as an ordinary user on Linux with `/proc` mounted.
+Default mode is control-only. `lock` changes the service state until shutdown.
+The sample systemd unit does not request access to the fixture database.
+
+`python3 -B verify_stage.py` stages the binaries privately and opts the test
+server into `OZMA_SYNTHETIC_STORE=fixture`. This connects the service to the
+encrypted [fixture backend](BACKEND.md). The harness owns a private runtime
+directory shared across two starts. Each start reopens with a **public test
+factor**. The lock command now also locks that provider. No production unlock
+policy or durable lock across restart is implied. Never use real credentials.
+
+Additional fixed commands are `savealpha`, `updatealpha`, `verifyalpha`,
+`deletealpha` and the corresponding `beta` variants. A successful CLI exchange
+can also use `verifysecondalpha` or `deletesecondalpha` (or `beta`) to pin
+revision 2, as required by the browser confirmation dialog. An exchange
+may report `denied`; always check the receipt. Neither arguments nor responses
+can carry item values. All same-UID clients are trusted in this isolated test.
+This service does not verify signed launcher contexts. The browser harness
+uses this mode only inside its own private namespace and temporary directories.
 
 ```sh
 cargo fmt --check

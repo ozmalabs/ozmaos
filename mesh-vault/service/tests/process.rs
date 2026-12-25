@@ -94,6 +94,8 @@ fn process_lifecycle() {
     );
     f.rejects_start();
     assert_eq!(f.ctl("status"), "ready");
+    assert_eq!(f.ctl("savealpha"), "denied");
+    assert_eq!(f.ctl("verifybeta"), "denied");
     for cmd in ["lock", "lock", "status"] {
         assert_eq!(f.ctl(cmd), "locked");
     }

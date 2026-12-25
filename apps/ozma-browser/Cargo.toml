@@ -12,8 +12,10 @@ libc = "0.2"
 sha2 = "0.10"
 url = "2.5"
 ozma-mesh-vault = { path = "../../mesh-vault", optional = true }
+mesh-vault-service = { path = "../../mesh-vault/service", optional = true }
 tempfile = { version = "3", optional = true }
 rand = { version = "0.8", optional = true }
 
 [features]
 vault-trial = ["dep:ozma-mesh-vault", "dep:tempfile", "dep:rand"]
+vault-service-trial = ["vault-trial","dep:mesh-vault-service"]

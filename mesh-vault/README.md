@@ -32,13 +32,16 @@ is a standalone, disposable integration example with no arguments.
 
 * [Staged Linux service](service/README.md): run the full DAG as an ordinary
   user with `DESTDIR` unset. The package check uses temporary paths and two
-  real process starts. Only health, simulated lock state and shutdown are in
-  scope. The staged service has no item operations or access to the browser.
+  real process starts. Default mode is control-only. The optional shared-store
+  test connects the CLI and browser to the same encrypted fixture backend,
+  verifies that lock denies use and reopens across a service process restart.
+  It has no production identity, key custody or real credential interface.
 * [Browser chooser](webkit/README.md): Alpha and Beta have independent marker
   revisions. The driver reopens the disposable database in a new helper after
-  updates. A public fixture factor is used solely for this restart test.
+  updates. Both profiles use public test factors and fixed disposable markers.
 * Controller `Recovery::open_signed` authenticates the policy checkpoint with
   an external public key and generation before accepting witnessed node state.
+  Separate process checks include controller revocation during replica downtime.
 
 * [Provider registration](ROUTING.md) requires exact scope, provider, generation,
   unexpired registration and operation capabilities. The browser trial uses

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod backend;
+
 #[cfg(not(target_os = "linux"))]
 compile_error!("Linux required");
 
@@ -157,14 +159,26 @@ fn send(mut stream: &UnixStream, msg: &str, end: Instant) -> io::Result<()> {
     stream.shutdown(Shutdown::Write)
 }
 
-pub fn client(command: &str) -> io::Result<String> {
-    let replies: &[&str] = match command {
+fn replies(command: &str) -> io::Result<&'static [&'static str]> {
+    Ok(match command {
         "health" => &["ok"],
         "status" => &["ready", "locked"],
         "lock" => &["locked"],
         "shutdown" => &["stopping"],
+        "savealpha" | "savebeta" => &["saved", "denied"],
+        "updatealpha" | "updatebeta" => &["updated", "denied"],
+        "verifyalpha" | "verifybeta" | "verifysecondalpha" | "verifysecondbeta" => {
+            &["verified", "denied"]
+        }
+        "deletealpha" | "deletebeta" | "deletesecondalpha" | "deletesecondbeta" => {
+            &["deleted", "denied"]
+        }
         _ => return Err(invalid()),
-    };
+    })
+}
+
+pub fn client(command: &str) -> io::Result<String> {
+    let replies = replies(command)?;
     let runtime = Runtime::open(false)?;
     let path = runtime.path();
     socket_id(&path)?;
@@ -204,6 +218,21 @@ pub fn serve() -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e),
     }
+    // This switch is only set by the disposable integration harness. Resolve
+    // the retained directory descriptor and verify it before using SQLite.
+    let mut backend = match env::var_os("OZMA_SYNTHETIC_STORE") {
+        None => None,
+        Some(mode) if mode == "fixture" => {
+            let store = fs::canonicalize(pinned(&runtime.0))?;
+            let actual = private(&store)?.metadata()?;
+            let expected = runtime.0.metadata()?;
+            if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+                return Err(invalid());
+            }
+            Some(backend::Backend::open(&store)?)
+        }
+        _ => return Err(invalid()),
+    };
     let listener = UnixListener::bind(&path)?;
     let _cleanup = Endpoint(path.clone(), socket_id(&path)?);
     listener.set_nonblocking(true)?;
@@ -229,6 +258,9 @@ pub fn serve() -> io::Result<()> {
             "health" => "ok",
             "status" if !locked => "ready",
             "status" | "lock" => {
+                if let Some(store) = &mut backend {
+                    store.lock();
+                }
                 locked = true;
                 "locked"
             }
@@ -236,8 +268,13 @@ pub fn serve() -> io::Result<()> {
                 stop.store(true, Ordering::Relaxed);
                 "stopping"
             }
+            item if replies(item).is_ok() => match backend.as_mut() {
+                Some(store) if !locked && !stop.load(Ordering::Relaxed) => store.apply(item),
+                _ => "denied",
+            },
             _ => continue,
         };
+        locked |= backend.as_ref().is_some_and(backend::Backend::locked);
         let _ = send(&stream, reply, end);
     }
     Ok(())
