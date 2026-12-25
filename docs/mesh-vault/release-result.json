@@ -1,11 +1,26 @@
 {
-  "schema": 1,
+  "schema": 2,
   "scope": "synthetic only",
   "release_approved": false,
   "revisions": {
-    "ozmaos": "60e35db910b055effea67e04ea2b13e2182aea10",
+    "ozmaos": "7eb2c751d4572e3f7a2150142af1c8ff7772592f",
     "ozma": "6101ef227d739a8c0a01cc617a85171533ea6261",
     "sdk": "a397fc56b2155cba12318827a370391642e1b87d"
+  },
+  "open_production_requirements": {
+    "implementation": {
+      "R1": "Live Supervisor login, session grants and revocation for the installed service",
+      "R2": "Protected unlock custody and independently retained recovery inventory",
+      "R3": "External monotonic checkpoint and signing authority",
+      "R5": "Qualified persistent external provider adapters",
+      "R7": "Protected consent, user-managed entries and recipient-bound delivery",
+      "R8": "Production enrollment, key distribution and mesh transport"
+    },
+    "independent_evidence": {
+      "R6": "Physical restart, power-loss and recovery drill with separate witness custody",
+      "R9": "Independent review of the exact production candidate and enrolled devices",
+      "R10": "Release authority signature, signed installation and live rollback approval"
+    }
   },
   "nodes": {
     "R0": "passed",
