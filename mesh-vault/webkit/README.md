@@ -10,7 +10,16 @@ URL `https://127.0.0.1:8443/a` is eligible. Save, update, internal verification,
 delete and a new save use fixed markers. Moving to `/b` invalidates the trial
 and a new operation is refused. Normal builds omit this control.
 
-The native GTK dialog identifies the exact fixed URL and intended operation.
+The native GTK chooser offers Alpha and Beta, two fixed test entries. Selecting
+an entry does not authorize any action. A second dialog identifies the exact
+fixed URL, selected account and intended operation. The driver saves both,
+updates each, waits for the helper to exit after each update and verifies
+distinct account-specific markers from a freshly reopened encrypted database.
+Retired entries cannot be selected again within the same trial. Retiring both
+ends the trial. Only the browser owns the temporary directory lifetime. The
+helpers use a **public, fixed test factor** to reopen this fixture; it offers
+no confidentiality against anyone with access to the image. Never use it for
+personal data. Browser restart, navigation or cancellation discards the trial.
 Every step requires **Allow once**. Deny is the default; Escape, dismissal or
 a ten-second timeout cancel the request. The view is checked again after the
 dialog exits. The driver verifies default denial, Escape and timeout before

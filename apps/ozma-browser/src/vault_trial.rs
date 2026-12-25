@@ -23,7 +23,7 @@ const RECEIPTS: [&str; 4] = [
     "Test marker saved. Click Vault test to update.",
     "Test marker updated. Click Vault test to verify.",
     "Test marker verified internally. Click Vault test to delete.",
-    "Test marker deleted. Trial closed.",
+    "Test marker deleted. Entry retired.",
 ];
 
 /// The helper receives no URLs, file paths, credential values or caller identities.
@@ -45,15 +45,19 @@ pub(crate) fn serve() -> Result<(), Error> {
     if generation == 0 || generation == u64::MAX {
         return Err(Error::Denied);
     }
-    let dir = tempfile::Builder::new()
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .map_err(unavailable)?;
-    let provider = Native::create(
-        &dir.path().join("fixture"),
-        "demo/test/private",
-        Secret::new(rand::random::<[u8; 32]>().to_vec())?,
-    )?;
+    let mut mode = [0];
+    sock.read_exact(&mut mode).map_err(unavailable)?;
+    let path = std::env::current_dir()
+        .map_err(unavailable)?
+        .join("browser-trial.db");
+    // Public test factor only. It permits two separate fixture processes to
+    // verify the same database without transmitting key material through GTK.
+    let factor = Secret::new(b"ozma-public-disposable-browser-test-only".to_vec())?;
+    let provider = match mode[0] {
+        0 => Native::create(&path, "demo/test/private", factor)?,
+        1 => Native::open(&path, "demo/test/private", factor)?,
+        _ => return Err(Error::Denied),
+    };
     let provider = Pinned::new(
         Route {
             namespace: "demo/test/private",
@@ -80,23 +84,28 @@ pub(crate) fn serve() -> Result<(), Error> {
         destination_generation: generation,
         action: Action::Create,
     };
-    for (step, action) in [
-        Action::Create,
-        Action::Replace(1),
-        Action::Deliver(2),
-        Action::Delete(2),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for _ in 0..8 {
         let mut request = [0];
         if sock.read(&mut request).map_err(unavailable)? == 0 {
             return Ok(());
         }
-        if request[0] != step as u8 {
+        let command = request[0];
+        if command >= 8 {
             return Err(Error::Denied);
         }
-        binding.action = action;
+        let account = command / 4;
+        let step = command % 4;
+        binding.item = Reference::parse(if account == 0 {
+            "vault://private/alpha"
+        } else {
+            "vault://private/beta"
+        })?;
+        binding.action = [
+            Action::Create,
+            Action::Replace(1),
+            Action::Deliver(2),
+            Action::Delete(2),
+        ][step as usize];
         broker.install(vec![Grant {
             binding: binding.clone(),
             expires: Instant::now() + Duration::from_secs(5),
@@ -108,16 +117,16 @@ pub(crate) fn serve() -> Result<(), Error> {
             return Err(Error::Denied);
         }
         let input = match step {
-            0 | 1 => Some(Secret::new(vec![step as u8 + 1])?),
+            0 | 1 => Some(Secret::new(vec![account, step + 1])?),
             _ => None,
         };
         match (step, broker.consume(&handle, &binding, true, input)?) {
             (0, Outcome::Written(1)) | (1, Outcome::Written(2)) | (3, Outcome::Deleted) => {}
-            (2, Outcome::Delivered(v)) if v.expose() == [2] => {}
+            (2, Outcome::Delivered(v)) if v.expose() == [account, 2] => {}
             _ => return Err(Error::Unavailable),
         }
         broker.revoke_all();
-        sock.write_all(&[step as u8]).map_err(unavailable)?;
+        sock.write_all(&[command]).map_err(unavailable)?;
     }
     broker.lock();
     Ok(())
@@ -135,10 +144,14 @@ struct Peer {
     permit: Option<Permit>,
     child: Option<Child>,
     socket: UnixStream,
-    step: u8,
+    profile: std::sync::Arc<tempfile::TempDir>,
 }
 impl Peer {
-    fn start(generation: u64) -> io::Result<Self> {
+    fn start(
+        generation: u64,
+        profile: std::sync::Arc<tempfile::TempDir>,
+        reopen: bool,
+    ) -> io::Result<Self> {
         if BUSY.swap(true, std::sync::atomic::Ordering::Acquire) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -146,8 +159,10 @@ impl Peer {
         let (mut socket, other) = UnixStream::pair()?;
         socket.set_nonblocking(true)?;
         socket.write_all(&generation.to_be_bytes())?;
+        socket.write_all(&[u8::from(reopen)])?;
         let child = Command::new(std::env::current_exe()?)
             .arg("--vault-fixture-child")
+            .current_dir(profile.path())
             .env_clear()
             .stdin(Stdio::from(OwnedFd::from(other)))
             .stdout(Stdio::null())
@@ -156,7 +171,7 @@ impl Peer {
             permit: Some(permit),
             child: Some(child),
             socket,
-            step: 0,
+            profile,
         })
     }
 }
@@ -166,8 +181,10 @@ impl Drop for Peer {
         // Reap off the main loop, including cancellation during Argon2.
         if let Some(mut child) = self.child.take() {
             let permit = self.permit.take();
+            let profile = self.profile.clone();
             thread::spawn(move || {
                 let _permit = permit;
+                let _profile = profile;
                 let end = Instant::now() + Duration::from_secs(5);
                 while Instant::now() < end {
                     if matches!(child.try_wait(), Ok(Some(_))) {
@@ -189,6 +206,8 @@ pub(super) struct Trial {
     peer: RefCell<Option<Peer>>,
     timer: Cell<u32>,
     prompt: Cell<Obj>,
+    profile: RefCell<Option<std::sync::Arc<tempfile::TempDir>>>,
+    steps: Cell<[u8; 2]>,
 }
 impl Trial {
     pub(super) fn cancel(&self) {
@@ -205,6 +224,8 @@ impl Trial {
             }
         }
         self.peer.take();
+        self.profile.take();
+        self.steps.set([0; 2]);
     }
     pub(super) fn invalidate(&self) {
         self.cancel();
@@ -261,6 +282,7 @@ unsafe fn live(s: &Ui, generation: u64) -> bool {
         .is_ok()
 }
 struct Pending {
+    command: u8,
     ui: Weak<Ui>,
     generation: u64,
     deadline: Instant,
@@ -289,16 +311,22 @@ unsafe extern "C" fn tick(data: Obj) -> i32 {
                         return 1;
                     }
                 }
-                Ok(1) if pending.confirmed.get() && reply[0] == peer.step => {
-                    message = RECEIPTS[peer.step as usize];
-                    peer.step += 1;
+                Ok(1) if pending.confirmed.get() && reply[0] == pending.command => {
+                    let account = (pending.command / 4) as usize;
+                    let mut steps = s.vault.steps.get();
+                    message = RECEIPTS[steps[account] as usize];
+                    steps[account] += 1;
+                    s.vault.steps.set(steps);
                 }
                 _ => {}
             }
         }
     }
     s.vault.timer.set(0);
-    if message == DENIED || message == RECEIPTS[3] {
+    if message == DENIED || s.vault.steps.get() == [4, 4] {
+        s.vault.cancel();
+    } else if message == RECEIPTS[1] {
+        // Exercise an independently reopened store for the next operation.
         s.vault.peer.take();
     }
     if s.alive.get() {
@@ -322,11 +350,75 @@ unsafe extern "C" fn expire(dialog: Obj) -> i32 {
     1
 }
 
-unsafe fn approve(s: &Ui) -> bool {
+unsafe fn prompt(s: &Ui, title: &CStr, request: &CStr, account: Option<usize>) -> i32 {
     let Some(browser) = s.browser.upgrade() else {
-        return false;
+        return -6;
     };
-    let step = s.vault.peer.borrow().as_ref().map_or(0, |p| p.step);
+    let dialog = gtk_dialog_new();
+    gtk_window_set_transient_for(dialog, browser.window);
+    gtk_window_set_title(dialog, title.as_ptr());
+    let area = gtk_dialog_get_content_area(dialog);
+    gtk_container_set_border_width(area, 24);
+    for text in [
+        c"Ozma Browser · simulation only",
+        c"https://127.0.0.1:8443/a",
+        match account {
+            Some(0) => c"Account: Alpha",
+            Some(_) => c"Account: Beta",
+            None => c"Choose a disposable account",
+        },
+        request,
+        c"Denies automatically after 10 seconds.",
+    ] {
+        gtk_container_add(area, gtk_label_new(text.as_ptr()));
+    }
+    let deny = gtk_dialog_add_button(dialog, c"Deny".as_ptr(), -6);
+    if account.is_some() {
+        gtk_dialog_add_button(dialog, c"Allow once".as_ptr(), 1);
+    } else {
+        for (index, label) in [c"Alpha", c"Beta"].into_iter().enumerate() {
+            let button = gtk_dialog_add_button(dialog, label.as_ptr(), index as i32 + 1);
+            gtk_widget_set_sensitive(button, i32::from(s.vault.steps.get()[index] < 4));
+        }
+    }
+    gtk_dialog_set_default_response(dialog, -6);
+    gtk_widget_grab_focus(deny);
+    s.vault.prompt.set(dialog);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let source = g_timeout_add(10_000, expire, dialog);
+    gtk_widget_show_all(dialog);
+    let response = if source != 0 {
+        gtk_dialog_run(dialog)
+    } else {
+        -6
+    };
+    s.vault.prompt.set(ptr::null_mut());
+    if source != 0 {
+        g_source_remove(source);
+    }
+    gtk_widget_destroy(dialog);
+    if Instant::now() < deadline {
+        response
+    } else {
+        -6
+    }
+}
+
+unsafe fn approve(s: &Ui, generation: u64) -> Option<u8> {
+    let account = match prompt(
+        s,
+        c"Vault trial - Choose",
+        c"Selection alone does not approve access.",
+        None,
+    ) {
+        1 => 0,
+        2 => 1,
+        _ => return None,
+    };
+    if !live(s, generation) {
+        return None;
+    }
+    let step = s.vault.steps.get()[account];
     let (title, request) = match step {
         0 => (c"Vault trial - Save", c"Save a disposable test marker?"),
         1 => (
@@ -339,38 +431,11 @@ unsafe fn approve(s: &Ui) -> bool {
         ),
         3 => (
             c"Vault trial - Delete",
-            c"Delete revision 2 and close the trial?",
+            c"Retire this test entry at revision 2?",
         ),
-        _ => return false,
+        _ => return None,
     };
-    let dialog = gtk_dialog_new();
-    gtk_window_set_transient_for(dialog, browser.window);
-    gtk_window_set_title(dialog, title.as_ptr());
-    let area = gtk_dialog_get_content_area(dialog);
-    gtk_container_set_border_width(area, 24);
-    for text in [
-        c"Ozma Browser · simulation only",
-        c"https://127.0.0.1:8443/a",
-        request,
-        c"Denies automatically after 10 seconds.",
-    ] {
-        gtk_container_add(area, gtk_label_new(text.as_ptr()));
-    }
-    let deny = gtk_dialog_add_button(dialog, c"Deny".as_ptr(), -6);
-    gtk_dialog_add_button(dialog, c"Allow once".as_ptr(), 1);
-    gtk_dialog_set_default_response(dialog, -6);
-    gtk_widget_grab_focus(deny);
-    s.vault.prompt.set(dialog);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let source = g_timeout_add(10_000, expire, dialog);
-    gtk_widget_show_all(dialog);
-    let approved = source != 0 && gtk_dialog_run(dialog) == 1 && Instant::now() < deadline;
-    s.vault.prompt.set(ptr::null_mut());
-    if source != 0 {
-        g_source_remove(source);
-    }
-    gtk_widget_destroy(dialog);
-    approved
+    (prompt(s, title, request, Some(account)) == 1).then_some(account as u8 * 4 + step)
 }
 
 pub(super) unsafe fn clicked(s: &Rc<Ui>) {
@@ -383,23 +448,41 @@ pub(super) unsafe fn clicked(s: &Rc<Ui>) {
         report(s, DENIED);
         return;
     }
+    if s.vault.peer.borrow().is_none() && BUSY.load(std::sync::atomic::Ordering::Acquire) {
+        report(
+            s,
+            "The previous vault helper is closing. Try again shortly.",
+        );
+        return;
+    }
     // GTK runs a nested loop while prompting. Recheck the view and generation
     // before starting any helper or sending a request, including after denial.
-    let approved = approve(s);
+    let approved = approve(s, generation);
     if !s.alive.get() {
         return;
     }
-    if !approved || !live(s, generation) {
+    let Some(command) = approved.filter(|_| live(s, generation)) else {
         report(s, "Operation denied.");
         return;
-    }
+    };
     let sent = {
         let mut slot = s.vault.peer.borrow_mut();
         if slot.is_none() {
-            *slot = Peer::start(generation).ok();
+            let mut profile = s.vault.profile.borrow_mut();
+            let reopen = profile.is_some();
+            if !reopen {
+                *profile = tempfile::Builder::new()
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir()
+                    .ok()
+                    .map(std::sync::Arc::new);
+            }
+            *slot = profile
+                .as_ref()
+                .and_then(|dir| Peer::start(generation, dir.clone(), reopen).ok());
         }
         slot.as_mut()
-            .is_some_and(|p| p.socket.write_all(&[p.step]).is_ok())
+            .is_some_and(|p| p.socket.write_all(&[command]).is_ok())
     };
     if !sent {
         s.vault.cancel();
@@ -407,6 +490,7 @@ pub(super) unsafe fn clicked(s: &Rc<Ui>) {
         return;
     }
     let pending = Box::new(Pending {
+        command,
         ui: Rc::downgrade(s),
         generation,
         deadline: Instant::now() + Duration::from_secs(10),

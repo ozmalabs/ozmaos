@@ -11,7 +11,7 @@ OzmaOS and Ozma at `research/ozma-mesh-vault-v1` and ozma-sdk at
 `a397fc56b2155cba12318827a370391642e1b87d`. From this directory:
 
 ```sh
-for manifest in Cargo.toml host/Cargo.toml consent/Cargo.toml webkit/Cargo.toml ../apps/ozma-browser/Cargo.toml /path/to/ozma/mesh-vault-{policy,transport}/Cargo.toml; do
+for manifest in Cargo.toml host/Cargo.toml consent/Cargo.toml webkit/Cargo.toml service/Cargo.toml ../apps/ozma-browser/Cargo.toml /path/to/ozma/mesh-vault-{policy,transport}/Cargo.toml; do
     cargo fetch --locked --manifest-path "$manifest"
 done
 python3 -B ../docs/mesh-vault/test_plan.py
@@ -29,6 +29,16 @@ is a standalone, disposable integration example with no arguments.
 ## Executed gates
 
 ### Follow-up implementation
+
+* [Staged Linux service](service/README.md): run the full DAG as an ordinary
+  user with `DESTDIR` unset. The package check uses temporary paths and two
+  real process starts. Only health, simulated lock state and shutdown are in
+  scope. The staged service has no item operations or access to the browser.
+* [Browser chooser](webkit/README.md): Alpha and Beta have independent marker
+  revisions. The driver reopens the disposable database in a new helper after
+  updates. A public fixture factor is used solely for this restart test.
+* Controller `Recovery::open_signed` authenticates the policy checkpoint with
+  an external public key and generation before accepting witnessed node state.
 
 * [Provider registration](ROUTING.md) requires exact scope, provider, generation,
   unexpired registration and operation capabilities. The browser trial uses
@@ -56,8 +66,8 @@ is a standalone, disposable integration example with no arguments.
   [native browser trial](../apps/ozma-browser/src/vault_trial.rs) exercises a
   disposable marker through the toolbar handler and a separate broker process.
   The standalone trial also rejects an untrusted HTTPS certificate before any
-  HTTP request. Only the local runner launches
-  the isolated HTTPS fixture. No page credential collection or fill is enabled.
+  HTTP request. The browser workflow also runs the isolated chooser. No page
+  credential collection or fill is enabled.
 
 * [Signed host trial](host/README.md): the broker signs the local build with
   a disposable key, checks the signed manifest and launches each child through

@@ -22,9 +22,17 @@ with subprocess.Popen(['/tmp/browser','--no-js',base+'a'],stdout=subprocess.PIPE
                 time.sleep(.05)
             raise RuntimeError('missing fixture title: '+title)
 
-        def request(title,choice='allow'):
+        def request(title,choice='allow',account='Alpha'):
             focus('Vault First')
             display.keys('F8')
+            focus('Vault trial - Choose')
+            if account is None:
+                display.keys('Escape')
+                return
+            display.keys('Tab')
+            if account=='Beta':
+                display.keys('Tab')
+            display.keys('space')
             focus('Vault trial - '+title)
             if choice=='allow':
                 display.keys('Tab')
@@ -53,24 +61,38 @@ with subprocess.Popen(['/tmp/browser','--no-js',base+'a'],stdout=subprocess.PIPE
                     pass
             return found
 
+        request('Save',account=None)
+        receipt(b'Operation denied')
         for choice in ['Return','Escape','timeout']:
             start=time.monotonic()
             request('Save',choice)
             receipt(b'Operation denied')
             if helpers() or (choice=='timeout' and time.monotonic()-start<10):
                 raise RuntimeError('denied save unexpectedly started broker or expired early')
-        for title,verb in [('Save','saved'),('Update','updated'),('Verify','verified'),('Delete','deleted')]:
-            if title=='Update':
-                request(title,'space')
-                receipt(b'Operation denied')
-            request(title)
-            receipt(('Test marker '+verb).encode())
+        def wait_exit():
+            end=time.monotonic()+4
+            while helpers() and time.monotonic()<end:
+                time.sleep(.02)
+            if helpers():
+                raise RuntimeError('completed broker still running')
 
-        end=time.monotonic()+4
-        while helpers() and time.monotonic()<end:
-            time.sleep(.02)
-        if helpers():
-            raise RuntimeError('completed broker still running')
+        first=None
+        for title,verb in [('Save','saved'),('Update','updated'),('Verify','verified'),('Delete','deleted')]:
+            for account in ['Beta','Alpha']:
+                if title=='Update':
+                    request(title,'space',account)
+                    receipt(b'Operation denied')
+                request(title,account=account)
+                receipt(('Test marker '+verb).encode())
+                if title=='Save':
+                    first,=helpers()
+                if title=='Update':
+                    wait_exit()
+                if title=='Verify' and first in helpers():
+                    raise RuntimeError('verification did not reopen in fresh broker')
+        print('PASS independent Alpha and Beta entries across broker restart')
+
+        wait_exit()
         request('Save')
         receipt(b'Test marker saved')
         peer,=helpers()

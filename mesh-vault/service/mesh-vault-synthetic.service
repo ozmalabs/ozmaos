@@ -1,0 +1,10 @@
+[Unit]
+Description=Synthetic Mesh Vault broker (test only)
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/mesh-vault-broker
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+TimeoutStopSec=5s

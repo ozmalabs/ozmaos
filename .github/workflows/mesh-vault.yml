@@ -34,10 +34,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-3-0t64 libx11-dev libxtst6 xauth xvfb gnome-keyring libsecret-1-0 libglib2.0-bin dbus-daemon
           cargo test --manifest-path host/Cargo.toml --locked
+          cargo test --manifest-path service/Cargo.toml --locked
+          python3 -B service/verify_stage.py
           cargo fetch --manifest-path consent/Cargo.toml --locked
           sudo apt-get install -y libwebkit2gtk-4.1-0
           cargo test --manifest-path webkit/Cargo.toml --locked
-          for project in host consent webkit; do
+          for project in host consent webkit service; do
             cargo fmt --manifest-path "$project/Cargo.toml" --all --check
             cargo clippy --manifest-path "$project/Cargo.toml" --offline --locked --all-targets --no-deps -- -D warnings
           done

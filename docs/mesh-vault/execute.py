@@ -56,7 +56,7 @@ def main():
         binary=Path(tmp)/'model'
         run(['rustc','--edition=2021','-Dwarnings','--test',HERE/'model.rs','-o',binary],check=True)
         run([binary],check=True)
-    for source in (APP,controller,transport,APP/'host',APP/'consent',APP/'webkit'):
+    for source in (APP,controller,transport,APP/'host',APP/'consent',APP/'webkit',APP/'service'):
         for cmd in [['fmt','--all','--check'],['clippy','--offline','--locked','--all-targets','--no-deps','--','-D','warnings']]:
             run(['cargo',*cmd],cwd=source,check=True)
     tests = {'V1':['--test','wire','--','--include-ignored'], 'V2':['--test','native','--test','backup','--test','rotation'],
@@ -70,6 +70,8 @@ def main():
             if node=='V4':
                 run(['cargo','run','--offline','--locked','--example','local_demo'],cwd=APP,check=True)
                 run(['cargo','test','--offline','--locked'],cwd=APP/'host',check=True)
+                run(['cargo','test','--offline','--locked'],cwd=APP/'service',check=True)
+                run([sys.executable,'-B','verify_stage.py'],cwd=APP/'service',check=True)
             elif node=='V5':
                 run(['cargo','test','--offline','--locked'],cwd=transport,check=True)
                 run([sys.executable,'-B','join/verify.py',controller.parent],cwd=APP,check=True)

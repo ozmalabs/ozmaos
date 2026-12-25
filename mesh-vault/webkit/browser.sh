@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")"
 app=../../apps/ozma-browser
 cargo build --manifest-path "$app/Cargo.toml" --features vault-trial --locked --offline --target-dir target
-exec timeout 60s bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc \
+exec timeout 100s bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc \
   --tmpfs /home --tmpfs /run --tmpfs /tmp --ro-bind "$PWD/target/debug/ozma-browser" /tmp/browser \
   --ro-bind "$PWD/fixture.py" /tmp/fixture.py --die-with-parent \
   --ro-bind "$PWD/browser_test.py" /tmp/browser_test.py --ro-bind "$PWD/$app/tests/xdriver.py" /tmp/xdriver.py \

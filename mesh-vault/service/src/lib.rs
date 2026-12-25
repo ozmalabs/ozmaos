@@ -1,0 +1,244 @@
+#![forbid(unsafe_code)]
+
+#[cfg(not(target_os = "linux"))]
+compile_error!("Linux required");
+
+use rustix::{
+    fs::{Mode, OFlags},
+    net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType},
+    process,
+};
+use std::{
+    env,
+    fs::{self, File},
+    io::{self, Read, Write},
+    net::Shutdown,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+            net::{UnixListener, UnixStream},
+        },
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const LIMIT: usize = 32;
+const TIMEOUT: Duration = Duration::from_secs(1);
+
+fn invalid() -> io::Error {
+    io::Error::other("invalid synthetic broker frame")
+}
+
+struct Runtime(File);
+impl Runtime {
+    fn open(server: bool) -> io::Result<Self> {
+        let uid = process::geteuid();
+        if uid.is_root() || uid != process::getuid() || process::getgid() != process::getegid() {
+            return Err(io::Error::other("ordinary user required"));
+        }
+        let base = PathBuf::from(
+            env::var_os("XDG_RUNTIME_DIR")
+                .ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR required"))?,
+        );
+        if !base.is_absolute() {
+            return Err(io::Error::other("absolute runtime path required"));
+        }
+        let parent = private(&base)?;
+        let dir = pinned(&parent).join("mesh-vault-synthetic");
+        if server {
+            process::umask(Mode::from_raw_mode(0o077));
+            if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir)
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(e);
+            }
+            process::umask(Mode::from_raw_mode(0o177));
+        }
+        let file = private(&dir)?;
+        if server {
+            file.try_lock().map_err(io::Error::from)?;
+        }
+        Ok(Self(file))
+    }
+    fn path(&self) -> PathBuf {
+        pinned(&self.0).join("broker.sock")
+    }
+}
+
+fn pinned(dir: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+}
+fn private(dir: &Path) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags((OFlags::DIRECTORY | OFlags::NOFOLLOW).bits() as i32)
+        .open(dir)?;
+    let m = file.metadata()?;
+    if m.uid() != process::geteuid().as_raw() || m.mode() & 0o7777 != 0o700 {
+        return Err(io::Error::other(
+            "runtime directory must be owned by caller and mode 0700",
+        ));
+    }
+    Ok(file)
+}
+
+fn socket_id(path: &Path) -> io::Result<(u64, u64)> {
+    let m = fs::symlink_metadata(path)?;
+    if !m.file_type().is_socket()
+        || m.uid() != process::geteuid().as_raw()
+        || m.mode() & 0o7777 != 0o600
+    {
+        return Err(io::Error::other("unexpected socket entry"));
+    }
+    Ok((m.dev(), m.ino()))
+}
+
+fn peer(stream: &UnixStream) -> io::Result<()> {
+    if net::sockopt::socket_peercred(stream)?.uid != process::geteuid() {
+        return Err(io::Error::other("unexpected peer"));
+    }
+    Ok(())
+}
+
+fn connect(path: &Path) -> io::Result<UnixStream> {
+    let fd = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )?;
+    net::connect(&fd, &SocketAddrUnix::new(path)?)?;
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    peer(&stream)?;
+    Ok(stream)
+}
+
+fn remaining(end: Instant) -> io::Result<Duration> {
+    end.checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or(io::ErrorKind::TimedOut.into())
+}
+
+fn receive(mut stream: &UnixStream, end: Instant) -> io::Result<String> {
+    let mut buf = [0; LIMIT + 1];
+    let mut n = 0;
+    loop {
+        stream.set_read_timeout(Some(remaining(end)?))?;
+        let count = stream.read(&mut buf[n..])?;
+        remaining(end)?;
+        if count == 0 {
+            break;
+        }
+        n += count;
+        if n > LIMIT {
+            return Err(invalid());
+        }
+    }
+    let line = buf[..n].strip_suffix(b"\n").ok_or_else(invalid)?;
+    if !line.iter().all(u8::is_ascii_lowercase) {
+        return Err(invalid());
+    }
+    String::from_utf8(line.to_vec()).map_err(|_| invalid())
+}
+
+fn send(mut stream: &UnixStream, msg: &str, end: Instant) -> io::Result<()> {
+    let frame = format!("{msg}\n");
+    stream.set_write_timeout(Some(remaining(end)?))?;
+    if stream.write(frame.as_bytes())? != frame.len() {
+        return Err(invalid());
+    }
+    stream.shutdown(Shutdown::Write)
+}
+
+pub fn client(command: &str) -> io::Result<String> {
+    let replies: &[&str] = match command {
+        "health" => &["ok"],
+        "status" => &["ready", "locked"],
+        "lock" => &["locked"],
+        "shutdown" => &["stopping"],
+        _ => return Err(invalid()),
+    };
+    let runtime = Runtime::open(false)?;
+    let path = runtime.path();
+    socket_id(&path)?;
+    let end = Instant::now() + TIMEOUT;
+    let stream = connect(&path)?;
+    send(&stream, command, end)?;
+    let reply = receive(&stream, end)?;
+    if !replies.contains(&reply.as_str()) {
+        return Err(invalid());
+    }
+    Ok(reply)
+}
+
+struct Endpoint(PathBuf, (u64, u64));
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        if socket_id(&self.0).ok() == Some(self.1) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+pub fn serve() -> io::Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
+        signal_hook::flag::register(sig, stop.clone())?;
+    }
+    let runtime = Runtime::open(true)?;
+    let path = runtime.path();
+    match socket_id(&path) {
+        Ok(id) => match connect(&path) {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused && socket_id(&path)? == id => {
+                fs::remove_file(&path)?
+            }
+            _ => return Err(io::Error::other("socket in use")),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    let listener = UnixListener::bind(&path)?;
+    let _cleanup = Endpoint(path.clone(), socket_id(&path)?);
+    listener.set_nonblocking(true)?;
+    let mut locked = false;
+    while !stop.load(Ordering::Relaxed) {
+        let stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let end = Instant::now() + TIMEOUT;
+        if peer(&stream).is_err() {
+            continue;
+        }
+        let Ok(command) = receive(&stream, end) else {
+            continue;
+        };
+        let reply = match command.as_str() {
+            "health" => "ok",
+            "status" if !locked => "ready",
+            "status" | "lock" => {
+                locked = true;
+                "locked"
+            }
+            "shutdown" => {
+                stop.store(true, Ordering::Relaxed);
+                "stopping"
+            }
+            _ => continue,
+        };
+        let _ = send(&stream, reply, end);
+    }
+    Ok(())
+}

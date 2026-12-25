@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "mesh-vault-service"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rustix = { version = "1", features = ["fs", "net", "process"] }
+signal-hook = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
