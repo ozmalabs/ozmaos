@@ -33,7 +33,7 @@ fn main() -> std::io::Result<()> {
         "create" => {
             json!({"version":1,"op":"create","reference":"vault://demo/i","request_id":"save","kind":"password"})
         }
-        "read" | "logout" | "ungranted" | "unbound" => {
+        "read" | "logout" | "lock" | "pending" | "fresh" | "ungranted" | "unbound" => {
             json!({"version":1,"op":"authorize","request_id":"use","reference":"vault://demo/i","revision":1,"action":"deliver_once","purpose":"demo-use","audience":"fixture","destination_id":"01".repeat(16),"destination_generation":1,"ttl_seconds":10})
         }
         _ => return Err(std::io::ErrorKind::InvalidInput.into()),
@@ -45,10 +45,22 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     }
     assert_eq!(response.len(), 32);
-    let use_frame=json!({"version":1,"op":"consume","request_id":"consume","handle_id":std::str::from_utf8(&response).unwrap()}).to_string();
+    if mode == "pending" {
+        return send(&mut stream, b"received");
+    }
+    let consume = |alias: &[u8]| {
+        json!({"version":1,"op":"consume","request_id":"consume","handle_id":std::str::from_utf8(alias).unwrap()}).to_string()
+    };
+    if mode == "fresh" {
+        let stale = recv(&mut stream)?;
+        assert_ne!(stale, response);
+        send(&mut stream, consume(&stale).as_bytes())?;
+        assert!(recv(&mut stream)? == b"denied");
+    }
+    let use_frame = consume(&response);
     send(&mut stream, use_frame.as_bytes())?;
     let result = recv(&mut stream)?;
-    if mode == "logout" {
+    if matches!(mode.as_str(), "logout" | "lock") {
         assert!(result == b"denied");
         return Ok(());
     }

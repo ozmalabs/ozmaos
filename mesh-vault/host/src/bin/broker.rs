@@ -1,4 +1,4 @@
-//! One disposable broker with seven children. Fixed synthetic data only.
+//! Disposable signed trials. Fixed synthetic data only.
 mod admission;
 mod journal;
 mod restricted;
@@ -6,7 +6,7 @@ use journal::{Event, Journal, Mutation, OperationId};
 use ozma_mesh_vault::{
     broker::*,
     channel::Channel,
-    contract::{Reference, Secret},
+    contract::{Error, Reference, Secret},
     native::Native,
 };
 use ozma_vault_host_trial::{bounded, recv, send};
@@ -22,7 +22,7 @@ use rustix::{
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::fd::AsRawFd,
     os::unix::{
         fs::PermissionsExt,
@@ -33,6 +33,20 @@ use std::{
 };
 
 struct Guard(Child);
+impl Guard {
+    fn reap(&mut self, deadline: Instant) -> io::Result<()> {
+        while self.0.try_wait()?.is_none() {
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !self.0.wait()?.success() {
+            return Err(io::Error::other("client failed"));
+        }
+        Ok(())
+    }
+}
 impl Drop for Guard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -91,9 +105,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()?;
-    let audit_dir = std::env::var_os("OZMA_TRIAL_JOURNAL_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| dir.path().to_owned());
+    let phase = std::env::var("OZMA_SYNTHETIC_RESTART").unwrap_or_default();
+    let modes: &[&str] = match phase.as_str() {
+        "" => &[
+            "create",
+            "unbound",
+            "ungranted",
+            "logout",
+            "read",
+            "workload",
+            "ai",
+        ],
+        "seed" => &["create", "pending"],
+        "resume" => &["ungranted", "fresh", "logout", "lock"],
+        _ => return Err("invalid trial phase".into()),
+    };
+    let audit_dir = if phase.is_empty() {
+        std::env::var_os("OZMA_TRIAL_JOURNAL_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| dir.path().to_owned())
+    } else {
+        let fixture = std::env::current_dir()?.join("synthetic-restart");
+        if phase == "seed" {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&fixture)?;
+        } else {
+            use std::os::unix::fs::MetadataExt;
+            let dir_meta = fixture.symlink_metadata()?;
+            let audit = fixture.join("trial.audit").symlink_metadata()?;
+            if !dir_meta.is_dir()
+                || dir_meta.uid() != getuid().as_raw()
+                || dir_meta.mode() & 0o077 != 0
+                || !audit.is_file()
+                || audit.uid() != getuid().as_raw()
+                || audit.mode() & 0o077 != 0
+                || audit.nlink() != 1
+            {
+                return Err("expected private restart fixture".into());
+            }
+        }
+        fixture
+    };
+    let mut stale = [0; 32];
+    if phase == "resume" {
+        io::stdin().read_exact(&mut stale)?;
+        if !stale.iter().all(u8::is_ascii_hexdigit) {
+            return Err("invalid alias".into());
+        }
+    }
     let mut journal = Journal::open(&audit_dir)?;
     let listener = UnixListener::bind(dir.path().join("broker.sock"))?;
     listener.set_nonblocking(true)?;
@@ -102,26 +161,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = admission::Trial::new(admission::APP, initial)?;
     let mut workload = admission::Trial::new(admission::WORKLOAD, initial)?;
     let mut ai = admission::Trial::new(admission::AI, initial)?;
-    let provider = Native::create(
-        &dir.path().join("store"),
-        "mesh/team/demo",
-        Secret::new(random::<32>().to_vec())?,
-    )?;
+    let provider = if phase.is_empty() {
+        Native::create(
+            &dir.path().join("store"),
+            "mesh/team/demo",
+            Secret::new(random::<32>().to_vec())?,
+        )?
+    } else {
+        let store = audit_dir.join("store");
+        let pass = Secret::new(b"public-synthetic-restart-only".to_vec())?;
+        if phase == "seed" {
+            Native::create(&store, "mesh/team/demo", pass)?
+        } else {
+            let native = Native::open(&store, "mesh/team/demo", pass)?;
+            let retry = journal.mutate(OperationId(*b"trial-create-001"), Mutation::Create, || {
+                panic!("duplicate dispatched")
+            });
+            assert_eq!(retry.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            native
+        }
+    };
     let mut broker = Broker::new(provider, "mesh", "team", "demo")?;
     let mut authority = SessionAuthority::new(SessionRegistry::default());
-    for (i, mode) in [
-        "create",
-        "unbound",
-        "ungranted",
-        "logout",
-        "read",
-        "workload",
-        "ai",
-    ]
-    .iter()
-    .copied()
-    .enumerate()
-    {
+    for (index, &mode) in modes.iter().enumerate() {
+        let i = if phase == "resume" { index + 2 } else { index };
         // Resolve once per launch. A path replacement cannot redirect exec after verification.
         let executable = File::open(&client)?;
         let app_digest = digest(&executable)?;
@@ -214,7 +277,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     journal.record(Event::ReadDenied)?;
                     send(&mut stream, b"denied")?;
                 } else {
-                    send(&mut stream, decision?.as_bytes())?;
+                    let alias = decision?;
+                    send(&mut stream, alias.as_bytes())?;
+                    if mode == "pending" {
+                        assert_eq!(recv(&mut stream)?, b"received");
+                        child.reap(deadline)?;
+                        assert_eq!(broker.counters().dispatched, 1);
+                        // End this process with the authorization still outstanding.
+                        io::stdout().write_all(alias.as_bytes())?;
+                        return Ok(());
+                    }
+                    if mode == "fresh" {
+                        assert_ne!(alias.as_bytes(), stale);
+                        send(&mut stream, &stale)?;
+                        let old = recv(&mut stream)?;
+                        assert!(current(
+                            &mut authority,
+                            peer(&stream, &child.0, app_digest)?,
+                            &context
+                        ));
+                        assert!(matches!(
+                            channel.finish(&mut broker, &binding, true, &old, None),
+                            Err(Error::Denied)
+                        ));
+                        assert_eq!(broker.counters().dispatched, 0);
+                        journal.record(Event::ReadDenied)?;
+                        send(&mut stream, b"denied")?;
+                    }
+                    if mode == "lock" {
+                        broker.lock();
+                    }
                     if mode == "logout" {
                         authority
                             .revoke_session(&context.session)
@@ -227,12 +319,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         peer(&stream, &child.0, app_digest)?,
                         &context,
                     );
-                    if !live {
-                        assert_eq!(mode, "logout");
-                        channel.close(&mut broker);
+                    if matches!(mode, "logout" | "lock") {
+                        assert_eq!(live, mode == "lock");
+                        assert!(matches!(
+                            channel.finish(&mut broker, &binding, live, &consume, None),
+                            Err(Error::Spent)
+                        ));
                         journal.record(Event::ReadDenied)?;
                         send(&mut stream, b"denied")?;
                     } else {
+                        assert!(live);
                         if mode == "create" {
                             let input = Secret::new(b"fixture-only".to_vec())?;
                             journal.mutate(
@@ -252,7 +348,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             match channel.finish(&mut broker, &binding, true, &consume, None) {
                                 Ok(Outcome::Delivered(value))
-                                    if mode == "read" && value.expose() == b"fixture-only" =>
+                                    if matches!(mode, "read" | "fresh")
+                                        && value.expose() == b"fixture-only" =>
                                 {
                                     journal.record(Event::ReadOk)?
                                 }
@@ -283,23 +380,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .revoke_session(&context.session)
             .map_err(|_| "revoke failed")?;
         drop(stream);
-        while child.0.try_wait()?.is_none() {
-            if Instant::now() >= deadline {
-                return Err("client timeout".into());
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        child.reap(deadline)?;
+        if phase != "seed" {
+            println!("PASS {mode}");
         }
-        if !child.0.wait()?.success() {
-            return Err("client failed".into());
-        }
-        println!("PASS {mode}");
     }
-    assert_eq!(broker.counters().dispatched, 2);
+    assert_eq!(
+        broker.counters().dispatched,
+        if phase == "resume" { 1 } else { 2 }
+    );
     broker.lock();
     drop(broker);
     drop(listener);
     drop(journal);
     dir.close()?;
-    println!("PASS cleanup; 7 processes, 2 dispatches");
+    if phase.is_empty() {
+        println!("PASS cleanup; 7 processes, 2 dispatches");
+    }
     Ok(())
 }

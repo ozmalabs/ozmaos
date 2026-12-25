@@ -1,6 +1,6 @@
 # Linux broker integration
 
-`cargo test --locked` builds the companion broker and client. Seven processes
+`cargo test --locked` builds the companion broker and client. In the default trial seven processes
 connect sequentially over an owner-only temporary Unix socket directory.
 At startup the broker hashes its local `client` and signs separate reusable
 ozmad v3 manifests for the original app, workload and AI identities, each
@@ -40,6 +40,35 @@ and an open descriptor does not prevent in-place writes before exec.
 No production signer or live Supervisor issues
 these grants. Descriptor forwarding, protected delivery and trusted approval
 are outside this test. No general-purpose service is installed.
+
+## Signed native restart test
+
+Run `cargo test --locked --test session signed_clients_across_native_restart`.
+The test creates a temporary working directory and runs two broker processes
+in sequence. It sets `OZMA_SYNTHETIC_RESTART` internally (`seed`, then
+`resume`), clears the inherited environment and removes the fixture at the end.
+These phases use only `synthetic-restart/` under that working directory and
+ignore `OZMA_TRIAL_JOURNAL_DIR`. Use the test harness to manage their lifetime.
+
+1. The first broker creates revision 1 in an encrypted Native store, then
+   exits with a signed reader's authorization outstanding. The harness keeps
+   the unused 32-character channel alias in memory via pipes. The internal
+   broker handle stays in the first process.
+2. The second broker reopens the same store and journal. The journal denies
+   the original create ID before dispatch. A signed client without a grant
+   fails. A separately launched client with a fresh session, binding and
+   synthetic grant presents the old alias while its own authorization is
+   pending. The old alias fails, the fresh one succeeds once, and replay fails.
+3. Two more signed clients obtain authorizations before logout and lock,
+   respectively. Both consumes find their handles invalidated. Only the lock
+   case retains a live app session. Exactly one read dispatches after restart.
+
+The test checks file identities, unchanged encrypted store bytes, the exact
+journal and absence of the fixture value, passphrase and old alias in fixture
+files after each exit. Both brokers construct the same **public test-only
+passphrase** locally. Anyone with the fixture and source can decrypt it.
+No item value or passphrase crosses a pipe or socket. This exercises a clean
+process restart with simulated approvals and new disposable signing keys.
 
 ## Audit and restart behavior
 
