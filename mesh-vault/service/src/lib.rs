@@ -2,6 +2,7 @@
 
 mod backend;
 mod identity;
+mod unlock;
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("Linux required");
@@ -246,7 +247,7 @@ pub fn serve_with_admission(
             if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
                 return Err(invalid());
             }
-            Some(backend::Backend::open(&store)?)
+            Some(backend::Backend::open(&store, unlock::read_factor()?)?)
         }
     };
     let listener = UnixListener::bind(&path)?;

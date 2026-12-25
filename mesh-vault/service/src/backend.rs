@@ -1,4 +1,4 @@
-//! Fixed synthetic fixtures only. The unlock factor is public.
+//! Fixed synthetic fixtures only.
 use ozma_mesh_vault::{
     broker::{Action, Binding, Broker, Grant, Outcome},
     contract::{Error, Provider, Reference, Secret},
@@ -15,7 +15,6 @@ use std::{
 };
 
 const SCOPE: &str = "demo/service/synthetic";
-const FACTOR: &[u8] = b"public synthetic service test factor";
 const MARKER: &[u8] = b"mesh-vault-service-v1\n";
 
 fn present(path: &Path) -> io::Result<bool> {
@@ -26,10 +25,9 @@ fn present(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn database(dir: &Path) -> io::Result<Native> {
+fn database(dir: &Path, factor: Secret) -> io::Result<Native> {
     let store = dir.join("store");
     let marker = dir.join("initialized");
-    let factor = Secret::new(FACTOR.to_vec()).map_err(io::Error::other)?;
     match (present(&store)?, present(&marker)?) {
         (false, false) => {
             let db = Native::create(&store, SCOPE, factor).map_err(io::Error::other)?;
@@ -92,7 +90,7 @@ pub struct Backend {
 }
 
 impl Backend {
-    pub fn open(dir: &Path) -> io::Result<Self> {
+    pub fn open(dir: &Path, factor: Secret) -> io::Result<Self> {
         let route = Route {
             namespace: SCOPE,
             provider: "native",
@@ -101,7 +99,7 @@ impl Backend {
         let provider = Pinned::new(
             route,
             Capabilities::FULL,
-            database(dir)?,
+            database(dir, factor)?,
             Duration::from_secs(86400),
         )
         .map_err(io::Error::other)?;
@@ -218,6 +216,12 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
+    fn random_factor() -> impl Fn() -> Secret {
+        let mut key = zeroize::Zeroizing::new([0; 32]);
+        getrandom::fill(&mut *key).unwrap();
+        move || Secret::new(key.to_vec()).unwrap()
+    }
+
     fn private() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -227,7 +231,8 @@ mod tests {
     #[test]
     fn lifecycle_and_restart() {
         let dir = private();
-        let open = || Backend::open(dir.path()).unwrap();
+        let factor = random_factor();
+        let open = || Backend::open(dir.path(), factor()).unwrap();
         let mut b = open();
         for bad in [
             "",
@@ -284,11 +289,12 @@ mod tests {
     #[test]
     fn stale_revision_and_wrong_fixture_are_denied() {
         let dir = private();
-        let mut db = database(dir.path()).unwrap();
+        let factor = random_factor();
+        let mut db = database(dir.path(), factor()).unwrap();
         let item = Reference::parse("vault://synthetic/alpha").unwrap();
         let wrong = || Secret::new(b"wrong fixture".to_vec()).unwrap();
         db.put(&item, None, wrong()).unwrap();
-        let mut b = Backend::open(dir.path()).unwrap();
+        let mut b = Backend::open(dir.path(), factor()).unwrap();
         assert_eq!(b.apply("verifyalpha"), "denied");
         db.put(&item, Some(1), wrong()).unwrap();
         for command in ["verifyalpha", "updatealpha", "deletealpha"] {
@@ -300,7 +306,8 @@ mod tests {
     #[test]
     fn incomplete_or_invalid_state_is_never_reinitialized() {
         let dir = private();
-        let open = || Backend::open(dir.path());
+        let factor = random_factor();
+        let open = || Backend::open(dir.path(), factor());
         let store = dir.path().join("store");
         let marker = dir.path().join("initialized");
         let sidecar = dir.path().join("store-wal");

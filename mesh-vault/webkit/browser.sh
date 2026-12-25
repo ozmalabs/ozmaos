@@ -3,11 +3,16 @@ set -eu
 cd "$(dirname "$0")"
 app=../../apps/ozma-browser
 feature=vault-trial
-if [ "${1:-}" = service ]; then
+if [ "${1:-}" = service ] || [ "${1:-}" = session ]; then
+  mode=$1
   feature=vault-service-trial
   stage=$(sh ../service/stage.sh)
   trap 'rm -rf "$stage"' EXIT
   set -- --ro-bind "$stage/usr/bin" /tmp/service
+  if [ "$mode" = session ]; then
+    cargo build --offline --locked --manifest-path ../host/Cargo.toml --bin session-service --target-dir target
+    set -- "$@" --ro-bind "$PWD/target/debug/session-service" /tmp/session-service
+  fi
 else
   set --
 fi

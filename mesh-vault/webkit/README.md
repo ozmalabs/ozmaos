@@ -44,6 +44,16 @@ files outside the isolated launcher. The launcher uses a private tmpfs.
 
 ## Shared service trial
 
+Both service variants use a new random factor per private directory. The
+launcher provides the same 32 bytes on a fresh anonymous pipe for each start
+and wipes its mutable buffer at teardown. It does not retain a recovery copy.
+The public factor described above applies only to the browser-local profile.
+
+`sh browser.sh session` runs a third variant with the [signed session host](../host/README.md).
+It verifies that an intermediate process launching the identical packaged CLI
+cannot lock the broker. The direct CLI and browser helper then run the shared
+workflow. The host is a research executable, separate from the staged service.
+
 For a second browser run, `sh browser.sh service` stages the Linux broker and
 CLI, activates the `vault-service-trial` build and starts the server inside the
 private HTTPS namespace. The browser helper sends only allowlisted fixture

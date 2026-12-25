@@ -11,6 +11,8 @@ ozma-mesh-vault = { path = ".." }
 rustix = { version = "1", features = ["fs", "net", "process"] }
 signal-hook = "0.3"
 sha2 = "0.10"
+zeroize = "1"
 
 [dev-dependencies]
+getrandom = "0.4"
 tempfile = "3"

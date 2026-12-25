@@ -2,9 +2,9 @@
 
 `Backend::open` takes an existing, trusted, caller-owned 0700 directory on a
 local filesystem. The service must hold its exclusive directory lock and pass
-the physical path. Keep this directory across restarts. The unlock factor and
-all four fixture values are public constants. Anyone with the database and
-this code can decrypt the fixtures. Never use this backend for real secrets.
+the physical path and a `Secret` from the [launcher pipe](README.md#fixture-launcher-contract).
+Keep this directory and the same in-memory random factor across restarts.
+All four fixture values remain public constants. Never use this backend for real secrets.
 
 Opening a fresh directory initializes `store` with Native, then exclusively
 creates and syncs `initialized` (0600, single link, exact bytes

@@ -47,7 +47,7 @@ impl Trial {
                 &manifest, digest, &key,
             )
             .map_err(ManifestLaunchError::from)?,
-            guard: ReplayGuard::with_capacity(5),
+            guard: ReplayGuard::with_capacity(64),
         })
     }
 

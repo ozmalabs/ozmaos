@@ -38,7 +38,12 @@ is a standalone, disposable integration example with no arguments.
   It has no production identity, key custody or real credential interface.
 * [Browser chooser](webkit/README.md): Alpha and Beta have independent marker
   revisions. The driver reopens the disposable database in a new helper after
-  updates. Both profiles use public test factors and fixed disposable markers.
+  updates. The browser-local test uses a public factor. Shared service runs use
+  a fresh random factor delivered by anonymous pipe. All markers are disposable.
+* `sh webkit/browser.sh session` checks the same shared store with a signed
+  development manifest and short-lived `SessionAuthority` binding for each
+  measured client. An otherwise permitted CLI launched outside the expected
+  process family cannot lock the store. The test launcher is the authority.
 * Controller `Recovery::open_signed` authenticates the policy checkpoint with
   an external public key and generation before accepting witnessed node state.
   Separate process checks include controller revocation during replica downtime.

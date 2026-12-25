@@ -13,7 +13,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Fixture(tempfile::TempDir, Option<Child>);
+use zeroize::Zeroizing;
+
+fn random_factor() -> Zeroizing<[u8; 32]> {
+    let mut bytes = Zeroizing::new([0; 32]);
+    getrandom::fill(&mut *bytes).unwrap();
+    bytes
+}
+
+struct Fixture(tempfile::TempDir, Option<Child>, Zeroizing<[u8; 32]>);
 impl Drop for Fixture {
     fn drop(&mut self) {
         if let Some(child) = &mut self.1 {
@@ -28,7 +36,7 @@ impl Fixture {
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(env!("CARGO_MANIFEST_DIR"))
             .unwrap();
-        Self(dir, None)
+        Self(dir, None, random_factor())
     }
     fn socket(&self) -> PathBuf {
         self.0.path().join("mesh-vault-synthetic/broker.sock")
@@ -53,10 +61,22 @@ impl Fixture {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
     fn start(&mut self) {
-        self.launch(self.server());
+        self.1 = Some(self.server().stdin(Stdio::null()).spawn().unwrap());
+        self.ready();
     }
     fn launch(&mut self, mut server: Command) {
-        self.1 = Some(server.spawn().unwrap());
+        self.1 = Some(server.stdin(Stdio::piped()).spawn().unwrap());
+        self.1
+            .as_mut()
+            .unwrap()
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&*self.2)
+            .unwrap();
+        self.ready();
+    }
+    fn ready(&mut self) {
         let start = Instant::now();
         while UnixStream::connect(self.socket()).is_err() {
             assert!(start.elapsed() < Duration::from_secs(30));
@@ -84,6 +104,64 @@ impl Fixture {
                 .success()
         );
     }
+}
+
+#[test]
+fn fixture_requires_exact_pipe_and_same_factor_on_restart() {
+    let mut f = Fixture::new();
+    let digest = Sha256::digest(fs::read(env!("CARGO_BIN_EXE_mesh-vault-ctl")).unwrap());
+    let server = |f: &Fixture| {
+        let mut command = f.server();
+        command.env("OZMA_SYNTHETIC_STORE", "fixture").env(
+            "OZMA_SYNTHETIC_ALLOWLIST",
+            format!("cli:{digest:x}:health,shutdown,savealpha,verifyalpha"),
+        );
+        command
+    };
+    let reject = |f: &mut Fixture, input: Option<&[u8]>, hold: bool| {
+        let stdin = if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
+        f.1 = Some(
+            server(f)
+                .stdin(stdin)
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let child = f.1.as_mut().unwrap();
+        if let Some(data) = input {
+            child.stdin.as_mut().unwrap().write_all(data).unwrap();
+            if !hold {
+                drop(child.stdin.take());
+            }
+        }
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            sleep(Duration::from_millis(10));
+        }
+        assert!(!f.1.take().unwrap().wait().unwrap().success());
+        assert!(!f.socket().exists());
+    };
+    reject(&mut f, None, false);
+    reject(&mut f, Some(&[]), false);
+    reject(&mut f, Some(&[0; 31]), false);
+    reject(&mut f, Some(&[0; 33]), false);
+    reject(&mut f, Some(&*random_factor()), true);
+    assert!(!f.socket().with_file_name("store").exists());
+    f.launch(server(&f));
+    assert_eq!(f.ctl("savealpha"), "saved");
+    assert_eq!(f.ctl("shutdown"), "stopping");
+    f.stopped();
+    reject(&mut f, Some(&*random_factor()), false);
+    reject(&mut f, Some(&[]), false);
+    f.launch(server(&f));
+    assert_eq!(f.ctl("verifyalpha"), "verified");
+    assert_eq!(f.ctl("shutdown"), "stopping");
+    f.stopped();
 }
 
 #[test]

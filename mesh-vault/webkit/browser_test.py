@@ -26,6 +26,10 @@ class Service:
             profile('browser','/tmp/browser',['save','update','verifysecond','deletesecond'])])
         self.sock=Path(runtime)/'mesh-vault-synthetic/broker.sock'
         self.child=None
+        self.factor=bytearray(32)
+        with open('/dev/urandom','rb',buffering=0) as source:
+            if source.readinto(self.factor)!=32:
+                raise RuntimeError('missing private bootstrap material')
 
     def ctl(self, command, expected):
         result=subprocess.check_output(['/tmp/service/mesh-vault-ctl',command],env=self.env,text=True,timeout=4)
@@ -33,13 +37,27 @@ class Service:
             raise RuntimeError('unexpected CLI receipt: '+command)
 
     def start(self):
-        self.child=subprocess.Popen(['/tmp/service/mesh-vault-broker'],env=self.env)
+        binary='/tmp/session-service' if Path('/tmp/session-service').is_file() else '/tmp/service/mesh-vault-broker'
+        self.child=subprocess.Popen([binary],env=self.env,stdin=subprocess.PIPE,bufsize=0)
+        with self.child.stdin as bootstrap:
+            if bootstrap.write(self.factor)!=32:
+                raise RuntimeError('incomplete service bootstrap')
         end=time.monotonic()+20
         while not self.sock.is_socket():
             if time.monotonic()>=end or self.child.poll() is not None:
                 raise RuntimeError('staged broker unavailable')
             time.sleep(.02)
         self.ctl('health','ok')
+        if binary=='/tmp/session-service':
+            # The identical CLI binary launched by an unrelated intermediate
+            # process must fail the additional parent/session check.
+            result=subprocess.check_output(['/usr/bin/python3','-I','-c',
+                'import subprocess; subprocess.run(["/tmp/service/mesh-vault-ctl","lock"],check=True)'],
+                env=self.env,text=True,timeout=5)
+            if result.strip()!='denied':
+                raise RuntimeError('unbound CLI accepted')
+            self.ctl('status','ready')
+            print('PASS unbound CLI refused; signed harness client admitted',flush=True)
 
     def stop(self):
         if self.child is None or self.child.poll() is not None:
@@ -61,6 +79,7 @@ with ExitStack() as stack:
     if Path('/tmp/service/mesh-vault-broker').is_file():
         runtime=stack.enter_context(tempfile.TemporaryDirectory(dir='/tmp'))
         service=Service(runtime)
+        stack.callback(service.factor.__setitem__, slice(None), bytes(32))
         stack.callback(service.stop)
         service.start()
         env.update(XDG_RUNTIME_DIR=runtime,OZMA_BROWSER_SERVICE_TRIAL='fixture')

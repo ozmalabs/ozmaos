@@ -30,7 +30,7 @@ fn signed_session_is_required_at_service_dispatch() {
         .unwrap();
     let exe = std::env::current_exe().unwrap();
     let digest = Sha256::digest(fs::read(env!("CARGO_BIN_EXE_admitted-client")).unwrap());
-    let output = Command::new(exe)
+    let mut server = Command::new(exe)
         .args(["--ignored", "--exact", "run_server", "--nocapture"])
         .env_clear()
         .env("XDG_RUNTIME_DIR", dir.path())
@@ -39,8 +39,18 @@ fn signed_session_is_required_at_service_dispatch() {
             "OZMA_SYNTHETIC_ALLOWLIST",
             format!("cli:{digest:x}:savealpha,verifyalpha,shutdown"),
         )
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    server
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&rand::random::<[u8; 32]>())
+        .unwrap();
+    let output = server.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "{}",

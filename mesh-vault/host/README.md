@@ -10,9 +10,18 @@ missing binding, a mismatched action and a session revoked before verification.
 The successful cases exercise creation, verification and shutdown. The CLI
 fixture is small so executable hashing fits the unchanged service deadline.
 
-Only the embedded test uses this additional hook. The staged binary uses
+The embedded test and `session-service` use this additional hook. The staged binary uses
 executable and command policy without a live Supervisor. The signed manifest
 authorizes Health for session liveness; the fixture issues separate grants.
+
+The `session-service` integration accepts only the pinned packaged CLI launched
+by the harness or a measured browser helper whose browser parent belongs to
+that harness. Each request verifies the development manifest with a fresh
+challenge, binds its peer, checks liveness and consumes the temporary binding
+before returning the decision. A separate command allowlist remains mandatory.
+The process-family check is specific to this isolated test. Local signing,
+process ancestry and the in-memory registry do not establish production
+provenance, a real login, or protection against descriptor forwarding.
 
 `cargo test --locked` builds the companion broker and client. In the default trial seven processes
 connect sequentially over an owner-only temporary Unix socket directory.

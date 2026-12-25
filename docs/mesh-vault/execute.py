@@ -84,6 +84,7 @@ def main():
                     run(['cargo','test','--locked','--offline','--features',profile,'--','--test-threads=1'],cwd=browser,check=True)
                 run(['sh','browser.sh'],cwd=APP/'webkit',check=True)
                 run(['sh','browser.sh','service'],cwd=APP/'webkit',check=True)
+                run(['sh','browser.sh','session'],cwd=APP/'webkit',check=True)
                 run(['sh','verify.sh'],cwd=APP/'consent',check=True)
                 run([sys.executable,'-B','keychain/linux.py'],cwd=APP,check=True)
             elif node=='V7':

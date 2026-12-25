@@ -136,7 +136,7 @@ def checks(args, node):
         rust(APP, '--test', 'native', '--test', 'rotation', '--test', 'backup', '--test', 'inventory')
     elif node == 'R3':
         lint(controller)
-        rust(controller, '--test', 'controller', '--test', 'simulation', '--test', 'signed')
+        rust(controller, '--test', 'controller', '--test', 'simulation', '--test', 'signed', '--test', 'generation')
     elif node == 'R4':
         lint(APP/'service')
         rust(APP/'service')
@@ -160,6 +160,7 @@ def checks(args, node):
             rust(browser, '--features', profile, '--', '--test-threads=1')
         run(APP/'webkit', 'sh', 'browser.sh')
         run(APP/'webkit', 'sh', 'browser.sh', 'service')
+        run(APP/'webkit', 'sh', 'browser.sh', 'session')
     elif node == 'R8':
         lint(transport)
         rust(transport)

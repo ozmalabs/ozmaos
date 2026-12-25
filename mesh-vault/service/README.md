@@ -7,9 +7,25 @@ The sample systemd unit does not request access to the fixture database.
 `python3 -B verify_stage.py` stages the binaries privately and opts the test
 server into `OZMA_SYNTHETIC_STORE=fixture`. This connects the service to the
 encrypted [fixture backend](BACKEND.md). The harness owns a private runtime
-directory shared across two starts. Each start reopens with a **public test
-factor**. The lock command now also locks that provider. No production unlock
+directory shared across two starts. It checks that missing and wrong factors
+fail between them. The lock command also locks that provider. No production unlock
 policy or durable lock across restart is implied. Never use real credentials.
+
+## Fixture launcher contract
+
+For each new disposable store the trusted launcher generates 32 bytes with
+the OS CSPRNG. Keep them in mutable memory across restarts and wipe them on
+teardown. Each launch of the broker or embedding host requires a fresh anonymous
+pipe on stdin (fd 0), owned by the service UID with no group or other permissions.
+Write the same 32 raw bytes immediately, then close all writers. EOF is mandatory
+within two seconds of the broker starting its read. No encoding or delimiter.
+Never put the factor in arguments, environment, files or logs, or share the pipe
+with clients. The host must reserve stdin for this read. See `random_factor` and
+`launch` in `verify_stage.py`. Control-only mode ignores stdin.
+
+The launcher is trusted for randomness and pipe exclusivity. A fresh store
+accepts any correctly framed factor. Losing it requires a fresh disposable
+runtime. Start fresh for stores from the former public-factor build as well.
 
 Additional fixed commands are `savealpha`, `updatealpha`, `verifyalpha`,
 `deletealpha` and the corresponding `beta` variants. A successful CLI exchange
@@ -35,9 +51,9 @@ cli_hash=$(sha256sum < "$ctl")
 browser_hash=$(sha256sum < "$browser_exe")
 cli_ops=health,status,lock,shutdown,savealpha,savebeta,updatealpha,updatebeta,verifyalpha,verifybeta
 browser_ops=verifyalpha,verifybeta,verifysecondalpha,verifysecondbeta,deletealpha,deletebeta,deletesecondalpha,deletesecondbeta
-OZMA_SYNTHETIC_STORE=fixture \
-OZMA_SYNTHETIC_ALLOWLIST="cli:${cli_hash%% *}:$cli_ops;browser:${browser_hash%% *}:$browser_ops" \
-    "$broker" & pid=$!
+OZMA_SYNTHETIC_STORE=fixture
+OZMA_SYNTHETIC_ALLOWLIST="cli:${cli_hash%% *}:$cli_ops;browser:${browser_hash%% *}:$browser_ops"
+# Supply these two settings to the broker through the pipe launcher above.
 ```
 
 Keep the existing private `XDG_RUNTIME_DIR`, readiness and cleanup steps.

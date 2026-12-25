@@ -738,6 +738,7 @@ dependencies = [
  "rustix",
  "sha2",
  "signal-hook",
+ "zeroize",
 ]
 
 [[package]]
