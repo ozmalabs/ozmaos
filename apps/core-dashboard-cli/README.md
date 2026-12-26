@@ -12,8 +12,10 @@ missing setting is shown as `(not set)`.
 The client does not establish app identity, grant permissions, or configure a
 broker. A host must authenticate and authorize its process, including the
 `org.ozma.status.read` and private-settings grants, before returning data. The
-sample manifest declares those required capabilities but is not a production
-signature or launch policy. This is a terminal scaffold, not a graphical
+public [manifest](app-manifest.json) requires private settings and file read.
+The [deployment](deployment-v1.json) adds required status read. Try the
+[offline manifest-to-result walkthrough](../../docs/dashboard-manifest-walkthrough.md)
+before building. This is a terminal scaffold, not a graphical
 dashboard or qualified build family.
 
 Build the Linux/macOS client with `./build.sh`. Run `./test.sh` to compile and
