@@ -17,6 +17,14 @@ is no production-ready OS image yet. See the [project roadmap](docs/project-road
 for current milestones and the [reference build](docs/reference-build-tasks.md)
 for the path from starting the Dashboard to recovering Core.
 
+## Choose a development task
+
+- **Read status in a terminal:** use the local Dashboard fixture below. No system installation is needed.
+- **Check an application package:** [Dashboard package qualification](docs/ozmapack-dashboard.md) uses two development builds and a separate pinned validator. Reselecting a build tests executable recovery only.
+- **Run a guest:** [desktop and guest services](docs/foreign-app-compatibility.md#native-development-desktop-and-guest-services) describes a development launcher. Hiding a guest leaves its reservation active. Saving inside a guest and exporting a host file are distinct actions.
+- **Test a system update:** [Core A/B](docs/ozmapack-ab.md) owns boot promotion and recovery. Record boot identity and retained user state independently.
+- **Plan data providers:** [OzmaDS integration](docs/ozmads-implementation-plan.md) separates host work from SDK contract tests.
+
 ## Try the Core Dashboard
 
 You can exercise the application boundary without booting OzmaOS. On Linux,
@@ -28,8 +36,8 @@ the repository root:
 ```
 
 The script builds the [Rust-backed C interface](sdk/c-abi/README.md) and a
-small C client, then starts a temporary broker on a Unix socket. The client
-reads system indicators and its private `dashboard.view` setting. Look for
+small C client, then starts a temporary broker on a Unix socket. The script checks system indicators, the private `dashboard.view` setting and
+a sequenced log append against the fixture. Look for
 `core-dashboard-cli fixture=passed`. This checks the client against a local
 test broker. The [Dashboard guide](apps/core-dashboard-cli/README.md) covers
 native Windows testing and running against a configured host.

@@ -1,5 +1,7 @@
 # OzmaOS storage and data management plan
 
+**Implementation map.** Start with [Linux discovery](storage-discovery-linux.md) for fixture observations and [local conformance](storage-conformance-runner.md) for provider recovery. [I/O rates](../core/ozmad/src/storage_io_rates.rs) need comparable samples. The [local volume fence](../core/ozmad/src/local_volume_fence.rs) protects writes made through its callback on one host. It cannot revoke an already accepted write, a raw device handle or a remote writer. Keep the allocation, cross-host loss, restart and destructive-operation tests below open until demonstrated for a named backend.
+
 See [OzmaFS](ozmafs.md) for the brokered item and Git graph data services built
 on admitted storage and their implementation and recovery gates.
 The proposed [Storage IR](ozmafs.md#storage-ir) carries common topology and

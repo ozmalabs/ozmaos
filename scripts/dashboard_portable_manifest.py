@@ -221,6 +221,8 @@ def runtime_manifest(manifest: dict[str, Any], deployment: dict[str, Any]) -> di
         ),
     }
     settings = manifest.get("settings")
+    if isinstance(settings, dict) and "max_total_bytes" in settings:
+        raise ValueError("Dashboard runtime cannot enforce a total settings quota")
     return {
         "manifest_version": 1,
         "app_id": manifest["app_id"],
@@ -263,7 +265,7 @@ def validate_required_capability_operations(
     """Ensure every required Dashboard capability has a local broker grant."""
     if not isinstance(runtime.get("required_capabilities"), list):
         raise ValueError("runtime manifest required_capabilities must be a list")
-    allowed = set(allowed_operations or DASHBOARD_QEMU_ALLOWED_OPERATIONS)
+    allowed = set(DASHBOARD_QEMU_ALLOWED_OPERATIONS if allowed_operations is None else allowed_operations)
     missing = [
         capability
         for capability in runtime["required_capabilities"]
@@ -371,6 +373,8 @@ def main() -> int:
             runtime["optional_capabilities"] = [
                 value for value in runtime["optional_capabilities"] if value != host_id
             ]
+        if args.omit_optional_capability:
+            report = compatibility_report(manifest, deployment, runtime)
         artifact_hashes = []
         for value in args.target_artifact:
             platform, separator, file_name = value.partition("=")

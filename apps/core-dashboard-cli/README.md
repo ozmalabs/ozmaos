@@ -17,8 +17,9 @@ signature or launch policy. This is a terminal scaffold, not a graphical
 dashboard or qualified build family.
 
 Build the Linux/macOS client with `./build.sh`. Run `./test.sh` to compile and
-exercise its status and optional-setting read path against a local Unix-socket
-protocol fixture.
+exercise status, settings and sequenced logging against a local Unix-socket
+fixture. Expect `core-dashboard-cli fixture=passed`. This test does not install
+the app. For the independent development release test see [OzmaPack Dashboard](../../docs/ozmapack-dashboard.md).
 
 The same client also has a Windows build using the existing Named Pipe C ABI
 provider. `build-windows.sh` cross-builds the C ABI DLL and client for
