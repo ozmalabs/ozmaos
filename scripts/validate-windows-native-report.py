@@ -209,14 +209,15 @@ def validate(path: Path) -> None:
             "scoped development source digest is missing or malformed")
     target_hashes = capabilities.get("target_artifact_hashes", [])
     expected_targets = {"x86_64-windows-gnu", "x86_64-windows-msvc"}
-    require(isinstance(target_hashes, list) and
+    require(isinstance(target_hashes, list) and len(target_hashes) == len(expected_targets) and
             {row.get("platform_id") for row in target_hashes} == expected_targets and
             all(re.fullmatch(r"sha256:[0-9a-f]{64}", row.get("sha256", "")) for row in target_hashes),
-            "exact Windows GNU and MSVC executable digests are required")
+            "exact Windows GNU and MSVC executable digests are required once per target")
     contracts = capabilities.get("target_contracts", [])
-    require(isinstance(contracts, list) and
+    # Check cardinality before indexing: a later row must not hide different limits.
+    require(isinstance(contracts, list) and len(contracts) == len(expected_targets) and
             {row.get("platform_id") for row in contracts} == expected_targets,
-            "normalized contract evidence for both Windows targets is required")
+            "normalized contract evidence is required exactly once per Windows target")
     by_target = {row["platform_id"]: row for row in contracts}
     for row in target_hashes:
         contract = by_target[row["platform_id"]]

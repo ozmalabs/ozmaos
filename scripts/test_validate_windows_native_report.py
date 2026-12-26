@@ -244,6 +244,34 @@ class WindowsNativeReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "portable_manifest_sha256"):
             self.validate_report(value)
 
+    def test_rejects_duplicate_target_contracts_even_if_last_row_matches(self) -> None:
+        for index, field, replacement in (
+            (0, "effective_logging_limits", {"max_log_bytes": 65536}),
+            (1, "effective_settings_limits", {"max_value_bytes": 8192}),
+            (0, "negotiated_capabilities", {"required": [], "optional": []}),
+        ):
+            with self.subTest(index=index, field=field):
+                value = report()
+                rows = value["capability_negotiation"]["target_contracts"]
+                rows.insert(0, {**rows[index], field: replacement})
+                with self.assertRaisesRegex(ValueError, "normalized contract evidence"):
+                    self.validate_report(value)
+
+    def test_rejects_repeated_target_artifact_even_when_identical(self) -> None:
+        value = report()
+        rows = value["capability_negotiation"]["target_artifact_hashes"]
+        rows.append(rows[0].copy())
+        with self.assertRaisesRegex(ValueError, "Windows GNU and MSVC executable digests"):
+            self.validate_report(value)
+
+    def test_target_contracts_match_by_platform_independent_of_order(self) -> None:
+        value = report()
+        evidence = value["capability_negotiation"]
+        for key in ("target_artifact_hashes", "target_contracts"):
+            evidence[key][0]["sha256"] = "sha256:" + "b" * 64
+        evidence["target_contracts"].reverse()
+        self.validate_report(value)
+
     def test_rejects_target_capabilities_serialized_as_strings(self) -> None:
         value = report()
         value["capability_negotiation"]["target_contracts"][0]["negotiated_capabilities"] = {
