@@ -819,6 +819,7 @@ recovery, and request shutdown for one supervised run:
 
 ```sh
 python3 scripts/appimage_catalog.py "$CATALOG" executions
+python3 scripts/appimage_catalog.py "$CATALOG" executions --details
 python3 scripts/appimage_catalog.py "$CATALOG" request-stop "$ID" "$INSTALL_REVISION" "$EXECUTION_ID"
 ```
 
@@ -828,6 +829,21 @@ counters when available and `stop_requested`. Only new launches with
 cannot affect a replacement in the same slot. Repeating the request keeps
 the original timestamp. Success means the catalog queued a request. Delivery
 requires the live launcher and an application that explicitly waits for it.
+
+Use `executions --details` to distinguish a held slot from a visible window
+or a completed save. For example, `revision: 7`, `phase: stopping`,
+`overdue: true` and `reservation: held` mean installation revision 7 still
+occupies its slot. The deadline does not release it. `viewer_visibility` is
+`unknown` because only the desktop tracks its workspaces. Hiding a viewer
+does not stop a guest. The default report stays unchanged.
+
+`private_documents.guest_path` is `$HOME/Documents` inside the guest, scoped
+to the installation. It is not a host export path. `selected_revision` is the
+catalog's document revision (zero if none), independent of the installation
+revision. `pending_save: true` means a live save for this execution is still
+recorded for completion or replay. `false` only means no such record exists;
+it cannot confirm guest writes, an exit snapshot or an exported file. Verify
+the intended document separately. The report omits receipt tokens and contents.
 
 Inside a cooperating guest, call the helper once. For example:
 

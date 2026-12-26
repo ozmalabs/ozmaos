@@ -1456,10 +1456,10 @@ def wait_ready(root, key, revision, execution_id, timeout=10):
         db.close()
 
 
-def executions(root):
+def executions(root, *, details=False):
     with catalog(root) as db:
         result = []
-        for row in db.execute('''SELECT slot,id,revision,execution_id,requested,deadline,supervised,leaf,inode,started_at,ready_at,heartbeat_at
+        for row in db.execute('''SELECT slot,id,revision,execution_id,requested,deadline,supervised,leaf,inode,started_at,ready_at,heartbeat_at,running.token
                                  FROM running JOIN execution_control USING(token)
                                  LEFT JOIN guest_groups USING(token) ORDER BY slot'''):
             stats = None
@@ -1478,6 +1478,12 @@ def executions(root):
                                health=health_status(row, health_state(db, row['id'])), heartbeat_at=row['heartbeat_at'],
                                deadline=row['deadline'], overdue=row['deadline'] is not None and time.time() >= row['deadline'],
                                stop_requested=row['requested'] is not None))
+            if details:
+                # Viewer mapping belongs to the desktop, independent of this hold.
+                pending = db.execute('SELECT 1 FROM pending_save WHERE token=?', (row['token'],)).fetchone()
+                result[-1].update(reservation='held', viewer_visibility='unknown', private_documents=dict(
+                    guest_path='$HOME/Documents', selected_revision=document_revision(db, row['id']),
+                    pending_save=pending is not None))
         return result
 
 
@@ -2285,7 +2291,8 @@ if __name__ == '__main__':
     parser.add_argument('root', type=Path)
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('budget')
-    commands.add_parser('executions')
+    commands.add_parser('executions').add_argument(
+        '--details', action='store_true', help='include held reservation and private document save state')
     commands.add_parser('managed')
     service = commands.add_parser('serve')
     service.add_argument('--boot-provider',nargs=2,type=Path,metavar=('PLANS','SOCKET'))
