@@ -52,6 +52,7 @@ def main() -> int:
         pinned = contract["normative_source_sha256"]
         if actual != pinned:
             updates.append((THREAT, pinned, actual, contract["id"]))
+            contract["normative_source_sha256"] = actual
 
     try:
         mesh = json.loads(MESH.read_text(encoding="utf-8"))
@@ -63,6 +64,7 @@ def main() -> int:
     mesh_actual = sha256(mesh_source)
     if mesh_actual != mesh["normative_source_sha256"]:
         updates.append((MESH, mesh["normative_source_sha256"], mesh_actual, "mesh-phase0"))
+        mesh["normative_source_sha256"] = mesh_actual
 
     if not updates:
         print("pinned digests are current")
@@ -75,19 +77,11 @@ def main() -> int:
         print("run `scripts/refresh-pinned-digests.py --write` and review the diff", file=sys.stderr)
         return 1
 
-    by_file: dict[Path, list[tuple[str, str]]] = {}
-    for path, old, new, _label in updates:
-        by_file.setdefault(path, []).append((old, new))
-
-    for path, pairs in by_file.items():
-        text = path.read_text(encoding="utf-8")
-        for old, new in pairs:
-            needle = f'"normative_source_sha256": "{old}"'
-            replacement = f'"normative_source_sha256": "{new}"'
-            if needle not in text:
-                fail(f"cannot find pinned digest {old} in {path.relative_to(ROOT)}")
-            text = text.replace(needle, replacement)
-        path.write_text(text, encoding="utf-8")
+    # Records sharing an old digest can point at different sources.
+    changed = {path for path, *_ in updates}
+    for path, document in ((THREAT, threat), (MESH, mesh)):
+        if path in changed:
+            path.write_text(json.dumps(document, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print("updated pinned digests; review the diff and rerun the validators")
     return 0
 

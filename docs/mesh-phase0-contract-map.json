@@ -2,7 +2,7 @@
   "map_version": 1,
   "classification": "development-draft",
   "normative_source": "docs/mesh-platform-plan.md",
-  "normative_source_sha256": "54304b27f57de175dca568d820acc03712d84036bfaad595bff407afd6d5220d",
+  "normative_source_sha256": "b8f914d8ea1d0d8dd4d7f1d842e86ee7e5c8f1609b74db5b089bc79dcad208df",
   "contracts": [
     {
       "id": "revocation-rollback-anchor",

@@ -78,7 +78,7 @@
       "limitations": [
         "EnrollmentRuntime requires the injected anchor to match the current accepted signed journal head before grant replay consumption or enrollment completion, and it routes snapshot acceptance through anchor advance before local journal persistence. The file-backed provider is development-only, not wired in production main, and remains in the filesystem rollback domain. The supplied clock, live authority/feed delivery, production rollback-resistant freshness anchor, certificate issuance, and distributed enforcement are absent. The source digest covers the entire shared mesh-platform-plan.md; any edit to that document requires review of this contract and deliberate digest refresh."
       ],
-      "normative_source_sha256": "54304b27f57de175dca568d820acc03712d84036bfaad595bff407afd6d5220d"
+      "normative_source_sha256": "b8f914d8ea1d0d8dd4d7f1d842e86ee7e5c8f1609b74db5b089bc79dcad208df"
     },
     {
       "id": "boot-evidence",
@@ -104,7 +104,7 @@
       "limitations": [
         "The local journal rejects absent, future-dated, and expired signed snapshots using a caller-supplied clock. It does not prove live feed delivery, rollback-resistant time, production key provenance, or distributed revocation enforcement"
       ],
-      "normative_source_sha256": "54304b27f57de175dca568d820acc03712d84036bfaad595bff407afd6d5220d"
+      "normative_source_sha256": "b8f914d8ea1d0d8dd4d7f1d842e86ee7e5c8f1609b74db5b089bc79dcad208df"
     },
     {
       "id": "signed-slot-staging",
@@ -130,7 +130,7 @@
       "limitations": [
         "The dispatcher checks grant field bindings and expiry and rejects remote lease receipts that are expired or future-issued at the supplied coordinator time, but it does not verify opaque proof bytes; target adapters must verify proof, membership and revocation before local admission. Tests use fake adapters. No production authority, authenticated transport connector, durable target-side idempotency, production local admission wiring, distributed fencing or multi-node qualification exists."
       ],
-      "normative_source_sha256": "54304b27f57de175dca568d820acc03712d84036bfaad595bff407afd6d5220d"
+      "normative_source_sha256": "b8f914d8ea1d0d8dd4d7f1d842e86ee7e5c8f1609b74db5b089bc79dcad208df"
     }
   ]
 }
