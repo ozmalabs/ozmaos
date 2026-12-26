@@ -371,6 +371,20 @@ cargo test -p ozmad --features sqlite-provider ozmafs_provider_config -- --test-
 cargo clippy -p ozmad --features sqlite-provider --all-targets -- -D warnings
 cargo check -p ozmad --bin ozmad --features sqlite-provider
 
+build_qemu_smoke_bins() {
+  RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
+    --target x86_64-unknown-linux-musl --features qemu-smoke \
+    --bin private-settings-qemu-smoke \
+    --bin cgroup-v2-qemu-smoke \
+    --bin update-selector-qemu-smoke \
+    --bin qemu-runtime-app-broker-e2e \
+    --bin qemu-runtime-admitted-workload-e2e \
+    --bin qemu-3b-joined-settings-e2e \
+    --bin qemu-0d-0e-2b-guest-e2e \
+    --bin qemu-guest-manager-smoke \
+    --bin qemu-supervisor-vm-workload-smoke
+}
+
 check_musl="${OZMA_CHECK_MUSL:-auto}"
 if [[ "$check_musl" == "1" || "$check_musl" == "true" ]]; then
   command -v musl-gcc >/dev/null || {
@@ -383,82 +397,14 @@ if [[ "$check_musl" == "1" || "$check_musl" == "true" ]]; then
   }
   echo '== Build musl Core release =='
   cargo build -p ozmad --release --target x86_64-unknown-linux-musl
-  echo '== Build feature-gated development guest helper (not executed) =='
-  RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-    --target x86_64-unknown-linux-musl --features qemu-smoke \
-    --bin private-settings-qemu-smoke
-  echo '== Build feature-gated cgroup v2 guest probe (not executed) =='
-  RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-    --target x86_64-unknown-linux-musl --features qemu-smoke \
-    --bin cgroup-v2-qemu-smoke
-  echo '== Build signed update selector guest helper (not executed) =='
-  RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-    --target x86_64-unknown-linux-musl --features qemu-smoke \
-    --bin update-selector-qemu-smoke
-  echo '== Build runtime app broker E2E guest application (not executed) =='
-  RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-    --target x86_64-unknown-linux-musl --features qemu-smoke \
-    --bin qemu-runtime-app-broker-e2e
-  echo '== Build admitted workload QEMU app (not executed) =='
-  RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-    --target x86_64-unknown-linux-musl --features qemu-smoke \
-    --bin qemu-runtime-admitted-workload-e2e
-  echo '== Build joined 3B settings guest app (not executed) =='
-  RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-    --target x86_64-unknown-linux-musl --features qemu-smoke \
-    --bin qemu-3b-joined-settings-e2e
-  echo '== Build synthetic 0D/0E/2B guest probe (not executed) =='
-  RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-    --target x86_64-unknown-linux-musl --features qemu-smoke \
-    --bin qemu-0d-0e-2b-guest-e2e
-  echo '== Build QEMU guest manager smoke (not executed) =='
-  RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-    --target x86_64-unknown-linux-musl --features qemu-smoke \
-    --bin qemu-guest-manager-smoke
-  echo '== Build Supervisor VM workload smoke (not executed) =='
-  RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-    --target x86_64-unknown-linux-musl --features qemu-smoke \
-    --bin qemu-supervisor-vm-workload-smoke
+  echo '== Build feature-gated QEMU guest binaries (not executed) =='
+  build_qemu_smoke_bins
 elif [[ "$check_musl" == "auto" ]]; then
   if command -v musl-gcc >/dev/null && rustup target list --installed | grep -qx 'x86_64-unknown-linux-musl'; then
     echo '== Build musl Core release =='
     cargo build -p ozmad --release --target x86_64-unknown-linux-musl
-    echo '== Build feature-gated development guest helper (not executed) =='
-    RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-      --target x86_64-unknown-linux-musl --features qemu-smoke \
-      --bin private-settings-qemu-smoke
-    echo '== Build feature-gated cgroup v2 guest probe (not executed) =='
-    RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-      --target x86_64-unknown-linux-musl --features qemu-smoke \
-      --bin cgroup-v2-qemu-smoke
-    echo '== Build signed update selector guest helper (not executed) =='
-    RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-      --target x86_64-unknown-linux-musl --features qemu-smoke \
-      --bin update-selector-qemu-smoke
-    echo '== Build runtime app broker E2E guest application (not executed) =='
-    RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-      --target x86_64-unknown-linux-musl --features qemu-smoke \
-      --bin qemu-runtime-app-broker-e2e
-    echo '== Build admitted workload QEMU app (not executed) =='
-    RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-      --target x86_64-unknown-linux-musl --features qemu-smoke \
-      --bin qemu-runtime-admitted-workload-e2e
-    echo '== Build joined 3B settings guest app (not executed) =='
-    RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-      --target x86_64-unknown-linux-musl --features qemu-smoke \
-      --bin qemu-3b-joined-settings-e2e
-    echo '== Build synthetic 0D/0E/2B guest probe (not executed) =='
-    RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-      --target x86_64-unknown-linux-musl --features qemu-smoke \
-      --bin qemu-0d-0e-2b-guest-e2e
-    echo '== Build QEMU guest manager smoke (not executed) =='
-    RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-      --target x86_64-unknown-linux-musl --features qemu-smoke \
-      --bin qemu-guest-manager-smoke
-    echo '== Build Supervisor VM workload smoke (not executed) =='
-    RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
-      --target x86_64-unknown-linux-musl --features qemu-smoke \
-      --bin qemu-supervisor-vm-workload-smoke
+    echo '== Build feature-gated QEMU guest binaries (not executed) =='
+    build_qemu_smoke_bins
   else
     echo '== Skip musl build (set OZMA_CHECK_MUSL=1 in a provisioned environment) =='
   fi
